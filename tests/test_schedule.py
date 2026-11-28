@@ -331,9 +331,12 @@ class Controller(unittest.TestCase):
         heartbeat.beat()
         self.assertGreaterEqual(store.read(path)["expires_at"], first["expires_at"], "renewals chain")
         held = store.read(path)
-        with patch.object(host, "ADMISSION_HOLD", 0), patch.object(host.time, "time", return_value=time.time() + 1):
+        with patch.object(host.time, "monotonic", return_value=time.monotonic() + host.ADMISSION_HOLD + 1):
             heartbeat.beat()
         self.assertEqual(store.read(path), held, "a stalled pass lets admission expire")
+        # The hold is checked after the wait for the lock, so a beat delayed past it writes nothing.
+        self.assertIsNone(host.renew_admission(held, hold_until=time.monotonic() - 1))
+        self.assertEqual(store.read(path), held)
         heartbeat.withdraw()
         heartbeat.beat()
         self.assertEqual(store.read(path), held)

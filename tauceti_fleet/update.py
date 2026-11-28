@@ -89,9 +89,10 @@ def reset_failed():
 
 def extend_admission():
     path = state_dir() / "admission.json"
-    value = read(path)
-    if value and value.get("expires_at", 0) > time.time():
-        atomic(path, dict(value, expires_at=time.time() + 120))
+    with locked(state_dir() / "admission.lock"):  # host.admission_lock: never over a newer decision
+        value = read(path)
+        if value and value.get("expires_at", 0) > time.time():
+            atomic(path, dict(value, expires_at=time.time() + 120))
 
 
 def handover(release, *, rollback=False, on_signal=None):

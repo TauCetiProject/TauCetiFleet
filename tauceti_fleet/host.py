@@ -1424,12 +1424,13 @@ def admission_lock():
     return locked(state_dir() / "admission.lock")
 
 
-def renew_admission(published):
+def renew_admission(published, *, hold_until=None):
     """Extend the previous pass's admission decision while it still stands; return the renewal.
 
     A newer write (drain, pause, error, the next pass) or a withdrawal the configuration, lease or
     schedule already shows keeps the decision from renewing; the pass itself recomputes everything
     else. Every write of admission.json holds admission_lock, so a renewal never lands on top of one.
+    `hold_until` is a time.monotonic() deadline, checked last, after any wait for the lock.
     """
     if not published or not published["workers"]:
         return None
@@ -1450,6 +1451,8 @@ def renew_admission(published):
 
             if schedule.state(config).get("reason"):
                 return None
+            if hold_until is not None and time.monotonic() > hold_until:
+                return None
             renewed = dict(published, expires_at=time.time() + ADMISSION_TTL)
             atomic(path, renewed)
             return renewed
@@ -1469,7 +1472,7 @@ class AdmissionHeartbeat:
 
     def publish(self, value):
         with self.guard:
-            self.value, self.decided = value, time.time()
+            self.value, self.decided = value, time.monotonic()
 
     def withdraw(self):
         with self.guard:
@@ -1478,9 +1481,9 @@ class AdmissionHeartbeat:
     def beat(self):
         with self.guard:
             value, decided = self.value, self.decided
-        if value is None or time.time() - decided > ADMISSION_HOLD:
+        if value is None:
             return
-        renewed = renew_admission(value)
+        renewed = renew_admission(value, hold_until=decided + ADMISSION_HOLD)
         if renewed is not None:
             with self.guard:
                 if self.value is value:
@@ -1628,8 +1631,7 @@ def daemon():
                 outside = window.get("reason") if config["workers_enabled"] else None
                 if outside:
                     maximum = 0
-                statuses = worker_statuses()
-                memory = worker_memory() if config["workers_enabled"] or any(w.get("alive") for w in statuses) else None
+                memory = worker_memory() if config["workers_enabled"] or any(w.get("alive") for w in worker_statuses()) else None
                 if memory:
                     memory["tasks"] = task_observation(memory.get("tasks") or {}, previous_tasks, time.time())
                     previous_tasks = memory["tasks"]
@@ -1670,6 +1672,7 @@ def daemon():
                 with admission_lock():
                     atomic(state_dir() / "admission.json", published)
                 heartbeat.publish(published)
+                statuses = worker_statuses()  # Parsed after publication: on a loaded host it is slow.
                 atomic(
                     state_dir() / "status.json",
                     dict(
