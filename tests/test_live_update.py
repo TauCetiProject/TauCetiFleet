@@ -12,6 +12,10 @@ from unittest.mock import patch
 
 from tauceti_fleet import cli, host, remote, store, update
 
+# Workers wait rather than start work on a decision expiring further ahead than this
+# (tauceti_worker/fleet_capacity.py, admission_reason).
+WORKER_ADMISSION_AHEAD = 30
+
 
 class LiveUpdate(unittest.TestCase):
     def setUp(self):
@@ -443,7 +447,23 @@ class LiveUpdate(unittest.TestCase):
                 update.handover(self.release)
             admission = store.read(store.state_dir() / "admission.json")
             self.assertEqual(admission["workers"], ["paid-session"])
-            self.assertGreater(admission["expires_at"], time.time() + 100)
+            self.assertGreater(admission["expires_at"], time.time() + 15)
+            self.assertLessEqual(admission["expires_at"], time.time() + WORKER_ADMISSION_AHEAD)
+
+    def test_handover_extension_is_one_workers_accept_and_never_revives_expiry(self):
+        path = store.state_dir() / "admission.json"
+        self.assertLess(host.ADMISSION_TTL, WORKER_ADMISSION_AHEAD)
+        store.atomic(path, dict(version=1, workers=["paid-session"], expires_at=time.time() + 5))
+        update.extend_admission()
+        admission = store.read(path)
+        now = time.time()
+        # tauceti_worker.fleet_capacity.admission_reason: expired at or before now, or more
+        # than 30 s ahead, and the worker waits instead of starting work.
+        self.assertTrue(now < admission["expires_at"] <= now + WORKER_ADMISSION_AHEAD, admission)
+        self.assertGreater(admission["expires_at"], now + host.ADMISSION_TTL - 5)
+        store.atomic(path, dict(admission, expires_at=time.time() - 1))
+        update.extend_admission()
+        self.assertLess(store.read(path)["expires_at"], time.time())
 
     def test_hup_during_startup_recovers_an_inactive_controller(self):
         store.atomic(store.state_dir() / "status.json", dict(live_update_protocol=1, controller_pid=42))

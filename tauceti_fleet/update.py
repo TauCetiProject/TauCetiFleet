@@ -88,11 +88,19 @@ def reset_failed():
 
 
 def extend_admission():
+    """Keep the standing admission decision valid while the controller is replaced.
+
+    Workers reject a decision expiring more than 30 s ahead as an inconsistent clock, so this uses
+    the controller's own ADMISSION_TTL and handover() renews it every second until the new
+    controller publishes. An expired decision is never revived.
+    """
+    from .host import ADMISSION_TTL
+
     path = state_dir() / "admission.json"
     with locked(state_dir() / "admission.lock"):  # host.admission_lock: never over a newer decision
         value = read(path)
         if value and value.get("expires_at", 0) > time.time():
-            atomic(path, dict(value, expires_at=time.time() + 120))
+            atomic(path, dict(value, expires_at=time.time() + ADMISSION_TTL))
 
 
 def handover(release, *, rollback=False, on_signal=None):
