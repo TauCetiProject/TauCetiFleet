@@ -6,6 +6,7 @@ import re
 import signal
 import socket
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -50,6 +51,12 @@ RUNNING_RELEASE = str(Path(__file__).resolve().parent.parent)
 # Lifetime of an admission decision. Workers reject a policy expiring more than 30 s ahead
 # (tauceti_worker/fleet_capacity.py), so this stays below that.
 ADMISSION_TTL = 25
+# A pass can outlast ADMISSION_TTL: on 28 Nov 2026 reading 60 MB worker status files made each pass
+# about 86 s, so workers waited on an expired heartbeat 70% of the time. A thread renews the standing
+# decision this often while a pass runs, for at most ADMISSION_HOLD seconds after the pass that made
+# it, so a stalled pass still withdraws admission.
+ADMISSION_RENEW_INTERVAL = 5
+ADMISSION_HOLD = 180
 
 
 def command():
@@ -1418,15 +1425,14 @@ def admission_lock():
 
 
 def renew_admission(published):
-    """Extend the previous pass's admission decision while it still stands.
+    """Extend the previous pass's admission decision while it still stands; return the renewal.
 
-    One pass (GitHub inventory, CI slots, cgroup reads) can outlast the sleep on a loaded host, so
-    renewing before the pass makes the TTL bound one pass rather than pass plus sleep. A newer write
-    (drain, pause, error) or a withdrawal the configuration, lease or schedule already shows keeps
-    the decision from renewing; the pass itself recomputes everything else.
+    A newer write (drain, pause, error, the next pass) or a withdrawal the configuration, lease or
+    schedule already shows keeps the decision from renewing; the pass itself recomputes everything
+    else. Every write of admission.json holds admission_lock, so a renewal never lands on top of one.
     """
     if not published or not published["workers"]:
-        return
+        return None
     path = state_dir() / "admission.json"
     try:
         with admission_lock():
@@ -1439,14 +1445,60 @@ def renew_admission(published):
                 return
             lease = read(state_dir() / "worker-admission-lease.json")
             if lease is not None and time.time() >= lease.get("expires_at", 0):
-                return
+                return None
             from . import schedule
 
             if schedule.state(config).get("reason"):
-                return
-            atomic(path, dict(published, expires_at=time.time() + ADMISSION_TTL))
+                return None
+            renewed = dict(published, expires_at=time.time() + ADMISSION_TTL)
+            atomic(path, renewed)
+            return renewed
     except (FleetError, OSError, ValueError, KeyError, TypeError):
-        return  # The pass that follows reports the same failure and publishes its own policy.
+        return None  # The pass that follows reports the same failure and publishes its own policy.
+
+
+class AdmissionHeartbeat:
+    """Renews the last published admission decision every ADMISSION_RENEW_INTERVAL seconds."""
+
+    def __init__(self):
+        self.guard = threading.Lock()
+        self.value = None
+        self.decided = 0
+        self.stopping = threading.Event()
+        self.thread = None
+
+    def publish(self, value):
+        with self.guard:
+            self.value, self.decided = value, time.time()
+
+    def withdraw(self):
+        with self.guard:
+            self.value = None
+
+    def beat(self):
+        with self.guard:
+            value, decided = self.value, self.decided
+        if value is None or time.time() - decided > ADMISSION_HOLD:
+            return
+        renewed = renew_admission(value)
+        if renewed is not None:
+            with self.guard:
+                if self.value is value:
+                    self.value = renewed
+
+    def start(self):
+        def run():
+            while not self.stopping.wait(ADMISSION_RENEW_INTERVAL):
+                self.beat()
+
+        self.thread = threading.Thread(target=run, name="admission-heartbeat", daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.withdraw()
+        self.stopping.set()
+        if self.thread is not None:
+            self.thread.join()
 
 
 def daemon():
@@ -1487,11 +1539,11 @@ def daemon():
         last_tree = 0
         tree_state = None
         previous_tasks = None
-        published = None
+        heartbeat = AdmissionHeartbeat()
+        heartbeat.start()
         while not stopping:
-            renew_admission(published)
+            heartbeat.beat()
             config = host_config()
-            published = None
             try:
                 capacity.controller_config(config)
                 caps = resources()
@@ -1576,7 +1628,8 @@ def daemon():
                 outside = window.get("reason") if config["workers_enabled"] else None
                 if outside:
                     maximum = 0
-                memory = worker_memory() if config["workers_enabled"] or any(w.get("alive") for w in worker_statuses()) else None
+                statuses = worker_statuses()
+                memory = worker_memory() if config["workers_enabled"] or any(w.get("alive") for w in statuses) else None
                 if memory:
                     memory["tasks"] = task_observation(memory.get("tasks") or {}, previous_tasks, time.time())
                     previous_tasks = memory["tasks"]
@@ -1614,7 +1667,9 @@ def daemon():
                     reason=reason,
                     roadmap_focus=roadmap_focus,
                 )
-                atomic(state_dir() / "admission.json", published)
+                with admission_lock():
+                    atomic(state_dir() / "admission.json", published)
+                heartbeat.publish(published)
                 atomic(
                     state_dir() / "status.json",
                     dict(
@@ -1631,7 +1686,7 @@ def daemon():
                         active_worker_limit=target,
                         roadmap_focus=roadmap_focus,
                         roadmap_focus_error=roadmap_focus.get("error"),
-                        roadmap_targets=targets.status(config, worker_statuses()),
+                        roadmap_targets=targets.status(config, statuses),
                         scaling_reason=reason,
                         worker_admission=scaler.decision,
                         worker_schedule=window,
@@ -1642,7 +1697,7 @@ def daemon():
                         drive_io=drives.poll(),
                         ci_shared_tree=tree_state,
                         cpu_idle_fraction=idle,
-                        workers=worker_view.rows(worker_statuses()),
+                        workers=worker_view.rows(statuses),
                         worker_events=worker_view.events(state_dir() / "worker-events.jsonl"),
                         worker_isolation=worker_isolation(),
                         error=None,
@@ -1660,15 +1715,16 @@ def daemon():
                 )
                 error = None
             except (FleetError, OSError, ValueError, KeyError) as exc:
-                published = None
+                heartbeat.withdraw()
                 message = str(exc)
                 if message != error:
                     print("tauceti-fleet: " + message, file=sys.stderr, flush=True)
                     error = message
-                atomic(
-                    state_dir() / "admission.json",
-                    dict(version=1, expires_at=time.time() + 15, workers=[], reason="controller error; run doctor"),
-                )
+                with admission_lock():
+                    atomic(
+                        state_dir() / "admission.json",
+                        dict(version=1, expires_at=time.time() + 15, workers=[], reason="controller error; run doctor"),
+                    )
                 atomic(
                     state_dir() / "status.json",
                     dict(machine_id=config["machine_id"], observed_at=time.time(), error=message,
@@ -1681,11 +1737,13 @@ def daemon():
                 if stopping:
                     break
                 time.sleep(0.5)
+        heartbeat.stop()
         if not handover:
-            atomic(
-                state_dir() / "admission.json",
-                dict(version=1, expires_at=time.time() + 15, workers=[], reason="controller stopped"),
-            )
+            with admission_lock():
+                atomic(
+                    state_dir() / "admission.json",
+                    dict(version=1, expires_at=time.time() + 15, workers=[], reason="controller stopped"),
+                )
         for slot in slots.values():
             slot.close()
         if handover:

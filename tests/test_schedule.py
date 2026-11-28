@@ -268,6 +268,76 @@ class Controller(unittest.TestCase):
             self.assertLessEqual(write["expires_at"], write["at"] + 30)
             self.assertGreater(write["expires_at"], write["at"] + 15)
 
+    def test_a_pass_slower_than_the_lease_keeps_admission_renewed(self):
+        writes, handlers, statuses = [], {}, []
+        renewed = threading.Event()
+        main = threading.current_thread()
+
+        def publish(path, value):
+            store.atomic(path, value)
+            if Path(path).name == "admission.json":
+                writes.append(dict(value, at=time.time(), main=threading.current_thread() is main))
+                if writes[-1]["workers"] and not writes[-1]["main"] and len([w for w in writes if not w["main"]]) >= 3:
+                    renewed.set()
+            if Path(path).name == "status.json":
+                statuses.append(value)
+                if len(statuses) == 2:
+                    handlers[signal.SIGTERM]()
+
+        def slow_statuses():
+            if statuses:
+                # The second pass is slow: it ends only once the heartbeat has renewed three times.
+                self.assertTrue(renewed.wait(10), "the heartbeat renews while a pass runs")
+            return []
+
+        with (
+            patch.multiple(
+                host,
+                install_pressure_service=Mock(),
+                resources=Mock(return_value=dict(memory_total=32 * GIB, memory_available=30 * GIB)),
+                cpu_sample=Mock(return_value=(10, 9)),
+                collect_ci_results=Mock(),
+                worker_config=Mock(return_value=["w1", "w2"]),
+                start_workers=Mock(),
+                worker_statuses=Mock(side_effect=slow_statuses),
+                worker_memory=Mock(return_value=None),
+                atomic=publish,
+                ADMISSION_RENEW_INTERVAL=0.01,
+            ),
+            patch.object(host.vm, "slots_in_use", return_value=[]),
+            patch.object(host.vm, "outstanding", return_value=False),
+            patch.object(host.CISlot, "step", return_value={}),
+            patch.object(host.signal, "signal", side_effect=handlers.__setitem__),
+            patch.object(host.time, "sleep"),
+        ):
+            host.daemon()
+        background = [w for w in writes if not w["main"]]
+        self.assertGreaterEqual(len(background), 3)
+        for write in background:
+            self.assertEqual(write["workers"], ["w1", "w2"])
+            self.assertLessEqual(write["expires_at"], write["at"] + 30)
+        self.assertEqual(writes[-1]["reason"], "controller stopped")
+        self.assertTrue(writes[-1]["main"])
+
+    def test_the_heartbeat_holds_a_decision_only_for_a_bounded_time(self):
+        published = dict(version=1, expires_at=time.time() + 25, workers=["w1"], reason="allowed")
+        path = store.state_dir() / "admission.json"
+        store.atomic(path, published)
+        heartbeat = host.AdmissionHeartbeat()
+        heartbeat.publish(published)
+        heartbeat.beat()
+        first = store.read(path)
+        self.assertGreaterEqual(first["expires_at"], published["expires_at"])
+        heartbeat.beat()
+        self.assertGreaterEqual(store.read(path)["expires_at"], first["expires_at"], "renewals chain")
+        held = store.read(path)
+        with patch.object(host, "ADMISSION_HOLD", 0), patch.object(host.time, "time", return_value=time.time() + 1):
+            heartbeat.beat()
+        self.assertEqual(store.read(path), held, "a stalled pass lets admission expire")
+        heartbeat.withdraw()
+        heartbeat.beat()
+        self.assertEqual(store.read(path), held)
+
     def test_a_newer_denial_between_passes_is_never_renewed_into_an_admission(self):
         published = dict(version=1, expires_at=time.time() + 25, workers=["w1"], reason="allowed")
         path = store.state_dir() / "admission.json"
