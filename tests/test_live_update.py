@@ -52,7 +52,7 @@ class LiveUpdate(unittest.TestCase):
         self.binary.parent.mkdir(parents=True)
         self.binary.write_text("old launcher")
         self.binary.chmod(0o755)
-        store.atomic(store.state_dir() / "admission.json", dict(workers=["paid-session"], expires_at=time.time() + 15))
+        store.atomic(store.state_dir() / "admission.json", dict(version=1, workers=["paid-session"], expires_at=time.time() + 15))
         store.atomic(store.state_dir() / "ci/slot-0/vm.json", dict(unit="running-guest", runner_id=123))
         self.protected = {path: path.read_bytes() for path in (
             store.config_dir() / "host.json", store.state_dir() / "admission.json",
@@ -449,6 +449,32 @@ class LiveUpdate(unittest.TestCase):
             self.assertEqual(admission["workers"], ["paid-session"])
             self.assertGreater(admission["expires_at"], time.time() + 15)
             self.assertLessEqual(admission["expires_at"], time.time() + WORKER_ADMISSION_AHEAD)
+
+    def test_handover_renews_admission_through_a_step_that_blocks_past_its_lifetime(self):
+        path = store.state_dir() / "admission.json"
+        store.atomic(path, dict(version=1, workers=["paid-session"], expires_at=time.time() + 0.3))
+        with update.extending_admission(interval=0.05):
+            time.sleep(0.6)  # a legacy slot lock or a slow systemctl call
+            self.assertGreater(store.read(path)["expires_at"], time.time() + 15)
+        store.atomic(path, dict(version=1, workers=["paid-session"], expires_at=time.time() + 0.3))
+        with update.extending_admission(interval=0.05, limit=0):
+            time.sleep(0.6)
+        self.assertLess(store.read(path)["expires_at"], time.time(), "a stuck handover lets admission expire")
+
+    def test_controller_heartbeat_keeps_renewing_a_decision_the_handover_extended(self):
+        store.update_host(max_workers=2)
+        path = store.state_dir() / "admission.json"
+        published = dict(version=1, workers=["paid-session"], expires_at=time.time() + 5, reason="allowed")
+        store.atomic(path, published)
+        update.extend_admission()
+        self.assertNotEqual(store.read(path), published)
+        renewed = host.renew_admission(published)
+        self.assertIsNotNone(renewed, "the handover's extension is not a newer decision")
+        self.assertEqual(store.read(path), renewed)
+        store.atomic(path, dict(published, workers=[], reason="new worker work paused"))
+        self.assertIsNone(host.renew_admission(published), "a newer denial still wins")
+        store.atomic(path, dict(published, expires_at=time.time() - 1))
+        self.assertIsNone(host.renew_admission(published), "an expired decision is not revived")
 
     def test_handover_extension_is_one_workers_accept_and_never_revives_expiry(self):
         path = store.state_dir() / "admission.json"
