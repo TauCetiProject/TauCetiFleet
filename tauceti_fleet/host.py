@@ -1441,7 +1441,7 @@ def renew_admission(published, *, hold_until=None):
             if (
                 not config.get("workers_enabled")
                 or len(published["workers"]) > (config.get("max_workers") or 0)
-                or read(path) != published
+                or not same_decision(read(path), published)
             ):
                 return
             lease = read(state_dir() / "worker-admission-lease.json")
@@ -1458,6 +1458,19 @@ def renew_admission(published, *, hold_until=None):
             return renewed
     except (FleetError, OSError, ValueError, KeyError, TypeError):
         return None  # The pass that follows reports the same failure and publishes its own policy.
+
+
+def same_decision(current, published):
+    """Whether admission.json still holds `published`, unexpired, whoever last renewed its expiry.
+
+    A live update's handover (update.extend_admission) renews the expiry of the standing decision
+    too; that must not stop this controller's own heartbeat. Any other change is a newer decision.
+    """
+    if not isinstance(current, dict) or current.get("expires_at", 0) <= time.time():
+        return False
+    return {k: v for k, v in current.items() if k != "expires_at"} == {
+        k: v for k, v in published.items() if k != "expires_at"
+    }
 
 
 class AdmissionHeartbeat:

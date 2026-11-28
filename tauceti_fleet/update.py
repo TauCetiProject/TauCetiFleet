@@ -5,9 +5,11 @@ import os
 import re
 import shlex
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
+from time import monotonic as _thread_clock  # unaffected by tests that script time.monotonic
 
 from . import capacity, native_runner, vm
 from .process import executable, run
@@ -88,14 +90,52 @@ def reset_failed():
 
 
 def extend_admission():
+    """Keep the standing admission decision valid while the controller is replaced.
+
+    Workers reject a decision expiring more than 30 s ahead as an inconsistent clock, so this uses
+    the controller's own ADMISSION_TTL and handover() renews it every second until the new
+    controller publishes. An expired decision is never revived.
+    """
+    from .host import ADMISSION_TTL
+
     path = state_dir() / "admission.json"
     with locked(state_dir() / "admission.lock"):  # host.admission_lock: never over a newer decision
         value = read(path)
         if value and value.get("expires_at", 0) > time.time():
-            atomic(path, dict(value, expires_at=time.time() + 120))
+            atomic(path, dict(value, expires_at=time.time() + ADMISSION_TTL))
+
+
+@contextlib.contextmanager
+def extending_admission(interval=1.0, limit=180):
+    """Renew the standing admission decision from a thread for the whole handover.
+
+    Steps between the wait loop's own renewals can block (legacy slot locks, systemctl calls), for
+    longer than the decision's lifetime. The thread stops when the handover ends, or after `limit`
+    seconds, so a stuck handover still lets admission expire.
+    """
+    stopping = threading.Event()
+    deadline = _thread_clock() + limit
+
+    def run():
+        while not stopping.wait(interval) and _thread_clock() < deadline:
+            with contextlib.suppress(FleetError, OSError, ValueError, TypeError):
+                extend_admission()
+
+    thread = threading.Thread(target=run, name="handover-admission", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stopping.set()
+        thread.join()
 
 
 def handover(release, *, rollback=False, on_signal=None):
+    with extending_admission():
+        return _handover(release, rollback=rollback, on_signal=on_signal)
+
+
+def _handover(release, *, rollback=False, on_signal=None):
     previous = read(state_dir() / "status.json", {})
     before = service()
     if not rollback and not controller_running(before):
