@@ -126,7 +126,7 @@ class Pool(unittest.TestCase):
         config = {ci_tree.SETTING: "on"}
         self.assertEqual(ci_tree.due({}), "disabled")
         with patch.object(ci_tree, "free_bytes", return_value=10**15), patch.object(native_runner, "ready", return_value=True), \
-                patch.object(ci_tree, "probe_main", side_effect=FleetError("offline")):
+                patch.object(ci_tree, "ask_probe", side_effect=FleetError("offline")):
             self.assertIsNone(ci_tree.due(config))
             store.atomic(ci_tree.root() / "builder.json", dict(last_attempt_at=time.time()))
             self.assertEqual(ci_tree.due(config), "checked recently")
@@ -154,31 +154,34 @@ class Pool(unittest.TestCase):
         with patch.object(ci_tree, "free_bytes", return_value=10**15), patch.object(native_runner, "ready", return_value=True):
             # The tip is the newest entry's commit: wait, without a full check, for KEY_CHECK_SECONDS.
             store.atomic(ci_tree.root() / "builder.json", dict(last_attempt_at=now - ci_tree.CHECK_SECONDS - 60))
-            with patch.object(ci_tree, "probe_main", return_value=(COMMIT, True)) as probe:
+            with patch.object(ci_tree, "ask_probe", return_value=dict(commit=COMMIT, published=True)) as probe:
                 self.assertEqual(ci_tree.due(config, now), "checked recently")
                 # The answer is cached for PROBE_SECONDS.
                 self.assertEqual(ci_tree.due(config, now + 60), "checked recently")
                 self.assertEqual(probe.call_count, 1)
-            # A new tip whose map is not yet published: still waiting.
-            with patch.object(ci_tree, "probe_main", return_value=(other, False)):
-                self.assertEqual(ci_tree.due(config, now + ci_tree.PROBE_SECONDS), "checked recently")
+            # A new tip whose map is not published (a push outside the queue): the old schedule.
+            with patch.object(ci_tree, "ask_probe", return_value=dict(commit=other, published=False)):
+                self.assertIsNone(ci_tree.due(config, now + ci_tree.PROBE_SECONDS))
+            store.atomic(ci_tree.root() / "builder.json", dict(last_attempt_at=now - 60))
+            with patch.object(ci_tree, "ask_probe", return_value=dict(commit=other, published=False)):
+                self.assertEqual(ci_tree.due(config, now), "checked recently")
             # Its map is published: build now, well inside CHECK_SECONDS of the last attempt.
             store.atomic(ci_tree.root() / "builder.json", dict(last_attempt_at=now - 60))
-            with patch.object(ci_tree, "probe_main", return_value=(other, True)):
+            with patch.object(ci_tree, "ask_probe", return_value=dict(commit=other, published=True)):
                 self.assertIsNone(ci_tree.due(config, now))
             # A build that found that commit unchanged counts as known.
             store.atomic(ci_tree.root() / "builder.json", dict(
                 last_attempt_at=now - 60, last_result=dict(outcome="unchanged", commit=other)))
-            with patch.object(ci_tree, "probe_main", return_value=(other, True)):
+            with patch.object(ci_tree, "ask_probe", return_value=dict(commit=other, published=True)):
                 self.assertEqual(ci_tree.due(config, now), "checked recently")
             # A failed build still backs off, whatever the probe says.
             store.atomic(ci_tree.root() / "builder.json", dict(
                 last_attempt_at=now - 60, last_outcome="failed", last_result=dict(outcome="failed", commit=other)))
-            with patch.object(ci_tree, "probe_main", return_value=(other, True)):
+            with patch.object(ci_tree, "ask_probe", return_value=dict(commit=other, published=True)):
                 self.assertEqual(ci_tree.due(config, now), "backing off after a failure")
             # Past KEY_CHECK_SECONDS a full check runs even with nothing new.
             store.atomic(ci_tree.root() / "builder.json", dict(last_attempt_at=now - ci_tree.KEY_CHECK_SECONDS - 60))
-            with patch.object(ci_tree, "probe_main", return_value=(COMMIT, True)) as probe:
+            with patch.object(ci_tree, "ask_probe", return_value=dict(commit=COMMIT, published=True)) as probe:
                 self.assertIsNone(ci_tree.due(config, now))
                 probe.assert_not_called()
 
@@ -186,10 +189,10 @@ class Pool(unittest.TestCase):
         config = {ci_tree.SETTING: "on"}
         now = time.time()
         with patch.object(ci_tree, "free_bytes", return_value=10**15), patch.object(native_runner, "ready", return_value=True), \
-                patch.object(ci_tree, "probe_main", side_effect=OSError("no network")):
+                patch.object(ci_tree, "ask_probe", side_effect=FleetError("python3 timed out after 30s")):
             store.atomic(ci_tree.root() / "builder.json", dict(last_attempt_at=now - 60))
             self.assertEqual(ci_tree.due(config, now), "checked recently")
-            self.assertIn("no network", store.read(ci_tree.root() / "builder.json")["probe"]["error"])
+            self.assertIn("timed out", store.read(ci_tree.root() / "builder.json")["probe"]["error"])
             store.atomic(ci_tree.root() / "builder.json", dict(last_attempt_at=now - ci_tree.CHECK_SECONDS - 60))
             self.assertIsNone(ci_tree.due(config, now))
 
@@ -217,6 +220,18 @@ class Pool(unittest.TestCase):
         with patch.object(ci_tree, "run", return_value=subprocess.CompletedProcess([], 0, "junk\n", "")):
             with self.assertRaises(FleetError):
                 ci_tree.probe_main()
+
+    def test_probe_answer_is_checked_and_its_failures_are_unknown(self):
+        now = time.time()
+        for answer in (dict(commit="junk", published=True), dict(commit=COMMIT, published="yes"), ["x"]):
+            with patch.object(ci_tree, "ask_probe", return_value=answer):
+                self.assertIsNone(ci_tree.published_news({}, now))
+        with patch.object(ci_tree, "run", return_value=subprocess.CompletedProcess([], 0, "not json", "")):
+            self.assertIsNone(ci_tree.published_news({}, now))
+        with patch.object(ci_tree, "probe_main", return_value=(COMMIT, True)), \
+                patch("sys.argv", ["ci_tree", "probe"]), patch("builtins.print") as printed:
+            self.assertEqual(ci_tree.main(), 0)
+        self.assertEqual(json.loads(printed.call_args[0][0]), dict(commit=COMMIT, published=True))
 
     def test_finish_records_the_outcome_and_retires_staging(self):
         directory = ci_tree.root() / "staging" / "20261125T010000Z-00000000"

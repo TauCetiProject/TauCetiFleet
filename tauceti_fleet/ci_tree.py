@@ -59,8 +59,11 @@ BUILD_FREE_GIB = BUILD_PEAK_GIB + 2 * 48 + 8
 CHECK_SECONDS = 30 * 60
 # The probe: a few small requests asking whether main's tip has a published map the newest
 # entry lacks, so a build starts within minutes of a landing instead of up to CHECK_SECONDS.
+# It runs in a child process killed after PROBE_DEADLINE_SECONDS, which bounds how long it
+# can hold up the controller loop.
 PROBE_SECONDS = 5 * 60
 PROBE_TIMEOUT_SECONDS = 10
+PROBE_DEADLINE_SECONDS = 30
 # While the probe answers, a full check runs only this often, to catch a key change (wrapper,
 # watchdog, Tools scripts) on an unchanged commit.
 KEY_CHECK_SECONDS = 2 * 3600
@@ -329,11 +332,7 @@ def due(config, now=None):
     if state.get("unit") and unit_active(state["unit"]):
         return "building"
     since = now - state.get("last_attempt_at", 0)
-    if since < KEY_CHECK_SECONDS:
-        news = published_news(state, now)
-        if news is False or (news is None and since < CHECK_SECONDS):
-            return "checked recently"
-    if state.get("last_outcome") == "failed" and now - state.get("last_attempt_at", 0) < FAILURE_BACKOFF_SECONDS:
+    if state.get("last_outcome") == "failed" and since < FAILURE_BACKOFF_SECONDS:
         return "backing off after a failure"
     available = entries()
     if available and now - available[0][1].get("created_at", 0) < MIN_AGE_SECONDS:
@@ -345,6 +344,11 @@ def due(config, now=None):
     from . import native_runner
     if not native_runner.ready():
         return "native image not prepared"
+    # Last, so the probe's network requests run only when a build could start.
+    if since < KEY_CHECK_SECONDS:
+        news = published_news(state, now)
+        if news is False or (news is None and since < CHECK_SECONDS):
+            return "checked recently"
     return None
 
 
@@ -380,6 +384,11 @@ def probe_main():
     return commit, True
 
 
+def ask_probe():
+    """probe_main's answer from a child process, so one deadline bounds all its requests."""
+    return json.loads(run([sys.executable, "-m", MODULE, "probe"], timeout=PROBE_DEADLINE_SECONDS).stdout)
+
+
 def published_news(state, now):
     """True when main's tip has a published map no entry or recent build has; None if unknown.
 
@@ -389,20 +398,24 @@ def published_news(state, now):
     probe = state.get("probe") if isinstance(state.get("probe"), dict) else {}
     if not 0 <= now - probe.get("at", 0) < PROBE_SECONDS:
         try:
-            commit, published = probe_main()
-            probe = dict(at=now, commit=commit, published=published)
-        except (FleetError, OSError, ValueError, urllib.error.URLError) as error:
+            answer = ask_probe()
+            if not re.fullmatch(r"[0-9a-f]{40}", str(answer.get("commit"))) or type(answer.get("published")) is not bool:
+                raise ValueError("malformed probe answer")
+            probe = dict(at=now, commit=answer["commit"], published=answer["published"])
+        except (FleetError, ValueError, AttributeError) as error:
             probe = dict(at=now, error=f"{type(error).__name__}: {error}"[:200])
         state["probe"] = probe
         atomic(root() / "builder.json", state)
     if probe.get("error") or not isinstance(probe.get("commit"), str):
         return None
-    if not probe.get("published"):
-        return False
     known = {ready.get("commit") for _, ready in entries()[:1]}
     last = state.get("last_result") if isinstance(state.get("last_result"), dict) else {}
     if last.get("outcome") in ("published", "unchanged"):
         known.add(last.get("commit"))
+    if not probe.get("published"):
+        # A landing publishes its tip's map first, so an unpublished new tip is a push outside
+        # the queue, with perhaps a published ancestor the builder would take: today's schedule.
+        return False if probe["commit"] in known else None
     return probe["commit"] not in known
 
 
@@ -673,6 +686,11 @@ def main():
     action, *args = sys.argv[1:]
     if action == "build":
         return build(args[0], args[1])
+    if action == "probe":
+        # Every failure is a nonzero exit: the controller then keeps the CHECK_SECONDS schedule.
+        commit, published = probe_main()
+        print(json.dumps(dict(commit=commit, published=published)))
+        return 0
     if action == "inventory":
         try:
             print(json.dumps(inventory(args[0], args[1])))
