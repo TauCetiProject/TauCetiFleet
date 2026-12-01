@@ -370,6 +370,59 @@ class Publish(unittest.TestCase):
         self.assertTrue((ci_tree.root() / "entries" / result["entry"] / "lake/build/A.olean").is_file())
         self.assertFalse((self.directory / "entry").exists())
 
+    def stage_toolchain(self, name="leanprover--lean4---v4.36.0"):
+        toolchain = self.directory / "tree" / ci_tree.TOOLCHAIN_STAGE / name
+        (toolchain / "bin").mkdir(parents=True)
+        for executable in ("lean", "lake"):
+            (toolchain / "bin" / executable).write_text("#!/bin/sh\n")
+            os.chmod(toolchain / "bin" / executable, 0o755)
+        return toolchain
+
+    def test_publish_ships_the_verified_toolchain_beside_lake(self):
+        self.stage_toolchain()
+        report = dict(ok=True, commit=COMMIT, key=dict(schema=1, toolchain="leanprover/lean4:v4.36.0"),
+                      key_digest="e" * 64)
+        record = dict(pin="leanprover/lean4:v4.36.0", name="leanprover--lean4---v4.36.0", digest="f" * 64)
+        result = ci_tree.publish(self.directory, report, record)
+        self.assertEqual(result["toolchain"], "leanprover--lean4---v4.36.0")
+        entry = ci_tree.root() / "entries" / result["entry"]
+        ready = store.read(entry / "ready.json")
+        self.assertEqual(ready["toolchain"]["pin"], "leanprover/lean4:v4.36.0")
+        self.assertEqual(ready["toolchain"]["digest"], "f" * 64)
+        self.assertEqual(ready["toolchain"]["files"], 4)
+        self.assertTrue((entry / "toolchain/leanprover--lean4---v4.36.0/bin/lean").is_file())
+        self.assertTrue((entry / "toolchain-inventory.jsonl.gz").is_file())
+        # lake/ is exactly the verified tree: the copy left it before its inventory.
+        self.assertFalse((entry / "lake" / ci_tree.TOOLCHAIN_STAGE).exists())
+        self.assertEqual(ready["files"], 2)
+
+    def test_a_toolchain_that_fails_its_checks_is_dropped_not_published(self):
+        cases = (
+            ("leanprover--lean4---v4.36.0", dict(pin="leanprover/lean4:v4.35.0", name="leanprover--lean4---v4.35.0", digest="f" * 64)),
+            ("leanprover--lean4---v4.36.0", None),
+            ("leanprover--lean4---v4.35.0", dict(pin="leanprover/lean4:v4.36.0", name="leanprover--lean4---v4.36.0", digest="f" * 64)),
+            ("leanprover--lean4---v4.36.0", "world-writable"),
+        )
+        for name, record in cases:
+            with self.subTest(name=name, record=record):
+                for path in ci_tree.root().joinpath("entries").iterdir():
+                    shutil.rmtree(path)
+                shutil.rmtree(self.directory, ignore_errors=True)
+                (self.directory / "tree/build").mkdir(parents=True)
+                (self.directory / "tree/build/A.olean").write_bytes(b"x")
+                toolchain = self.stage_toolchain(name)
+                if record == "world-writable":
+                    os.chmod(toolchain / "bin/lean", 0o777)
+                    record = dict(pin="leanprover/lean4:v4.36.0", name=name, digest="f" * 64)
+                report = dict(ok=True, commit=COMMIT, key=dict(toolchain="leanprover/lean4:v4.36.0"),
+                              key_digest="e" * 64)
+                result = ci_tree.publish(self.directory, report, record)
+                entry = ci_tree.root() / "entries" / result["entry"]
+                self.assertIsNone(result["toolchain"])
+                self.assertNotIn("toolchain", store.read(entry / "ready.json"))
+                self.assertFalse((entry / "toolchain").exists())
+                self.assertFalse((entry / "lake" / ci_tree.TOOLCHAIN_STAGE).exists())
+
     def test_failed_structure_check_publishes_nothing(self):
         os.chmod(self.directory / "tree/build/A.olean", 0o666)
         with self.assertRaises(FleetError):
@@ -622,6 +675,22 @@ class GuestVerify(unittest.TestCase):
         self.assertEqual(calls, ["cat"])
         self.assertIn("leanprover--lean4---v4.37.0-rc1", ci_tree_guest.map_url("leanprover--lean4---v4.37.0-rc1", "x"))
         self.assertEqual(out.read_bytes(), b'"2026"\n')
+
+    def test_toolchain_record_names_an_official_release_copy(self):
+        root = Path(self.project.parent) / "copy" / "leanprover--lean4---v4.36.0"
+        (root / "bin").mkdir(parents=True)
+        for executable in ("lean", "lake"):
+            (root / "bin" / executable).write_text("#!/bin/sh\n")
+            os.chmod(root / "bin" / executable, 0o755)
+        record = ci_tree_guest.toolchain_record(root, "leanprover/lean4:v4.36.0")
+        self.assertEqual(record, dict(pin="leanprover/lean4:v4.36.0", name="leanprover--lean4---v4.36.0",
+                                      digest=ci_tree_guest.tree_digest(root)))
+        for pin in ("leanprover/lean4:v4.35.0", "leanprover/lean4:nightly", "evil/lean4:v4.36.0"):
+            with self.subTest(pin=pin), self.assertRaises(ci_tree_guest.Invalid):
+                ci_tree_guest.toolchain_record(root, pin)
+        os.unlink(root / "bin/lake")
+        with self.assertRaises(ci_tree_guest.Invalid):
+            ci_tree_guest.toolchain_record(root, "leanprover/lean4:v4.36.0")
 
     def test_tree_digest_names_links_and_content(self):
         directory = Path(self.project.parent) / "watchdog"
