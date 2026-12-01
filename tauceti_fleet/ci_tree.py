@@ -29,8 +29,11 @@ import secrets
 import stat
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
+from .ci_tree_guest import map_url
 from .process import run
 from .store import FleetError, atomic, data_dir, locked, read, state_dir
 
@@ -52,7 +55,17 @@ MAX_ENTRIES = 4
 # start checks, with the 8 GiB host margin on top.
 BUILD_PEAK_GIB = 60
 BUILD_FREE_GIB = BUILD_PEAK_GIB + 2 * 48 + 8
+# Without an answer from the probe below, the builder checks main this often.
 CHECK_SECONDS = 30 * 60
+# The probe: a few small requests asking whether main's tip has a published map the newest
+# entry lacks, so a build starts within minutes of a landing instead of up to CHECK_SECONDS.
+PROBE_SECONDS = 5 * 60
+PROBE_TIMEOUT_SECONDS = 10
+# While the probe answers, a full check runs only this often, to catch a key change (wrapper,
+# watchdog, Tools scripts) on an unchanged commit.
+KEY_CHECK_SECONDS = 2 * 3600
+MAIN_REPOSITORY = "https://github.com/TauCetiProject/TauCeti.git"
+MAIN_TOOLCHAIN = "https://raw.githubusercontent.com/TauCetiProject/TauCeti/{commit}/lean-toolchain"
 # Published main maps come about every 1.2 hours (phase 0): do not rebuild an entry younger.
 MIN_AGE_SECONDS = 45 * 60
 FAILURE_BACKOFF_SECONDS = 2 * 3600
@@ -315,8 +328,11 @@ def due(config, now=None):
     state = builder_state()
     if state.get("unit") and unit_active(state["unit"]):
         return "building"
-    if now - state.get("last_attempt_at", 0) < CHECK_SECONDS:
-        return "checked recently"
+    since = now - state.get("last_attempt_at", 0)
+    if since < KEY_CHECK_SECONDS:
+        news = published_news(state, now)
+        if news is False or (news is None and since < CHECK_SECONDS):
+            return "checked recently"
     if state.get("last_outcome") == "failed" and now - state.get("last_attempt_at", 0) < FAILURE_BACKOFF_SECONDS:
         return "backing off after a failure"
     available = entries()
@@ -330,6 +346,64 @@ def due(config, now=None):
     if not native_runner.ready():
         return "native image not prepared"
     return None
+
+
+def _request(url, method="GET"):
+    request = urllib.request.Request(url, method=method, headers={"User-Agent": "curl/8"})
+    with urllib.request.urlopen(request, timeout=PROBE_TIMEOUT_SECONDS) as response:
+        return response.read(4096)
+
+
+def probe_main():
+    """main's tip and whether its revision map is published, as the builder would find it.
+
+    The builder's newest-published walk starts at the tip, and a landing fast-forwards main to a
+    staging tip whose map was published before it landed, so the tip is the commit to ask about.
+    """
+    listed = run(["git", "ls-remote", "--exit-code", MAIN_REPOSITORY, "refs/heads/main"],
+                 timeout=PROBE_TIMEOUT_SECONDS, env=dict(os.environ, GIT_TERMINAL_PROMPT="0"))
+    fields = listed.stdout.split()
+    commit = fields[0] if fields else ""
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise FleetError("main's tip is not a commit")
+    toolchain = _request(MAIN_TOOLCHAIN.format(commit=commit)).decode().strip()
+    if not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+:[A-Za-z0-9._-]+", toolchain):
+        raise FleetError("main's lean-toolchain is not a toolchain name")
+    # The builder's scope spelling (ci_tree_guest.newest_published).
+    scope = toolchain.replace("/", "--").replace(":", "---")
+    try:
+        _request(map_url(scope, commit), method="HEAD")
+    except urllib.error.HTTPError as error:
+        if error.code in (403, 404):
+            return commit, False
+        raise
+    return commit, True
+
+
+def published_news(state, now):
+    """True when main's tip has a published map no entry or recent build has; None if unknown.
+
+    The answer is cached in builder.json for PROBE_SECONDS. Any failure answers None, and the
+    caller then keeps today's CHECK_SECONDS schedule.
+    """
+    probe = state.get("probe") if isinstance(state.get("probe"), dict) else {}
+    if not 0 <= now - probe.get("at", 0) < PROBE_SECONDS:
+        try:
+            commit, published = probe_main()
+            probe = dict(at=now, commit=commit, published=published)
+        except (FleetError, OSError, ValueError, urllib.error.URLError) as error:
+            probe = dict(at=now, error=f"{type(error).__name__}: {error}"[:200])
+        state["probe"] = probe
+        atomic(root() / "builder.json", state)
+    if probe.get("error") or not isinstance(probe.get("commit"), str):
+        return None
+    if not probe.get("published"):
+        return False
+    known = {ready.get("commit") for _, ready in entries()[:1]}
+    last = state.get("last_result") if isinstance(state.get("last_result"), dict) else {}
+    if last.get("outcome") in ("published", "unchanged"):
+        known.add(last.get("commit"))
+    return probe["commit"] not in known
 
 
 def tick(config):

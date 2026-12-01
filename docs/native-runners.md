@@ -299,7 +299,13 @@ stopped. Collection keeps every leased entry and the newest two. It retires the 
 renaming them out of `entries/` under the lock, and removes them in a background unit.
 The guest's disk scan excludes the bind.
 
-Builds run at most once per host at a time. The controller checks every 30 minutes and
+Builds run at most once per host at a time. Every 5 minutes the controller asks, with
+`git ls-remote` and two small HTTP requests, whether main's tip has a published revision
+map that the newest entry and the last build lack, and starts a build as soon as it does.
+A landing fast-forwards main to a staging tip whose map was published before it landed, so
+a new entry starts within minutes of the landing. While that probe answers, a full builder
+check with nothing new runs only every two hours, to catch a key change on an unchanged
+commit; if the probe cannot answer, the controller checks every 30 minutes as before. It
 skips an entry younger than 45 minutes. It also skips when the commit and the key are
 both unchanged; a new wrapper or watchdog alone does trigger a rebuild. It backs off two
 hours after a failure. It never builds with four entries present, or with less than
