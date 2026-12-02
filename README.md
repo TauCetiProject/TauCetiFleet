@@ -539,8 +539,10 @@ The host serves staging compiler requests first and accounts for all grants in
 one shared ramp allowance: starts granted in the last quarter second count against
 free RAM above the guest's margin at 2 GiB each, the peak RSS of a typical file
 (above 99.5% of the files measured on 3 Nov 2026), provided that one measured worst
-file among them would still leave the one-file margin free. When less RAM is free,
-each start counts as a worst file, as before. Margins stay as described above, so a
+file among them would still leave the one-file margin free. With less than one worst
+file free above the guest's margin, or too little above the one-file margin for a
+worst file and a typical one, each start counts as a worst file, as before, so starts
+are no faster when RAM is short. Margins stay as described above, so a
 genuinely large file still finds room. With about 30 GiB available this allows six
 starts per quarter second instead of two or three; on tauchonki on 2 Dec 2026 the
 nightly's small files waited 1 to 3 s each for a start with 28 to 30 GiB free.

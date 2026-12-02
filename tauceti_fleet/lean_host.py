@@ -59,12 +59,16 @@ def window_starts(available, headroom, floor):
     file and the others are typical, RAM above ``floor`` still covers them all. Two
     unusually large files in one window can reach into the margin, as compilers
     already running can when they grow together. Never fewer starts than one worst
-    file per start allowed, the earlier pacing.
+    file per start allowed, the earlier pacing. Near the margin, with less than one
+    worst file free above it, the earlier pacing applies unchanged, so starts are
+    no faster when RAM is short.
     """
     budget = available - headroom
     if budget <= 0:
         return 0
     worst = lean_pressure.WORST_FILE_RSS_BYTES
+    if budget < worst:
+        return 1
     typical = min(math.ceil(budget / TYPICAL_FILE_RSS_BYTES),
                   1 + math.floor((available - floor - worst) / TYPICAL_FILE_RSS_BYTES))
     return max(math.ceil(budget / worst), typical)

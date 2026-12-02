@@ -65,13 +65,20 @@ class WindowStarts(unittest.TestCase):
         self.assertEqual(earlier(30 * GIB, TWO_FILE), 2)
         self.assertEqual(lean_host.window_starts(30 * GIB, TWO_FILE, ONE_FILE), 6)
 
-    def test_little_room_above_the_margin_keeps_the_earlier_pacing(self):
-        # Under a worst file above the staging margin, a window holds what it did before.
-        for available in (ONE_FILE + GIB, ONE_FILE + WORST - 1, TWO_FILE + GIB):
-            for headroom in (ONE_FILE, TWO_FILE):
-                if available - ONE_FILE < WORST + TYPICAL:
-                    self.assertEqual(lean_host.window_starts(available, headroom, ONE_FILE),
-                                     earlier(available, headroom))
+    def test_near_the_margin_starts_are_no_faster(self):
+        # Under one worst file above the guest's own margin, or too little room above the
+        # staging margin for a worst file and a typical one, a window holds what it did before.
+        near = 0
+        for available, headroom in self.grid():
+            if available - headroom < WORST or available - ONE_FILE < WORST + TYPICAL:
+                near += 1
+                self.assertEqual(lean_host.window_starts(available, headroom, ONE_FILE),
+                                 earlier(available, headroom))
+        self.assertGreater(near, 0)
+        # tauchonki stalled with 12-17 GiB free on 2 Dec 2026 (01:22-01:28 AEDT); at the
+        # two-file margin, starts stay one per window up to a worst file above it.
+        for gib in (17, 20, 22, 25, 27):
+            self.assertLessEqual(lean_host.window_starts(gib * GIB, TWO_FILE, ONE_FILE), 1)
 
 
 class PublisherPacing(unittest.TestCase):
