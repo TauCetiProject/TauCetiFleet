@@ -1,0 +1,149 @@
+"""The host paces CI compiler starts by a typical file's RAM, keeping room for one worst file."""
+
+import json
+import math
+import os
+import socket
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
+
+from tauceti_fleet import ci_priority, lean_host, lean_pressure, store
+
+GIB = 1024**3
+TOTAL = 112 * GIB
+WORST = lean_pressure.WORST_FILE_RSS_BYTES
+TYPICAL = lean_host.TYPICAL_FILE_RSS_BYTES
+ONE_FILE = ci_priority.headroom(TOTAL, staging=True)
+TWO_FILE = ci_priority.headroom(TOTAL)
+
+
+def earlier(available, headroom):
+    """The pacing before: every start in the window counted as the worst file."""
+    return max(0, math.ceil((available - headroom) / WORST))
+
+
+class WindowStarts(unittest.TestCase):
+    def grid(self):
+        for tenth in range(0, 1200):
+            for headroom in (ONE_FILE, TWO_FILE):
+                yield tenth * GIB // 10, headroom
+
+    def test_nothing_starts_at_or_below_the_margin(self):
+        for headroom in (ONE_FILE, TWO_FILE):
+            self.assertEqual(lean_host.window_starts(headroom, headroom, ONE_FILE), 0)
+            self.assertEqual(lean_host.window_starts(headroom - GIB, headroom, ONE_FILE), 0)
+            self.assertEqual(lean_host.window_starts(0, headroom, ONE_FILE), 0)
+
+    def test_never_fewer_starts_than_before(self):
+        for available, headroom in self.grid():
+            self.assertGreaterEqual(lean_host.window_starts(available, headroom, ONE_FILE),
+                                    earlier(available, headroom))
+
+    def test_extra_starts_leave_room_for_a_worst_file_above_the_staging_margin(self):
+        extra = 0
+        for available, headroom in self.grid():
+            n = lean_host.window_starts(available, headroom, ONE_FILE)
+            if n > earlier(available, headroom):
+                extra += 1
+                # Typical starts fit above the guest's own margin ...
+                self.assertLess((n - 1) * TYPICAL, available - headroom)
+                # ... and one worst file among them still leaves the one-file margin free.
+                self.assertLessEqual(WORST + (n - 1) * TYPICAL, available - ONE_FILE)
+        self.assertGreater(extra, 0)
+
+    def test_tauchonki_nightly_window_admits_twice_as_many(self):
+        # 2 Dec 2026 14:08Z: 28-30 GiB available, nightly relieved to the one-file margin.
+        self.assertEqual(earlier(28 * GIB, ONE_FILE), 3)
+        self.assertEqual(lean_host.window_starts(28 * GIB, ONE_FILE, ONE_FILE), 5)
+        self.assertEqual(earlier(30 * GIB, ONE_FILE), 3)
+        self.assertEqual(lean_host.window_starts(30 * GIB, ONE_FILE, ONE_FILE), 6)
+        # The same RAM at the two-file margin: two starts before.
+        self.assertEqual(earlier(30 * GIB, TWO_FILE), 2)
+        self.assertEqual(lean_host.window_starts(30 * GIB, TWO_FILE, ONE_FILE), 6)
+
+    def test_little_room_above_the_margin_keeps_the_earlier_pacing(self):
+        # Under a worst file above the staging margin, a window holds what it did before.
+        for available in (ONE_FILE + GIB, ONE_FILE + WORST - 1, TWO_FILE + GIB):
+            for headroom in (ONE_FILE, TWO_FILE):
+                if available - ONE_FILE < WORST + TYPICAL:
+                    self.assertEqual(lean_host.window_starts(available, headroom, ONE_FILE),
+                                     earlier(available, headroom))
+
+
+class PublisherPacing(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        environment = patch.dict(os.environ, TAUCETI_FLEET_STATE=str(self.root))
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.clock = 1000.0
+        self.cpu = [0, 0]
+        self.available = 30 * GIB
+        directory = self.root / "vms" / "nightly"
+        directory.mkdir(parents=True)
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(listener.close)
+        listener.bind(str(directory / "pressure.sock"))
+        listener.listen()
+        listener.settimeout(1)
+        store.atomic(self.root / "status.json", dict(ci_vms=[dict(directory=str(directory), ci_kinds=["nightly"])]))
+        with patch.object(lean_pressure, "cpu_sample", side_effect=self.cpu_sample):
+            self.publisher = lean_host.Publisher(collect=False)
+        self.addCleanup(self.publisher.close)
+        self.step(0)
+        self.client, _ = listener.accept()
+        self.addCleanup(self.client.close)
+        self.client.settimeout(1)
+        self.client.recv(65536)
+        self.request = 0
+
+    def cpu_sample(self):
+        self.cpu[0] += 100
+        self.cpu[1] += 90
+        return tuple(self.cpu)
+
+    def step(self, advance):
+        self.clock += advance
+        with patch.object(lean_pressure, "cpu_sample", side_effect=self.cpu_sample), \
+                patch.object(lean_host, "worker_cpu", return_value=0), \
+                patch.object(lean_host.time, "time", return_value=self.clock), \
+                patch.object(lean_host.time, "monotonic", return_value=self.clock), \
+                patch.object(lean_pressure, "memory", return_value=(TOTAL, self.available)):
+            self.publisher.step()
+
+    def ask(self, waiting, advance):
+        self.request += 1
+        self.client.sendall(f"{self.request}:{waiting}\n".encode())
+        self.step(advance)
+        return json.loads(self.client.recv(65536).decode().splitlines()[-1])
+
+    def test_a_window_holds_typical_starts_then_reopens(self):
+        frame = self.ask(42, 1)
+        self.assertEqual(frame["memory_margin"], "two_file")
+        self.assertEqual(frame["starts"], lean_host.window_starts(30 * GIB, TWO_FILE, ONE_FILE))
+        self.assertEqual(frame["starts"], 6)
+        report = store.read(self.root / "lean-host-pressure.json")["start_pacing"]
+        self.assertEqual(report["window_starts"], 6)
+        self.assertEqual(report["typical_file_gib"], 2)
+        # The window is full until its starts age out.
+        self.assertEqual(self.ask(42, lean_host.RAMP_SECONDS / 2)["permit"], 0)
+        self.assertEqual(self.ask(42, lean_host.RAMP_SECONDS)["starts"], 6)
+
+    def test_a_partly_used_window_grants_the_rest(self):
+        self.assertEqual(self.ask(4, 1)["starts"], 4)
+        self.assertEqual(self.ask(42, 0.05)["starts"], 2)
+        self.assertEqual(self.ask(42, 0.05)["permit"], 0)
+
+    def test_tight_ram_falls_back_to_one_start_per_worst_file(self):
+        self.available = int(TWO_FILE + 1.5 * GIB)
+        self.assertEqual(self.ask(42, 1)["starts"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

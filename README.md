@@ -536,7 +536,15 @@ ignore it. `status` shows a `CI memory relief` line while it applies or while wo
 waits hold it off.
 
 The host serves staging compiler requests first and accounts for all grants in
-one shared ramp allowance. Reserved staging guests need no API classification;
+one shared ramp allowance: starts granted in the last quarter second count against
+free RAM above the guest's margin at 2 GiB each, the peak RSS of a typical file
+(above 99.5% of the files measured on 3 Nov 2026), provided that one measured worst
+file among them would still leave the one-file margin free. When less RAM is free,
+each start counts as a worst file, as before. Margins stay as described above, so a
+genuinely large file still finds room. With about 30 GiB available this allows six
+starts per quarter second instead of two or three; on tauchonki on 2 Dec 2026 the
+nightly's small files waited 1 to 3 s each for a start with 28 to 30 GiB free.
+`lean-host-pressure.json` reports the window as `start_pacing`. Reserved staging guests need no API classification;
 shared guests are classified once per job from trusted GitHub event/title data
 and a matching active runner assignment,
 with a two-minute retry backoff on read failures. Guest notices cannot assert

@@ -113,9 +113,10 @@ class StagingPriority(unittest.TestCase):
         self.assertEqual(frame['observed_memory_available'],12*GIB)
 
     def test_staging_starts_are_paced_by_free_shared_memory_before_ordinary_ci(self):
-        pr,stage=self.publisher_frames(available=50,busy_cpu=False)
+        pr,stage=self.publisher_frames(available=50,busy_cpu=False,stage_waiters=96)
         self.assertEqual(stage['permit'],1)
-        self.assertEqual(stage['starts'],5)
+        # One worst file and 15 typical files fit above the one-file margin.
+        self.assertEqual(stage['starts'],16)
         self.assertEqual(pr['permit'],0)
 
     def test_reserved_staging_can_boot_with_less_headroom_and_keeps_boot_margin(self):
