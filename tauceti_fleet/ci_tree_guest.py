@@ -10,6 +10,8 @@ so it imports nothing from Fleet.
         Print the newest first-parent commit of REF whose Lake revision map is published.
     tauceti_ci_tree.py verify --project DIR --commit SHA --map FILE --hasher FILE --watchdog DIR --report FILE
         Prune the builder's `.lake` to what the entry needs and check all of it, failing closed.
+    tauceti_ci_tree.py toolchain-record --toolchain DIR --pin PIN --record FILE
+        Describe the copy of the entry's official toolchain that the entry ships for guests.
 
 `verify` runs in the builder guest after a restore-only `lake build`. It executes no project
 code: it reads files, asks Git about package checkouts and hashes outputs with the toolchain's
@@ -520,6 +522,34 @@ def verify(project, commit, map_path, hasher, watchdog, *, hash_function=None, l
                 verify_seconds=round(time.monotonic() - started, 1))
 
 
+# The official release pins elan installs as `leanprover--lean4---<version>` (Tools'
+# toolchain_snapshot.py uses the same rule).
+OFFICIAL_PIN = re.compile(r"leanprover/lean4:(v[0-9][A-Za-z0-9.\-]*)")
+
+
+def toolchain_name(pin):
+    match = OFFICIAL_PIN.fullmatch(pin)
+    if not match:
+        raise Invalid("the entry's toolchain is not an official Lean release")
+    return "leanprover--lean4---" + match[1]
+
+
+def toolchain_record(toolchain, pin):
+    """What the host publishes about the toolchain copy an entry ships.
+
+    The copy is the elan installation this builder restored and verified the entry with, so a
+    guest whose pin is the same exact release can bind it read-only instead of installing it.
+    """
+    toolchain = Path(toolchain)
+    name = toolchain_name(pin)
+    if toolchain.name != name or toolchain.is_symlink() or not toolchain.is_dir():
+        raise Invalid("the toolchain copy is not the pin's elan toolchain directory")
+    for executable in ("bin/lean", "bin/lake"):
+        if not (toolchain / executable).is_file() or not os.access(toolchain / executable, os.X_OK):
+            raise Invalid(f"the toolchain copy lacks {executable}")
+    return dict(pin=pin, name=name, digest=tree_digest(toolchain))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = parser.add_subparsers(dest="action", required=True)
@@ -535,6 +565,9 @@ def main(argv=None):
     v = sub.add_parser("verify")
     for name in ("project", "commit", "map", "hasher", "watchdog", "report"):
         v.add_argument("--" + name, required=True)
+    t = sub.add_parser("toolchain-record")
+    for name in ("toolchain", "pin", "record"):
+        t.add_argument("--" + name, required=True)
     args = parser.parse_args(argv)
     if args.action == "key":
         value, digest = key(args.project, args.watchdog, args.wrapper)
@@ -542,6 +575,12 @@ def main(argv=None):
         return 0
     if args.action == "newest-published":
         print(newest_published(args.repo, args.ref, args.limit, args.map_out))
+        return 0
+    if args.action == "toolchain-record":
+        record = toolchain_record(args.toolchain, args.pin.strip())
+        temporary = Path(args.record).with_suffix(".next")
+        temporary.write_text(json.dumps(record, sort_keys=True) + "\n")
+        temporary.replace(args.record)
         return 0
     try:
         report = verify(args.project, args.commit, args.map, args.hasher, args.watchdog)

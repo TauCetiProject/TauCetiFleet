@@ -280,6 +280,19 @@ resolve, through its whole chain, inside the entry. The host records a stat inve
 then renames the entry into `entries/` under the collection lock. Modes stay as Lake
 left them: read-only comes from the bind, not from write bits.
 
+The entry also ships the official Lean toolchain the builder installed and verified the
+tree with, at `toolchain/<name>/` (for example `toolchain/leanprover--lean4---v4.36.0/`),
+so a PR job whose `lean-toolchain` is that exact release can bind it read-only instead of
+installing it (about 3.3 GB and 19,000 files a job). After verification the builder copies
+its elan toolchain directory into a reserved directory of the tree and records its pin,
+name and content digest (`tauceti_ci_tree.py toolchain-record`). Publication moves the copy
+out of the tree before the tree's inventory, so `lake/` stays exactly what was verified.
+The copy must be one directory named for an official release equal to the key's toolchain,
+and pass the same structure check, with its own `toolchain-inventory.jsonl.gz`. Then
+`ready.json` gains a `toolchain` record (pin, name, digest, files, bytes). Anything else
+drops the copy and publishes the entry without it, and jobs install the toolchain as
+before.
+
 The entry's key (`ready.json`) names everything that decides whether a job's traces match:
 
 - the toolchain, and Lean's Git hash and binary;

@@ -7,6 +7,9 @@ Layout under ``data_dir()/ci-tree/v1``:
 * ``entries/<id>/``: one immutable entry. ``lake/`` is a complete ``.lake`` as CI's trusted steps
   leave it for one published ``main`` commit, ``ready.json`` its key and summary, and
   ``inventory.jsonl.gz`` the stat record of every file, taken after the final permission state.
+  Optionally ``toolchain/<name>/``: the official Lean toolchain the builder restored and verified
+  ``lake/`` with, which guests whose pin is that exact release bind instead of installing it
+  (``ready.json``'s ``toolchain`` record, with ``toolchain-inventory.jsonl.gz``).
 * ``staging/<id>/``: a builder instance, and an entry being assembled before its atomic rename.
 * ``trash/<id>/``: entries collection has retired, awaiting removal.
 * ``leases/<id>/<instance>``: one file per guest using the entry.
@@ -47,8 +50,8 @@ INSTANCE = re.compile(r"[a-f0-9]{16}")
 KEEP = 2
 # Never build while this many entries exist (leased ones included): a disk bound.
 MAX_ENTRIES = 4
-# A build's peak is its entry (38 GB measured) plus its rootfs, toolchain and Mathlib download
-# scratch: 60 GiB bounds it. After that, two guest starts must still pass their own 48 GiB
+# A build's peak is its entry (38 GB measured, plus a 3.3 GB toolchain copy) plus its rootfs,
+# toolchain and Mathlib download scratch: 60 GiB bounds it. After that, two guest starts must still pass their own 48 GiB
 # start checks, with the 8 GiB host margin on top.
 BUILD_PEAK_GIB = 60
 BUILD_FREE_GIB = BUILD_PEAK_GIB + 2 * 48 + 8
@@ -64,6 +67,9 @@ RUNNER_UID = RUNNER_GID = 1000
 # Run as `python -m`, where __name__ would be __main__.
 MODULE = "tauceti_fleet.ci_tree"
 ISOLATION = ("TAUCETI_FLEET_STATE", "TAUCETI_FLEET_DATA", "TAUCETI_FLEET_CONFIG")
+# Where the builder leaves its toolchain copy inside the tree; publication moves it out of lake/.
+TOOLCHAIN_STAGE = ".tauceti-entry-toolchain"
+OFFICIAL_PIN = re.compile(r"leanprover/lean4:(v[0-9][A-Za-z0-9.\-]*)")
 
 BUILD_SCRIPT = r"""#!/bin/bash
 # Builds one shared-tree entry: the .lake pr-build.yml's trusted steps leave for a published
@@ -129,6 +135,17 @@ phase build
 phase verify
 python3 "$TOOL" verify --project pr --commit "$commit" --map "$RUNNER_TEMP/published-map.jsonl" \
   --hasher gate/scripts/CacheHash.lean --watchdog "$watchdog" --report "$REPORT"
+phase toolchain-copy
+# The toolchain the entry was just restored and verified with, for guests with the same exact pin
+# to bind read-only instead of installing it (about 3.3 GB and 19,000 files a job). Optional: on
+# any failure the entry ships without it and guests install the toolchain as before.
+stage=pr/.lake/.tauceti-entry-toolchain
+if ! { real_root=$("$(cd pr && elan which lean)" --print-prefix) && test -d "$real_root" \
+       && mkdir "$stage" && cp -a "$real_root" "$stage/" \
+       && python3 "$TOOL" toolchain-record --toolchain "$stage/$(basename "$real_root")" \
+            --pin "$(cat pr/lean-toolchain)" --record /fleet-link/telemetry/ci-tree-toolchain.json; }; then
+  rm -rf "$stage" /fleet-link/telemetry/ci-tree-toolchain.json
+fi
 phase done
 """
 
@@ -465,7 +482,8 @@ def build(instance, directory):
         elif code != 0 or report.get("ok") is not True:
             result.update(outcome="failed", error=str(report.get("error") or f"builder exited {code}")[:500])
         else:
-            result.update(outcome="published", **publish(directory, report))
+            toolchain = native_runner.shared_json(instance / "control/telemetry/ci-tree-toolchain.json", None)
+            result.update(outcome="published", **publish(directory, report, toolchain))
     except (FleetError, OSError, ValueError, KeyError) as error:
         result.update(outcome="failed", error=f"{type(error).__name__}: {error}"[:500])
     result["seconds"] = round(time.time() - started, 1)
@@ -481,7 +499,43 @@ def _phases(path):
         return None
 
 
-def publish(directory, report):
+def toolchain_name(pin):
+    match = OFFICIAL_PIN.fullmatch(pin) if isinstance(pin, str) else None
+    return "leanprover--lean4---" + match[1] if match else None
+
+
+def ship_toolchain(entry, record, key):
+    """Check the builder's toolchain copy at ``entry/toolchain``; its ready record, or None.
+
+    It must be one elan toolchain directory named for an official release pin equal to the
+    entry key's toolchain, with the guest's record of it, and pass the same structure check as
+    ``lake/``. Anything else means the entry ships without it, never that publication fails.
+    """
+    pin = (key or {}).get("toolchain") if isinstance(key, dict) else None
+    name = toolchain_name(pin)
+    directory = entry / "toolchain"
+    if (name is None or not isinstance(record, dict) or record.get("pin") != pin or record.get("name") != name
+            or not isinstance(record.get("digest"), str) or not re.fullmatch(r"[0-9a-f]{64}", record["digest"])):
+        return None
+    try:
+        children = sorted(path.name for path in directory.iterdir())
+    except OSError:
+        return None
+    if children != [name] or (directory / name).is_symlink() or not (directory / name).is_dir():
+        return None
+    inventory = entry / "toolchain-inventory.jsonl.gz"
+    checked = run(["unshare", "--user", "--map-auto", "--map-root-user", sys.executable, "-m", MODULE,
+                   "inventory", directory, inventory], timeout=3600, check=False)
+    if checked.returncode != 0:
+        inventory.unlink(missing_ok=True)
+        return None
+    summary = json.loads(checked.stdout.strip().splitlines()[-1])
+    os.chmod(inventory, 0o644)
+    return dict(pin=pin, name=name, digest=record["digest"], files=summary["files"], bytes=summary["bytes"],
+                inventory_sha256=summary["inventory_sha256"])
+
+
+def publish(directory, report, toolchain=None):
     """Check the tree's structure, record its inventory and rename it into entries/ atomically."""
     commit = report.get("commit")
     if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
@@ -494,6 +548,11 @@ def publish(directory, report):
     entry = directory / "entry"
     entry.mkdir(mode=0o755)
     # The tree is owned by the guest's mapped runner; moving a directory needs its owner's rights.
+    # The toolchain copy leaves the tree first, so lake/ is exactly what the guest verified.
+    staged = directory / "tree" / TOOLCHAIN_STAGE
+    if staged.exists() or staged.is_symlink():
+        run(["unshare", "--user", "--map-auto", "--map-root-user", "mv", "-T", "--", staged, entry / "toolchain"],
+            timeout=60)
     run(["unshare", "--user", "--map-auto", "--map-root-user", "mv", "-T", "--", directory / "tree", entry / "lake"],
         timeout=60)
     inventory = entry / "inventory.jsonl.gz"
@@ -503,17 +562,28 @@ def publish(directory, report):
         detail = (checked.stdout.strip().splitlines() or checked.stderr.strip().splitlines() or ["no detail"])[-1]
         raise FleetError("structure check failed: " + detail[:300])
     summary = json.loads(checked.stdout.strip().splitlines()[-1])
+    shipped = None
+    if (entry / "toolchain").exists() or (entry / "toolchain").is_symlink():
+        shipped = ship_toolchain(entry, toolchain, report.get("key"))
+        if shipped is None:
+            (root() / "trash").mkdir(parents=True, exist_ok=True, mode=0o700)
+            run(["unshare", "--user", "--map-auto", "--map-root-user", "mv", "-T", "--", entry / "toolchain",
+                 root() / "trash" / ("toolchain-" + identity)], timeout=60)
+            remove_async(root() / "trash" / ("toolchain-" + identity))
     ready = dict(version=1, id=identity, commit=commit, key=report.get("key"), key_digest=report["key_digest"],
                  created_at=time.time(), files=summary["files"], bytes=summary["bytes"],
                  inventory_sha256=summary["inventory_sha256"], verifier={k: report.get(k) for k in (
                      "modules", "root_traces", "unmapped_root_traces", "package_outputs", "artifacts",
                      "hashed_files", "removed", "verify_seconds")})
+    if shipped is not None:
+        ready["toolchain"] = shipped
     atomic(entry / "ready.json", ready)
     os.chmod(entry / "ready.json", 0o644)
     os.chmod(inventory, 0o644)
     with locked(root() / "collection.lock"):
         os.rename(entry, root() / "entries" / identity)
-    return dict(entry=identity, commit=commit, files=summary["files"], bytes=summary["bytes"])
+    return dict(entry=identity, commit=commit, files=summary["files"], bytes=summary["bytes"],
+                toolchain=shipped["name"] if shipped else None)
 
 
 def inventory(tree, output):
