@@ -318,11 +318,15 @@ child process killed after 30 seconds, whether main's tip has a published revisi
 that the newest entry and the last build lack, and starts a build as soon as it does. A
 landing fast-forwards main to a staging tip whose map was published before it landed, so a
 new entry starts within minutes of the landing. While the probe finds nothing new, a full
-builder check runs only every two hours, to catch a key change on an unchanged commit. If
+builder check runs only every two hours, to catch a key change on an unchanged commit
+(Tools' watchdog). A Fleet update that changes the key's host-side inputs, the
+`tauceti-lean` wrapper or the key's code (`ci_tree_guest.py`), makes every job miss the
+newest entry, so the controller starts a check at its next tick, whatever the entry's age;
+each build attempt records the digest of those files it ran with. If
 the probe fails, or main's new tip has no published map (a push outside the queue), the
-controller checks every 30 minutes as before. It skips an entry younger than 45 minutes. It also skips when the commit and the key are
+controller checks every 30 minutes as before. Otherwise it skips an entry younger than 45 minutes. It also skips when the commit and the key are
 both unchanged; a new wrapper or watchdog alone does trigger a rebuild. It backs off two
-hours after a failure. It never builds with four entries present, or with less than
+hours after a failure, including a failure to set up the builder. It never builds with four entries present, or with less than
 164 GiB free. That covers the builder's 60 GiB peak (entry, rootfs, toolchain and
 download scratch), two guests' 48 GiB start checks and the 8 GiB margin. Each entry is
 about 38 GB and 1.3 million files. `status.json` reports `ci_shared_tree`, and
