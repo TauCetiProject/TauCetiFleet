@@ -1030,33 +1030,21 @@ def _both_forge_within_maximum(config):
 # Worker states that hold no work in progress.
 IDLE_STATES = {"idle", "waiting-capacity", "waiting-budget", "waiting-quota", "backoff", "stopped", "exited"}
 
-def ci_memory_relief(config, pressure, target, statuses):
-    """Let ordinary CI compilers use staging's one-file RAM margin (lean_host.memory_relief).
+def ci_memory_relief(config):
+    """Whether ordinary CI compilers may use staging's one-file RAM margin on this host.
 
-    Only while worker admission is paused for host RAM and no worker round is running:
-    the paused workers resume above the two-file margin anyway, so CI can use that memory
-    and the idle CPU (tauchonki nightly, 1 Dec 2026: 5 compilers ran, 42 waited, CPU 87%
-    idle). Any running round, unknown state or other pause keeps the normal margin.
+    The pressure publisher applies it only to a guest whose compilers have waited for a
+    start continuously for a while, and suspends it while a worker compiler has waited
+    too long (lean_host.Publisher.step). It needs no worker pause: under nightly load
+    worker admission flaps between 0 and the ceiling every few minutes and about 20 rounds
+    stay in flight, so the earlier rule (paused for RAM and no round running) never held
+    (tauchonki, 2 Dec 2026: 35 nightly compilers waited against 12 running). Running
+    rounds lose nothing: their compilers wait at the two-file margin, the worker slice's
+    memory.high already leaves CI one worst-case file (worker_cache_headroom), and a
+    launched API session continues whatever worker admission says. Hosts without
+    workers keep the normal margin.
     """
-    return bool(config["workers_enabled"] and "host memory headroom low" in pressure and target == 0
-                and not any(worker_may_be_in_round(w) for w in statuses))
-
-
-# States in which a live worker runs no round that could proceed while admission is closed.
-# A round's unlaunched API context waits as waiting-capacity until admission reopens, and
-# backoff follows a round that exited. A launched session may wait for budget or quota and
-# then continue regardless of admission; the loop clears phase before each new round, so
-# those waits count only without a phase.
-RELIEF_IDLE_STATES = {"idle", "waiting-capacity", "backoff", "stopped", "exited"}
-
-
-def worker_may_be_in_round(status):
-    if status.get("alive") is False:
-        return False
-    state = status.get("state")
-    if state in RELIEF_IDLE_STATES:
-        return False
-    return not (state in ("waiting-budget", "waiting-quota") and not status.get("phase"))
+    return bool(config["workers_enabled"])
 
 
 def worker_statuses():
@@ -1738,7 +1726,7 @@ def daemon():
                         worker_memory=memory,
                         repair_memory=repair_memory,
                         memory_pressure=pressure,
-                        ci_memory_relief=ci_memory_relief(config, pressure, target, statuses),
+                        ci_memory_relief=ci_memory_relief(config),
                         resources=caps,
                         drive_io=drives.poll(),
                         ci_shared_tree=tree_state,

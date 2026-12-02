@@ -29,31 +29,28 @@ def slice_cpu(name):
 
 
 # The controller rewrites status.json every few seconds. An older relief flag
-# may describe workers which have since resumed, so it lapses to the normal margin.
+# may come from a controller which has stopped, so it lapses to the normal margin.
 RELIEF_STATUS_SECONDS = 30
+# Relief starts once an ordinary guest's compilers have waited for starts this long
+# without a gap of RELIEF_GAP_SECONDS. A build briefly short of RAM keeps the normal margin.
+RELIEF_ENGAGE_SECONDS = 120
+RELIEF_GAP_SECONDS = 60
+# While a worker compiler has waited this long, ordinary CI uses the two-file margin, so
+# worker and CI compilers again compete on equal terms and a round's build cannot starve
+# behind a long CI backlog. It also covers rounds whose agent runs builds under a time limit.
+RELIEF_WORKER_WAIT_SECONDS = 180
 
 
-def memory_relief(status, admission, now):
-    """Whether ordinary CI may use staging's one-file RAM margin.
+def memory_relief(status, now):
+    """Whether the controller lets starved ordinary CI use staging's one-file RAM margin.
 
-    The controller sets ``ci_memory_relief`` only while worker admission is paused
-    for memory and no worker round is running. The second worst-file margin
-    then protects nothing but the paused workers' resume threshold, which lies
-    above it, so CI can use RAM which would otherwise sit idle with the CPU.
-    The controller publishes admission.json before status.json, so a reopened
-    worker admission ends relief at once, before the status catches up.
+    The controller sets ``ci_memory_relief`` on hosts which run workers
+    (host.ci_memory_relief); the publisher then applies it per guest
+    (Publisher.step). A stale or missing status keeps the two-file margin.
     """
     at = status.get("observed_at")
     return (status.get("ci_memory_relief") is True and type(at) in (int, float)
-            and 0 <= now - at <= RELIEF_STATUS_SECONDS
-            and isinstance(admission, dict) and admission.get("workers") == [])
-
-
-def admission():
-    try:
-        return read(state_dir() / "admission.json", None)
-    except FleetError:
-        return None
+            and 0 <= now - at <= RELIEF_STATUS_SECONDS)
 
 
 def worker_cpu():
@@ -73,6 +70,9 @@ class Publisher:
         self.granted_at = {}
         self.recent = []
         self.turn = 0
+        # Per guest: monotonic start and last sighting of its unbroken compiler backlog.
+        self.backlog_since = {}
+        self.backlog_seen = {}
         try:
             saved = read(state_dir() / "lean-statistics.json", {})
             if not isinstance(saved, dict):
@@ -180,8 +180,12 @@ class Publisher:
         )
         staging_paths = {Path(v["directory"]) / "pressure.sock" for v in ci_priority.receipts(status)
                          if v.get("directory") and ci_priority.staging(v)}
-        relief = memory_relief(status, admission(), time.time())
+        relief = memory_relief(status, time.time())
+        worker_wait = self.worker_oldest_wait()
+        # Unknown worker waits (no collector) also suspend relief.
+        workers_waiting_long = worker_wait is None or worker_wait >= RELIEF_WORKER_WAIT_SECONDS
         relieved = 0
+        starved = 0
         for path in list(self.remote_statistics):
             if Path(path) not in paths and (path not in owned if owned is not None else not status):
                 self.archive_statistics(path)
@@ -191,6 +195,8 @@ class Publisher:
             self.buffers.pop(path, None)
             self.granted.pop(path, None)
             self.granted_at.pop(path, None)
+            self.backlog_since.pop(path, None)
+            self.backlog_seen.pop(path, None)
             if owned is not None and str(path) not in owned:
                 self.archive_statistics(str(path))
         ordered = sorted(paths)
@@ -235,9 +241,11 @@ class Publisher:
                     pass
                 request, waiting = self.pending.get(path, (0, 0))
                 staging = path in staging_paths
+                backlog = self.backlog(path, request, now)
+                starved += not staging and backlog
                 # While a staging guest waits, ordinary CI keeps the two-file margin, so the
                 # band between the margins stays staging's. Staging guests are served first.
-                one_file = (not staging and relief
+                one_file = (not staging and relief and backlog and not workers_waiting_long
                             and not any(self.pending.get(p, (0, 0))[0] for p in staging_paths))
                 relieved += one_file
                 headroom = ci_priority.headroom(total, staging=staging or one_file)
@@ -268,6 +276,8 @@ class Publisher:
                 self.pending.pop(path, None)
                 self.granted.pop(path, None)
                 self.granted_at.pop(path, None)
+                self.backlog_since.pop(path, None)
+                self.backlog_seen.pop(path, None)
         if time.time() - getattr(self, "reported_at", 0) >= 1:
             atomic(
                 state_dir() / "lean-host-pressure.json",
@@ -276,7 +286,9 @@ class Publisher:
                                            cpu_sleeps=False, memory_sleeps=True,
                                            headroom_gib=ci_priority.headroom(total, staging=True) / 1024**3,
                                            normal_headroom_gib=ci_priority.headroom(total) / 1024**3),
-                     ci_memory_relief=dict(active=relief, guests=relieved)),
+                     ci_memory_relief=dict(active=relief, guests=relieved, starved_guests=starved,
+                                           worker_oldest_wait=worker_wait,
+                                           held_for_workers=bool(relief and starved and workers_waiting_long))),
             )
             self.reported_at = time.time()
             workers = (
@@ -349,6 +361,36 @@ class Publisher:
                 if re.fullmatch(r"[a-f0-9]{16}", Path(path).parent.name) and lean_statistics.valid(stats)
             }
             atomic(state_dir() / "lean-statistics-report.json", report)
+
+    def backlog(self, path, request, now):
+        """Whether the guest's compilers have waited for starts for RELIEF_ENGAGE_SECONDS.
+
+        The guest sends a nonzero request every 50 ms while any compiler waits. Gaps up
+        to RELIEF_GAP_SECONDS (a moment with every waiter admitted) do not reset it.
+        """
+        if request:
+            if now - self.backlog_seen.get(path, now) > RELIEF_GAP_SECONDS:
+                self.backlog_since.pop(path, None)
+            self.backlog_since.setdefault(path, now)
+            self.backlog_seen[path] = now
+        elif path in self.backlog_since and now - self.backlog_seen[path] > RELIEF_GAP_SECONDS:
+            self.backlog_since.pop(path)
+            self.backlog_seen.pop(path)
+        since = self.backlog_since.get(path)
+        return since is not None and now - since >= RELIEF_ENGAGE_SECONDS
+
+    def worker_oldest_wait(self):
+        """Longest present wait of a worker compiler in seconds, or None when unknown.
+
+        Uses the snapshot taken with the last report (at most a second old). Compilers
+        too old to report to the collector count through the legacy process scan.
+        """
+        if not self.statistics:
+            return None
+        reported = self.last_workers.get("oldest_wait", 0.0)
+        legacy = getattr(self, "legacy", {}).get("oldest_observed", 0.0)
+        values = [v for v in (reported, legacy) if type(v) in (int, float) and math.isfinite(v)]
+        return max(values, default=0.0)
 
     def cpu_usage(self):
         now = time.monotonic()
