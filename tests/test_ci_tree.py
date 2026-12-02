@@ -433,7 +433,8 @@ class Publish(unittest.TestCase):
 
         def fake_run(args, **kwargs):
             args = [str(a) for a in args]
-            if args[-4:-1] == ["-c", 'test -e "$1" || test -L "$1"', "sh"]:
+            if args[:4] == ["unshare", "--user", "--map-auto", "--map-root-user"] \
+                    and args[4:-1] == ["sh", "-c", 'test -e "$1" || test -L "$1"', "sh"]:
                 return subprocess.CompletedProcess(args, 0 if os.path.lexists(args[-1]) else 1, "", "")
             if "mv" in args:
                 os.rename(args[-2], args[-1])
