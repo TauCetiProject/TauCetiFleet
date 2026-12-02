@@ -6,6 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; before tauceti_fleet
+
 from tauceti_fleet import capabilities, capacity, ci, cli, github, host, store, vm
 
 GIB = 1024**3

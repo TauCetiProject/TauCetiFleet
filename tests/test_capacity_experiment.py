@@ -7,6 +7,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from experiments import worker_capacity_20261018 as ramp
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; before tauceti_fleet
+
 from tauceti_fleet import host, store
 
 

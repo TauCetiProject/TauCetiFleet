@@ -5,6 +5,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; before tauceti_fleet
+
 from tauceti_fleet import drive_io, monitoring
 
 

@@ -957,7 +957,11 @@ python tests/host_priority.py
 Configuration: `~/.config/tauceti-fleet`; state: `~/.local/state/tauceti-fleet`;
 runtime/images: `~/.local/share/tauceti-fleet`. These roots support corresponding
 `TAUCETI_FLEET_CONFIG`, `TAUCETI_FLEET_STATE`, and `TAUCETI_FLEET_DATA` overrides
-for isolated tests. Credentials and runtime state are never part of release
+for isolated tests. Those overrides do not cover systemd user units, which Fleet
+writes under `~/.config/systemd/user` and drives with `systemctl --user`, so every
+test module imports `tests/fleet_test_home.py` first: it gives the run a temporary
+HOME and XDG directories and a recording `systemctl`, and fails the run if a real
+user unit names its temporary directory. Credentials and runtime state are never part of release
 archives. `release.json` pins the required TauCetiWorker commit.
 
 See [local validation](docs/validation.md) for measured rootless tests and the

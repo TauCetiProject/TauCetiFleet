@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; before tauceti_fleet
+
 from tauceti_fleet import cli, ci_overview, github, pool_activity as pools, remote, status_follow, store
 
 

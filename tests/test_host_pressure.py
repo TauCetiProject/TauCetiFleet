@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; before tauceti_fleet
+
 from tauceti_fleet import capacity, host, lean_guest, lean_host, lean_pressure, lean_runtime, store, vm
 
 GIB = 1024**3

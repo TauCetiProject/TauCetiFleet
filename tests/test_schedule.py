@@ -9,6 +9,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; before tauceti_fleet
+
 from tauceti_fleet import host, pool_activity, remote, schedule, store
 from tauceti_fleet.cli import main
 from tauceti_fleet.status_follow import render_with_cli

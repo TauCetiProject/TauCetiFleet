@@ -2,6 +2,8 @@
 
 import unittest
 
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; before tauceti_fleet
+
 from tauceti_fleet.capabilities import GIB, memory_accounting, memory_pressure
 
 
