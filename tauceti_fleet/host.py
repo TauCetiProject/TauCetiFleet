@@ -1030,6 +1030,18 @@ def _both_forge_within_maximum(config):
 # Worker states that hold no work in progress.
 IDLE_STATES = {"idle", "waiting-capacity", "waiting-budget", "waiting-quota", "backoff", "stopped", "exited"}
 
+def ci_memory_relief(config, pressure, target, statuses):
+    """Let ordinary CI compilers use staging's one-file RAM margin (lean_host.memory_relief).
+
+    Only while worker admission is paused for host RAM and no worker round is running:
+    the paused workers resume above the two-file margin anyway, so CI can use that memory
+    and the idle CPU (tauchonki nightly, 1 Dec 2026: 5 compilers ran, 42 waited, CPU 87%
+    idle). Any running round, unknown state or other pause keeps the normal margin.
+    """
+    return bool(config["workers_enabled"] and "host memory headroom low" in pressure and target == 0
+                and not any(w.get("alive") and w.get("state") not in IDLE_STATES for w in statuses))
+
+
 def worker_statuses():
     values = []
     for path in (state_dir() / "workers").glob("*.json"):
@@ -1709,6 +1721,7 @@ def daemon():
                         worker_memory=memory,
                         repair_memory=repair_memory,
                         memory_pressure=pressure,
+                        ci_memory_relief=ci_memory_relief(config, pressure, target, statuses),
                         resources=caps,
                         drive_io=drives.poll(),
                         ci_shared_tree=tree_state,

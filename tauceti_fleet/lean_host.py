@@ -28,6 +28,24 @@ def slice_cpu(name):
         return None
 
 
+# The controller rewrites status.json every few seconds. An older relief flag
+# may describe workers which have since resumed, so it lapses to the normal margin.
+RELIEF_STATUS_SECONDS = 30
+
+
+def memory_relief(status, now):
+    """Whether ordinary CI may use staging's one-file RAM margin.
+
+    The controller sets ``ci_memory_relief`` only while worker admission is paused
+    for memory and no worker round is running. The second worst-file margin
+    then protects nothing but the paused workers' resume threshold, which lies
+    above it, so CI can use RAM which would otherwise sit idle with the CPU.
+    """
+    at = status.get("observed_at")
+    return (status.get("ci_memory_relief") is True and type(at) in (int, float)
+            and 0 <= now - at <= RELIEF_STATUS_SECONDS)
+
+
 def worker_cpu():
     """Low-priority workers yield to CI; their CPU use must not block CI starts."""
     return slice_cpu("workers")
@@ -152,6 +170,8 @@ class Publisher:
         )
         staging_paths = {Path(v["directory"]) / "pressure.sock" for v in ci_priority.receipts(status)
                          if v.get("directory") and ci_priority.staging(v)}
+        relief = memory_relief(status, time.time())
+        relieved = 0
         for path in list(self.remote_statistics):
             if Path(path) not in paths and (path not in owned if owned is not None else not status):
                 self.archive_statistics(path)
@@ -205,7 +225,12 @@ class Publisher:
                     pass
                 request, waiting = self.pending.get(path, (0, 0))
                 staging = path in staging_paths
-                headroom = ci_priority.headroom(total, staging=staging)
+                # While a staging guest waits, ordinary CI keeps the two-file margin, so the
+                # band between the margins stays staging's. Staging guests are served first.
+                one_file = (not staging and relief
+                            and not any(self.pending.get(p, (0, 0))[0] for p in staging_paths))
+                relieved += one_file
+                headroom = ci_priority.headroom(total, staging=staging or one_file)
                 # Staging (the head batch) needs only one worst-file margin, so it is admitted
                 # after ordinary CI stops and waits only when the shared ceiling is nearly full.
                 credits = max(0, math.ceil((available - headroom) / lean_pressure.WORST_FILE_RSS_BYTES) - len(self.recent))
@@ -216,7 +241,8 @@ class Publisher:
                 remaining = sum(bool(self.pending.get(p, (0, 0))[0]) for p in ordered[ordered.index(path) :]
                                 if (p in staging_paths) == staging)
                 starts = min(256, waiting, math.ceil(credits / max(1, remaining))) if permit else 0
-                frame = (json.dumps(dict(ci_priority.frame(value, staging=staging), permit=permit, starts=starts), allow_nan=False) + "\n").encode()
+                frame = (json.dumps(dict(ci_priority.frame(value, staging=staging, one_file=one_file), permit=permit,
+                                         starts=starts), allow_nan=False) + "\n").encode()
                 self.clients[path].sendall(frame)
                 if permit:
                     self.granted[path] = permit
@@ -239,7 +265,8 @@ class Publisher:
                      staging_priority=dict(guests=sum(path in staging_paths for path in self.clients),
                                            cpu_sleeps=False, memory_sleeps=True,
                                            headroom_gib=ci_priority.headroom(total, staging=True) / 1024**3,
-                                           normal_headroom_gib=ci_priority.headroom(total) / 1024**3)),
+                                           normal_headroom_gib=ci_priority.headroom(total) / 1024**3),
+                     ci_memory_relief=dict(active=relief, guests=relieved)),
             )
             self.reported_at = time.time()
             workers = (

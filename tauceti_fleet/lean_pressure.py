@@ -100,7 +100,9 @@ def host_pressure(*, include_priority=False, include_memory_policy=False):
         result = (cpu, total, available)
         staging = value.get("priority") == "staging"
         if include_memory_policy:
-            return (*result, staging, staging and value.get("memory_admission") == "unrestricted")
+            # The host may give ordinary CI staging's one-file margin while worker rounds are paused.
+            one_file = staging or value.get("memory_margin") == "one_file"
+            return (*result, staging, staging and value.get("memory_admission") == "unrestricted", one_file)
         return (*result, staging) if include_priority else result
     except (OSError, ValueError, TypeError, KeyError):
         return None
@@ -112,7 +114,7 @@ def capacity_available():
         sample = host_pressure(include_memory_policy=True)
         if sample is None:
             return False
-        cpu, total, available, staging, unrestricted_memory = sample
+        cpu, total, available, staging, unrestricted_memory, one_file = sample
         if unrestricted_memory:
             return True
         # A guest's percentage usage is unrelated to spare host capacity. This
@@ -120,7 +122,7 @@ def capacity_available():
         # guest during rollout, rather than imposing a second utilization cap.
         if memory()[1] < WORST_FILE_RSS_BYTES:
             return False
-        return (staging or cpu <= CPU_LIMIT_PERCENT) and 100 * (1 - available / total) <= memory_limit(total, staging=staging)
+        return (staging or cpu <= CPU_LIMIT_PERCENT) and 100 * (1 - available / total) <= memory_limit(total, staging=one_file)
     return None
 
 
