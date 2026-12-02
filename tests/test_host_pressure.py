@@ -187,8 +187,9 @@ class HostPressure(unittest.TestCase):
                 frames = [json.loads(c.recv(4096)) for c in clients]
                 admitted = sum(v['permit'] == 1 for v in frames)
                 # 50 GiB free: 31 GiB above the two-file margin at 2 GiB per typical
-                # start, and a worst file among them still leaves the one-file margin.
-                self.assertEqual(admitted, 16)
+                # start, a worst file among them still leaves the one-file margin, and
+                # ordinary CI leaves the window's last start to staging (16).
+                self.assertEqual(admitted, 15)
                 publisher.step()
                 frames = [json.loads(c.recv(4096)) for c in clients]
                 self.assertEqual(sum(bool(v['permit']) for v in frames), 0)
@@ -232,7 +233,8 @@ class HostPressure(unittest.TestCase):
             b.settimeout(.1)
             broker.clients.append(a)
             peers.append(b)
-        broker.grant(dict(self.value, permit=broker.request, starts=4))
+        with patch.object(lean_guest, "batch_limit", return_value=256):
+            broker.grant(dict(self.value, permit=broker.request, starts=4))
         self.assertEqual([p.recv(1) for p in peers], [b'1'] * 4)
         self.assertFalse(broker.clients)
 

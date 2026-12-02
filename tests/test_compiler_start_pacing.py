@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
-from tauceti_fleet import ci_priority, lean_host, lean_pressure, store
+from tauceti_fleet import ci_priority, lean_guest, lean_host, lean_pressure, store
 
 GIB = 1024**3
 TOTAL = 112 * GIB
@@ -55,15 +55,28 @@ class WindowStarts(unittest.TestCase):
                 self.assertLessEqual(WORST + (n - 1) * TYPICAL, available - ONE_FILE)
         self.assertGreater(extra, 0)
 
+    def test_two_worst_files_among_the_extra_starts_fit_in_free_ram(self):
+        for available, headroom in self.grid():
+            n = lean_host.window_starts(available, headroom, ONE_FILE)
+            if n > earlier(available, headroom):
+                self.assertLessEqual(2 * WORST + (n - 2) * TYPICAL, available)
+
+    def test_ordinary_ci_leaves_the_last_start_to_staging_and_relief(self):
+        for tenth in range(0, 1200):
+            available = tenth * GIB // 10
+            low = lean_host.window_starts(available, ONE_FILE, ONE_FILE)
+            if low > 1:
+                self.assertLess(lean_host.window_starts(available, TWO_FILE, ONE_FILE), low)
+
     def test_tauchonki_nightly_window_admits_twice_as_many(self):
         # 2 Dec 2026 14:08Z: 28-30 GiB available, nightly relieved to the one-file margin.
         self.assertEqual(earlier(28 * GIB, ONE_FILE), 3)
         self.assertEqual(lean_host.window_starts(28 * GIB, ONE_FILE, ONE_FILE), 5)
         self.assertEqual(earlier(30 * GIB, ONE_FILE), 3)
         self.assertEqual(lean_host.window_starts(30 * GIB, ONE_FILE, ONE_FILE), 6)
-        # The same RAM at the two-file margin: two starts before.
+        # The same RAM at the two-file margin: two starts before, and one fewer than staging.
         self.assertEqual(earlier(30 * GIB, TWO_FILE), 2)
-        self.assertEqual(lean_host.window_starts(30 * GIB, TWO_FILE, ONE_FILE), 6)
+        self.assertEqual(lean_host.window_starts(30 * GIB, TWO_FILE, ONE_FILE), 5)
 
     def test_near_the_margin_starts_are_no_faster(self):
         # Under one worst file above the guest's own margin, or too little room above the
@@ -134,22 +147,64 @@ class PublisherPacing(unittest.TestCase):
         frame = self.ask(42, 1)
         self.assertEqual(frame["memory_margin"], "two_file")
         self.assertEqual(frame["starts"], lean_host.window_starts(30 * GIB, TWO_FILE, ONE_FILE))
-        self.assertEqual(frame["starts"], 6)
+        self.assertEqual(frame["starts"], 5)
         report = store.read(self.root / "lean-host-pressure.json")["start_pacing"]
-        self.assertEqual(report["window_starts"], 6)
+        self.assertEqual(report["window_starts"], 5)
         self.assertEqual(report["typical_file_gib"], 2)
         # The window is full until its starts age out.
         self.assertEqual(self.ask(42, lean_host.RAMP_SECONDS / 2)["permit"], 0)
-        self.assertEqual(self.ask(42, lean_host.RAMP_SECONDS)["starts"], 6)
+        self.assertEqual(self.ask(42, lean_host.RAMP_SECONDS)["starts"], 5)
 
     def test_a_partly_used_window_grants_the_rest(self):
         self.assertEqual(self.ask(4, 1)["starts"], 4)
-        self.assertEqual(self.ask(42, 0.05)["starts"], 2)
+        self.assertEqual(self.ask(42, 0.05)["starts"], 1)
         self.assertEqual(self.ask(42, 0.05)["permit"], 0)
 
     def test_tight_ram_falls_back_to_one_start_per_worst_file(self):
         self.available = int(TWO_FILE + 1.5 * GIB)
         self.assertEqual(self.ask(42, 1)["starts"], 1)
+
+
+class GuestBatch(unittest.TestCase):
+    def meminfo(self, gib):
+        path = Path(tempfile.mkdtemp()) / "meminfo"
+        self.addCleanup(path.unlink)
+        path.write_text(f"MemTotal: {64 * GIB // 1024} kB\nMemAvailable: {int(gib * GIB) // 1024} kB\n")
+        return path
+
+    def test_a_batch_fits_one_worst_file_and_typical_files_in_guest_ram(self):
+        self.assertEqual(lean_guest.batch_limit(self.meminfo(10)), 1)
+        self.assertEqual(lean_guest.batch_limit(self.meminfo(4)), 1)
+        self.assertEqual(lean_guest.batch_limit(self.meminfo(16)), 4)
+        for gib in range(9, 64):
+            n = lean_guest.batch_limit(self.meminfo(gib))
+            self.assertLessEqual(lean_guest.WORST_FILE_RSS_BYTES + (n - 1) * TYPICAL, max(gib * GIB, WORST))
+        self.assertEqual(lean_guest.WORST_FILE_RSS_BYTES, WORST)
+        self.assertEqual(lean_guest.TYPICAL_FILE_RSS_BYTES, TYPICAL)
+
+    def test_unreadable_meminfo_releases_one(self):
+        self.assertEqual(lean_guest.batch_limit(Path("/nonexistent/meminfo")), 1)
+
+    def test_a_large_host_grant_releases_only_what_the_guest_can_hold(self):
+        broker = lean_guest.Broker()
+        peers = []
+        for _ in range(16):
+            a, b = socket.socketpair()
+            self.addCleanup(a.close)
+            self.addCleanup(b.close)
+            b.settimeout(0.1)
+            broker.clients.append(a)
+            peers.append(b)
+        with patch.object(lean_guest, "batch_limit", return_value=3):
+            broker.grant(dict(version=1, at=__import__("time").time(), permit=broker.request, starts=16))
+        released = 0
+        for peer in peers:
+            try:
+                released += peer.recv(1) == b"1"
+            except TimeoutError:
+                pass
+        self.assertEqual(released, 3)
+        self.assertEqual(len(broker.clients), 13)
 
 
 if __name__ == "__main__":

@@ -56,22 +56,27 @@ def window_starts(available, headroom, floor):
     ``headroom`` is the guest's margin and ``floor`` the staging (one-file) margin,
     the smallest any guest keeps free. Each start counts as a typical file and must
     fit above the guest's margin; if one start in the window is the measured worst
-    file and the others are typical, RAM above ``floor`` still covers them all. Two
-    unusually large files in one window can reach into the margin, as compilers
-    already running can when they grow together. Never fewer starts than one worst
-    file per start allowed, the earlier pacing. Near the margin, with less than one
-    worst file free above it, the earlier pacing applies unchanged, so starts are
-    no faster when RAM is short.
+    file and the others are typical, RAM above ``floor`` still covers them all, and
+    since ``floor`` exceeds a worst file less a typical one, two worst files among
+    them still fit in the RAM free when the window opened. Near the margin, with
+    less than one worst file free above it, the earlier pacing (each start a worst
+    file) applies unchanged, so starts are no faster when RAM is short, and a window
+    never holds fewer starts than it did. A guest with a larger margin (ordinary CI)
+    leaves the last start of a window to guests with the one-file margin (staging,
+    relieved CI), as the earlier pacing did.
     """
     budget = available - headroom
     if budget <= 0:
         return 0
     worst = lean_pressure.WORST_FILE_RSS_BYTES
+    earlier = math.ceil(budget / worst)
     if budget < worst:
-        return 1
+        return earlier
     typical = min(math.ceil(budget / TYPICAL_FILE_RSS_BYTES),
                   1 + math.floor((available - floor - worst) / TYPICAL_FILE_RSS_BYTES))
-    return max(math.ceil(budget / worst), typical)
+    if headroom > floor:
+        typical = min(typical, window_starts(available, floor, floor) - 1)
+    return max(earlier, typical)
 
 
 def memory_relief(status, now):

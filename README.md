@@ -542,9 +542,14 @@ free RAM above the guest's margin at 2 GiB each, the peak RSS of a typical file
 file among them would still leave the one-file margin free. With less than one worst
 file free above the guest's margin, or too little above the one-file margin for a
 worst file and a typical one, each start counts as a worst file, as before, so starts
-are no faster when RAM is short. Margins stay as described above, so a
-genuinely large file still finds room. With about 30 GiB available this allows six
-starts per quarter second instead of two or three; on tauchonki on 2 Dec 2026 the
+are no faster when RAM is short. Two worst files among a window's starts still fit
+in the RAM free when it opened. Ordinary CI leaves each window's last start to staging
+and relieved guests, as before. A guest releases at most one worst file and otherwise
+typical files' worth of compilers per host permit, by its own free RAM, so a smaller
+guest is not handed a batch it cannot hold (guests booted before this change release
+the host's whole batch). Margins stay as described above, so a genuinely large file
+still finds room. With about 30 GiB available this allows five or six starts per
+quarter second instead of two or three; on tauchonki on 2 Dec 2026 the
 nightly's small files waited 1 to 3 s each for a start with 28 to 30 GiB free.
 `lean-host-pressure.json` reports the window as `start_pacing`. Reserved staging guests need no API classification;
 shared guests are classified once per job from trusted GitHub event/title data
