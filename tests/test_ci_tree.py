@@ -19,6 +19,8 @@ from tauceti_fleet.store import FleetError
 COMMIT = "c" * 40
 INSTANCE = "0123456789abcdef"
 OTHER = "fedcba9876543210"
+# Pool replaces it in setUp; its tests of the digest itself use this.
+KEY_INPUTS_SHA256 = ci_tree.key_inputs_sha256
 
 
 def stopped(args, **_kwargs):
@@ -44,6 +46,10 @@ class Pool(unittest.TestCase):
         runner = patch.object(ci_tree, "run", side_effect=fake_run)
         runner.start()
         self.addCleanup(runner.stop)
+        # The fixtures' builder.json records no key inputs: treat that as this install's.
+        inputs = patch.object(ci_tree, "key_inputs_sha256", return_value=None)
+        inputs.start()
+        self.addCleanup(inputs.stop)
 
     def entry(self, stamp, commit=COMMIT, created_at=None):
         identity = f"{stamp}-{commit[:12]}-{int(stamp[9:15]):08x}"
@@ -186,6 +192,104 @@ class Pool(unittest.TestCase):
             with patch.object(ci_tree, "ask_probe", return_value=dict(commit=COMMIT, published=True)) as probe:
                 self.assertIsNone(ci_tree.due(config, now))
                 probe.assert_not_called()
+
+    def test_a_fleet_update_to_the_key_inputs_checks_at_once(self):
+        config = {ci_tree.SETTING: "on"}
+        now = time.time()
+        with patch.object(ci_tree, "free_bytes", return_value=10**15), patch.object(native_runner, "ready", return_value=True), \
+                patch.object(ci_tree, "ask_probe", return_value=dict(commit=COMMIT, published=True)) as probe, \
+                patch.object(ci_tree, "key_inputs_sha256", return_value="a" * 64):
+            self.entry("20261125T010000Z")
+            store.atomic(ci_tree.root() / "builder.json", dict(last_attempt_at=now - 60, key_inputs_sha256="a" * 64))
+            self.assertEqual(ci_tree.due(config, now), "newest entry is recent")
+            # A new wrapper or key computation: today's entry misses in every job, so check now,
+            # whatever the entry's age and without waiting for KEY_CHECK_SECONDS or for main.
+            for state in (dict(last_attempt_at=now - 60, key_inputs_sha256="b" * 64), dict(last_attempt_at=now - 60)):
+                store.atomic(ci_tree.root() / "builder.json", state)
+                self.assertIsNone(ci_tree.due(config, now))
+            probe.assert_not_called()
+            # The attempt records the digest, so the next tick waits as before.
+            store.atomic(ci_tree.root() / "builder.json", dict(last_attempt_at=now - 60, key_inputs_sha256="a" * 64))
+            self.assertEqual(ci_tree.due(config, now), "newest entry is recent")
+            # Backoff, a running build, the entry limit and disk headroom still hold.
+            store.atomic(ci_tree.root() / "builder.json", dict(last_attempt_at=now - 60, last_outcome="failed"))
+            self.assertEqual(ci_tree.due(config, now), "backing off after a failure")
+            store.atomic(ci_tree.root() / "builder.json", dict(unit="u.service"))
+            with patch.object(ci_tree, "unit_active", return_value=True):
+                self.assertEqual(ci_tree.due(config, now), "building")
+            store.atomic(ci_tree.root() / "builder.json", {})
+            for stamp in ("20261125T020000Z", "20261125T030000Z", "20261125T040000Z"):
+                self.entry(stamp, created_at=1)
+            self.assertEqual(ci_tree.due(config, now), "entry limit")
+
+    def test_key_inputs_digest_follows_the_wrapper_and_the_key_code(self):
+        from tauceti_fleet import lean_pressure
+        self.assertEqual(ci_tree.KEY_INPUTS, (lean_pressure, ci_tree_guest))
+        files = [self.root / "wrapper.py", self.root / "key.py"]
+        for path in files:
+            path.write_text("one\n")
+        modules = tuple(type("Module", (), dict(__file__=str(path))) for path in files)
+        with patch.object(ci_tree, "KEY_INPUTS", modules):
+            first = KEY_INPUTS_SHA256()
+            files[0].write_text("two\n")
+            self.assertNotEqual(KEY_INPUTS_SHA256(), first)
+            files[0].write_text("one\n")
+            self.assertEqual(KEY_INPUTS_SHA256(), first)
+            files[1].write_text("two\n")
+            self.assertNotEqual(KEY_INPUTS_SHA256(), first)
+
+    def launching(self):
+        """Patches for a real start() whose only outside effects are the recorded commands."""
+        image = dict(sha256="f" * 64)
+        return (patch.object(native_runner, "image", return_value=image),
+                patch.object(native_runner, "properties", return_value=[]),
+                patch.object(ci_tree, "key_inputs_sha256", return_value="a" * 64))
+
+    def test_start_records_the_key_inputs_through_launch_and_finish(self):
+        config = {ci_tree.SETTING: "on"}
+        image, properties, inputs = self.launching()
+        with image, properties, inputs:
+            unit = ci_tree.start()
+            self.assertTrue(any(args[0] == "systemd-run" for args in self.runs))
+            state = store.read(ci_tree.root() / "builder.json")
+            self.assertEqual((state["unit"], state["key_inputs_sha256"]), (unit, "a" * 64))
+            store.atomic(Path(state["directory"]) / "build-result.json", dict(outcome="unchanged", commit=COMMIT))
+            with patch.object(ci_tree, "unit_active", return_value=False):
+                self.assertEqual(ci_tree.finish(), "unchanged")
+            state = store.read(ci_tree.root() / "builder.json")
+            self.assertEqual(state["key_inputs_sha256"], "a" * 64)
+            # The same install does not check again before KEY_CHECK_SECONDS.
+            with patch.object(ci_tree, "free_bytes", return_value=10**15), \
+                    patch.object(native_runner, "ready", return_value=True), \
+                    patch.object(ci_tree, "ask_probe", return_value=dict(commit=COMMIT, published=True)):
+                self.assertEqual(ci_tree.due(config), "checked recently")
+
+    def test_a_failed_setup_backs_off_instead_of_retrying_every_tick(self):
+        config = {ci_tree.SETTING: "on"}
+        for error in (FleetError("native image manifest unreadable"), OSError("no space")):
+            store.atomic(ci_tree.root() / "builder.json", {})
+            image, properties, inputs = self.launching()
+            with self.subTest(error=error), image as fake_image, properties, inputs:
+                fake_image.side_effect = error
+                with self.assertRaises(FleetError):
+                    ci_tree.start()
+                state = store.read(ci_tree.root() / "builder.json")
+                self.assertEqual(state["key_inputs_sha256"], "a" * 64)
+                self.assertEqual(state["last_outcome"], "failed")
+                self.assertIn(str(error), state["last_error"])
+                self.assertIsNone(state.get("unit"))
+                self.assertEqual(ci_tree.due(config), "backing off after a failure")
+
+    def test_a_launch_timeout_keeps_a_unit_that_may_have_started(self):
+        image, properties, inputs = self.launching()
+        with image, properties, inputs, patch.object(ci_tree, "run", side_effect=FleetError("timed out")), \
+                patch.object(ci_tree, "unit_active", return_value=True):
+            with self.assertRaises(FleetError):
+                ci_tree.start()
+        state = store.read(ci_tree.root() / "builder.json")
+        self.assertTrue(state["unit"])
+        self.assertNotEqual(state.get("last_outcome"), "failed")
+        self.assertTrue(Path(state["bridge"]).is_symlink())
 
     def test_probe_failure_keeps_the_old_schedule(self):
         config = {ci_tree.SETTING: "on"}
