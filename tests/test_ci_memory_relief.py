@@ -28,13 +28,34 @@ class ControllerRelief(unittest.TestCase):
         self.assertTrue(host.ci_memory_relief(self.config, PAUSED, 0, workers("waiting-capacity", "idle", "backoff")))
 
     def test_a_running_or_surveying_round_keeps_the_normal_margin(self):
-        for state in ("running", "surveying", "verifying", "working", None, "something-new"):
+        for state in ("running", "surveying", "verifying", "working", "checking-quota", None, "something-new"):
             with self.subTest(state=state):
                 self.assertFalse(host.ci_memory_relief(self.config, PAUSED, 0, workers("waiting-capacity", state)))
 
-    def test_dead_worker_records_do_not_hold_relief_off(self):
-        stale = [dict(id="old", alive=None, state=None), dict(id="gone", alive=False, state="running")]
-        self.assertTrue(host.ci_memory_relief(self.config, PAUSED, 0, stale + workers("waiting-capacity")))
+    def test_unknown_liveness_counts_as_possibly_running(self):
+        for alive in (None, "yes"):
+            with self.subTest(alive=alive):
+                record = dict(id="w", alive=alive, state="running")
+                self.assertFalse(host.ci_memory_relief(self.config, PAUSED, 0, [record]))
+                self.assertFalse(host.ci_memory_relief(self.config, PAUSED, 0, [dict(record, state=None)]))
+
+    def test_only_dead_workers_are_ignored(self):
+        gone = dict(id="gone", alive=False, state="running", phase="fix")
+        self.assertTrue(host.ci_memory_relief(self.config, PAUSED, 0, [gone, *workers("waiting-capacity")]))
+
+    def test_a_launched_session_waiting_for_budget_keeps_the_normal_margin(self):
+        # It continues when budget allows, whatever worker admission says.
+        for state in ("waiting-budget", "waiting-quota"):
+            with self.subTest(state=state):
+                in_round = dict(id="w", alive=True, state=state, phase="review")
+                self.assertFalse(host.ci_memory_relief(self.config, PAUSED, 0, [in_round]))
+                self.assertTrue(host.ci_memory_relief(self.config, PAUSED, 0, [dict(in_round, phase=None)]))
+
+    def test_rounds_waiting_for_admission_or_backing_off_allow_relief(self):
+        # An unlaunched API context waits for admission, which stays closed during relief.
+        waiting = [dict(id="a", alive=True, state="waiting-capacity", phase="fix"),
+                   dict(id="b", alive=True, state="backoff", phase="review")]
+        self.assertTrue(host.ci_memory_relief(self.config, PAUSED, 0, waiting))
 
     def test_workers_resuming_restore_the_normal_margin(self):
         # Pressure cleared: the scaler ramps workers back in, even before any round starts.
@@ -79,11 +100,15 @@ class PublisherRelief(unittest.TestCase):
         self.listeners[name] = listener
         self.receipts.append(dict(directory=str(directory), ci_kinds=kinds))
 
-    def status(self, *, relief, age=2, **extra):
+    def status(self, *, relief, age=2, admitted=(), **extra):
         value = dict(ci_vms=self.receipts, observed_at=self.clock - age, **extra)
         if relief is not None:
             value["ci_memory_relief"] = relief
         store.atomic(self.root / "status.json", value)
+        self.admit(admitted)
+
+    def admit(self, admitted):
+        store.atomic(self.root / "admission.json", dict(version=1, expires_at=self.clock + 25, workers=list(admitted)))
 
     def cpu_sample(self):
         self.cpu[0] += 100
@@ -158,6 +183,17 @@ class PublisherRelief(unittest.TestCase):
         self.assertEqual(nightly["memory_margin"], "two_file")
         self.assertEqual(self.report(), dict(active=False, guests=0))
 
+    def test_reopened_worker_admission_ends_relief_before_the_status_catches_up(self):
+        # The controller writes admission.json first; status.json still says relief.
+        self.guest("nightly", ["nightly"])
+        self.status(relief=True)
+        self.start()
+        self.assertTrue(self.ask(dict(nightly=42))["nightly"]["permit"])
+        self.admit(["w1"])
+        self.assertEqual(self.ask(dict(nightly=42))["nightly"]["permit"], 0)
+        (self.root / "admission.json").unlink()
+        self.assertEqual(self.ask(dict(nightly=42))["nightly"]["permit"], 0)
+
     def test_never_admits_below_the_staging_margin(self):
         self.guest("nightly", ["nightly"])
         self.status(relief=True)
@@ -176,9 +212,14 @@ class PublisherRelief(unittest.TestCase):
         self.guest("nightly", ["nightly"])
         self.guest("staging", ["staging"])
         self.status(relief=True)
+        # 19 GiB: just below the two-file margin, two one-file credits. Staging takes one;
+        # the one left would admit the nightly if a waiting staging guest did not hold relief off.
+        self.available = 19 * GIB
+        self.assertLess(self.available, ci_priority.headroom(TOTAL))
         self.start()
-        frames = self.ask(dict(nightly=42, staging=8))
+        frames = self.ask(dict(nightly=42, staging=1))
         self.assertTrue(frames["staging"]["permit"])
+        self.assertEqual(frames["staging"]["starts"], 1)
         self.assertEqual(frames["nightly"]["permit"], 0)
         self.assertEqual(frames["nightly"]["memory_margin"], "two_file")
         # An idle staging guest leaves relief in force.

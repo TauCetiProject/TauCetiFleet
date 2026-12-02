@@ -33,17 +33,27 @@ def slice_cpu(name):
 RELIEF_STATUS_SECONDS = 30
 
 
-def memory_relief(status, now):
+def memory_relief(status, admission, now):
     """Whether ordinary CI may use staging's one-file RAM margin.
 
     The controller sets ``ci_memory_relief`` only while worker admission is paused
     for memory and no worker round is running. The second worst-file margin
     then protects nothing but the paused workers' resume threshold, which lies
     above it, so CI can use RAM which would otherwise sit idle with the CPU.
+    The controller publishes admission.json before status.json, so a reopened
+    worker admission ends relief at once, before the status catches up.
     """
     at = status.get("observed_at")
     return (status.get("ci_memory_relief") is True and type(at) in (int, float)
-            and 0 <= now - at <= RELIEF_STATUS_SECONDS)
+            and 0 <= now - at <= RELIEF_STATUS_SECONDS
+            and isinstance(admission, dict) and admission.get("workers") == [])
+
+
+def admission():
+    try:
+        return read(state_dir() / "admission.json", None)
+    except FleetError:
+        return None
 
 
 def worker_cpu():
@@ -170,7 +180,7 @@ class Publisher:
         )
         staging_paths = {Path(v["directory"]) / "pressure.sock" for v in ci_priority.receipts(status)
                          if v.get("directory") and ci_priority.staging(v)}
-        relief = memory_relief(status, time.time())
+        relief = memory_relief(status, admission(), time.time())
         relieved = 0
         for path in list(self.remote_statistics):
             if Path(path) not in paths and (path not in owned if owned is not None else not status):

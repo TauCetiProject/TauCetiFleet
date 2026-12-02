@@ -1039,7 +1039,24 @@ def ci_memory_relief(config, pressure, target, statuses):
     idle). Any running round, unknown state or other pause keeps the normal margin.
     """
     return bool(config["workers_enabled"] and "host memory headroom low" in pressure and target == 0
-                and not any(w.get("alive") and w.get("state") not in IDLE_STATES for w in statuses))
+                and not any(worker_may_be_in_round(w) for w in statuses))
+
+
+# States in which a live worker runs no round that could proceed while admission is closed.
+# A round's unlaunched API context waits as waiting-capacity until admission reopens, and
+# backoff follows a round that exited. A launched session may wait for budget or quota and
+# then continue regardless of admission; the loop clears phase before each new round, so
+# those waits count only without a phase.
+RELIEF_IDLE_STATES = {"idle", "waiting-capacity", "backoff", "stopped", "exited"}
+
+
+def worker_may_be_in_round(status):
+    if status.get("alive") is False:
+        return False
+    state = status.get("state")
+    if state in RELIEF_IDLE_STATES:
+        return False
+    return not (state in ("waiting-budget", "waiting-quota") and not status.get("phase"))
 
 
 def worker_statuses():

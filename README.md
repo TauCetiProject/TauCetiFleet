@@ -519,9 +519,12 @@ the two-file margin, so that RAM would otherwise sit idle together with the CPU 
 tauchonki on 1 Dec 2026, 5 nightly compilers ran and 42 waited with the CPU 87% idle).
 Relief keeps ordinary CI's CPU check and priority. While any staging guest is waiting for
 a start, ordinary CI keeps the two-file margin, so the band between the margins stays
-staging's. Relief ends when worker admission resumes, when any round is running or its
-state is unknown, or when the controller status is more than 30 seconds old; new starts
-then use the two-file margin at once, and running compilers finish. Guests take the
+staging's. A worker counts as idle only when it is dead, or idle, waiting for worker
+admission or backing off; a launched session waiting for budget or quota, any other
+state and unknown liveness hold relief off. Relief ends as soon as admission.json admits
+any worker (it is written before the status), when a round may be running, or when the
+controller status is more than 30 seconds old; new starts then use the two-file margin at
+once, and running compilers finish. Guests take the
 one-file margin from the host frame's `memory_margin`, so guests booted before this
 release ignore it. `status` shows a `CI memory relief` line while it applies.
 
