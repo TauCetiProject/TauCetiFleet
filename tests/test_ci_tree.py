@@ -238,17 +238,58 @@ class Pool(unittest.TestCase):
             files[1].write_text("two\n")
             self.assertNotEqual(KEY_INPUTS_SHA256(), first)
 
-    def test_a_failed_setup_backs_off_instead_of_retrying_every_tick(self):
+    def launching(self):
+        """Patches for a real start() whose only outside effects are the recorded commands."""
+        image = dict(sha256="f" * 64)
+        return (patch.object(native_runner, "image", return_value=image),
+                patch.object(native_runner, "properties", return_value=[]),
+                patch.object(ci_tree, "key_inputs_sha256", return_value="a" * 64))
+
+    def test_start_records_the_key_inputs_through_launch_and_finish(self):
         config = {ci_tree.SETTING: "on"}
-        with patch.object(ci_tree, "_launch", side_effect=OSError("no space")), \
-                patch.object(ci_tree, "key_inputs_sha256", return_value="a" * 64):
-            with self.assertRaises(FleetError):
-                ci_tree.start()
+        image, properties, inputs = self.launching()
+        with image, properties, inputs:
+            unit = ci_tree.start()
+            self.assertTrue(any(args[0] == "systemd-run" for args in self.runs))
+            state = store.read(ci_tree.root() / "builder.json")
+            self.assertEqual((state["unit"], state["key_inputs_sha256"]), (unit, "a" * 64))
+            store.atomic(Path(state["directory"]) / "build-result.json", dict(outcome="unchanged", commit=COMMIT))
+            with patch.object(ci_tree, "unit_active", return_value=False):
+                self.assertEqual(ci_tree.finish(), "unchanged")
             state = store.read(ci_tree.root() / "builder.json")
             self.assertEqual(state["key_inputs_sha256"], "a" * 64)
-            self.assertEqual(state["last_outcome"], "failed")
-            self.assertIn("no space", state["last_error"])
-            self.assertEqual(ci_tree.due(config), "backing off after a failure")
+            # The same install does not check again before KEY_CHECK_SECONDS.
+            with patch.object(ci_tree, "free_bytes", return_value=10**15), \
+                    patch.object(native_runner, "ready", return_value=True), \
+                    patch.object(ci_tree, "ask_probe", return_value=dict(commit=COMMIT, published=True)):
+                self.assertEqual(ci_tree.due(config), "checked recently")
+
+    def test_a_failed_setup_backs_off_instead_of_retrying_every_tick(self):
+        config = {ci_tree.SETTING: "on"}
+        for error in (FleetError("native image manifest unreadable"), OSError("no space")):
+            store.atomic(ci_tree.root() / "builder.json", {})
+            image, properties, inputs = self.launching()
+            with self.subTest(error=error), image as fake_image, properties, inputs:
+                fake_image.side_effect = error
+                with self.assertRaises(FleetError):
+                    ci_tree.start()
+                state = store.read(ci_tree.root() / "builder.json")
+                self.assertEqual(state["key_inputs_sha256"], "a" * 64)
+                self.assertEqual(state["last_outcome"], "failed")
+                self.assertIn(str(error), state["last_error"])
+                self.assertIsNone(state.get("unit"))
+                self.assertEqual(ci_tree.due(config), "backing off after a failure")
+
+    def test_a_launch_timeout_keeps_a_unit_that_may_have_started(self):
+        image, properties, inputs = self.launching()
+        with image, properties, inputs, patch.object(ci_tree, "run", side_effect=FleetError("timed out")), \
+                patch.object(ci_tree, "unit_active", return_value=True):
+            with self.assertRaises(FleetError):
+                ci_tree.start()
+        state = store.read(ci_tree.root() / "builder.json")
+        self.assertTrue(state["unit"])
+        self.assertNotEqual(state.get("last_outcome"), "failed")
+        self.assertTrue(Path(state["bridge"]).is_symlink())
 
     def test_probe_failure_keeps_the_old_schedule(self):
         config = {ci_tree.SETTING: "on"}

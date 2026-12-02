@@ -489,11 +489,14 @@ def start():
     atomic(root() / "builder.json", state)
     try:
         unit = _launch(native_inside, native_runner)
-    except (OSError, ValueError, KeyError) as error:
+    except (FleetError, OSError, ValueError, KeyError) as error:
         state = builder_state()
+        # A unit that may have started stays recorded for finish(); its failure is finish()'s.
         if not state.get("unit"):
             state.update(last_outcome="failed", last_error=f"builder setup: {type(error).__name__}: {error}"[:500])
             atomic(root() / "builder.json", state)
+        if isinstance(error, FleetError):
+            raise
         raise FleetError(f"shared-tree builder setup failed: {error}") from error
     return unit
 
