@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; before tauceti_fleet
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
 path = Path(__file__).parents[1] / "services/ci-broker/scripts/setup.py"
 spec = importlib.util.spec_from_file_location("monitoring_setup", path)

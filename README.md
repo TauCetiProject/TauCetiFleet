@@ -959,7 +959,8 @@ runtime/images: `~/.local/share/tauceti-fleet`. These roots support correspondin
 `TAUCETI_FLEET_CONFIG`, `TAUCETI_FLEET_STATE`, and `TAUCETI_FLEET_DATA` overrides
 for isolated tests. Those overrides do not cover systemd user units, which Fleet
 writes under `~/.config/systemd/user` and drives with `systemctl --user`, so every
-test module imports `tests/fleet_test_home.py` first: it gives the run a temporary
+test module (and `tests/__init__.py`, for `python -m unittest tests.test_x`)
+imports `tests/fleet_test_home.py` before any project code: it gives the run a temporary
 HOME and XDG directories and a recording `systemctl`, and fails the run if a real
 user unit names its temporary directory. Credentials and runtime state are never part of release
 archives. `release.json` pins the required TauCetiWorker commit.

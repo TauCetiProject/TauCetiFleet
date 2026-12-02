@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; before tauceti_fleet
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
 from tauceti_fleet import host, remote, status_view, store
 from tauceti_fleet.cli import main

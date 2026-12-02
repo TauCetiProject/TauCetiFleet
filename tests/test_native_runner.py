@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; before tauceti_fleet
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
 from tauceti_fleet import github, host, native_inside, store, vm
 from tauceti_fleet import native_runner as native

@@ -1,6 +1,8 @@
 """Give the test run a throwaway home directory and a recording `systemctl`.
 
-Every test module imports this before `tauceti_fleet` (test_home_isolation checks that).
+Every test module imports this before anything outside the standard library (test_home_isolation
+checks that); `tests/__init__.py` imports it too, for package-qualified runs such as
+`python -m unittest tests.test_ci_tree`.
 Fleet writes systemd user units under `~/.config/systemd/user`, keeps state under `~/.local`
 and `~/.config`, and runs `systemctl --user`. Setting only TAUCETI_FLEET_CONFIG, _STATE and
 _DATA is not enough: a test run once rewrote a host's real controller units with temporary
@@ -8,7 +10,7 @@ paths and enabled and restarted them.
 
 Importing this module, before any test runs:
 - points HOME and the XDG base directories at a new temporary directory;
-- drops every inherited TAUCETI_* variable, then points TAUCETI_FLEET_CONFIG, _STATE and _DATA
+- drops every inherited TAUCETI_* variable except the TAUCETI_TEST_* test controls, then points TAUCETI_FLEET_CONFIG, _STATE and _DATA
   inside that home, so a developer's own settings cannot leak in;
 - puts a `systemctl` first on PATH that records its arguments and succeeds without output.
 
@@ -46,7 +48,8 @@ HOME = ROOT / "home"
 BIN = ROOT / "bin"
 SYSTEMCTL_LOG = ROOT / "systemctl.log"
 
-for _name in [name for name in os.environ if name.startswith("TAUCETI_")]:
+# TAUCETI_TEST_* variables are test controls that CI supplies (for example TAUCETI_TEST_WORKER).
+for _name in [name for name in os.environ if name.startswith("TAUCETI_") and not name.startswith("TAUCETI_TEST_")]:
     del os.environ[_name]
 os.environ.update(
     TAUCETI_FLEET_TEST_ROOT=str(ROOT),

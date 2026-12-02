@@ -1,6 +1,7 @@
 import ast
 import os
 import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,10 +21,12 @@ def under(path, directory):
 class HomeIsolation(unittest.TestCase):
     """A test run must never write under the real home or drive the real user systemd manager."""
 
-    def test_every_test_module_imports_the_isolation_before_any_fleet_code(self):
-        def fleet(node):
+    def test_every_test_module_imports_the_isolation_before_any_project_code(self):
+        def project(node):
+            if isinstance(node, ast.ImportFrom) and node.level:
+                return True
             names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""]
-            return any(name.split(".")[0] == "tauceti_fleet" for name in names)
+            return any(name.split(".")[0] not in sys.stdlib_module_names for name in names)
 
         late = []
         for path in sorted(TESTS.glob("test_*.py")):
@@ -33,12 +36,12 @@ class HomeIsolation(unittest.TestCase):
             for node in body:
                 if isinstance(node, ast.Import) and [a.name for a in node.names] == ["fleet_test_home"]:
                     break
-                if not isinstance(node, (ast.Import, ast.ImportFrom)) or fleet(node):
+                if not isinstance(node, (ast.Import, ast.ImportFrom)) or project(node):
                     late.append(path.name)
                     break
             else:
                 late.append(path.name)
-        self.assertEqual(late, [], "import fleet_test_home before tauceti_fleet and before any other module code")
+        self.assertEqual(late, [], "import fleet_test_home before any non-standard-library import or other module code")
 
     def test_home_relative_paths_resolve_inside_the_temporary_home(self):
         home = fleet_test_home.HOME
