@@ -433,6 +433,8 @@ class Publish(unittest.TestCase):
 
         def fake_run(args, **kwargs):
             args = [str(a) for a in args]
+            if args[-4:-1] == ["-c", 'test -e "$1" || test -L "$1"', "sh"]:
+                return subprocess.CompletedProcess(args, 0 if os.path.lexists(args[-1]) else 1, "", "")
             if "mv" in args:
                 os.rename(args[-2], args[-1])
                 return subprocess.CompletedProcess(args, 0, "", "")
@@ -483,6 +485,23 @@ class Publish(unittest.TestCase):
         # lake/ is exactly the verified tree: the copy left it before its inventory.
         self.assertFalse((entry / "lake" / ci_tree.TOOLCHAIN_STAGE).exists())
         self.assertEqual(ready["files"], 2)
+
+    def test_publish_finds_the_copy_in_a_tree_this_account_cannot_search(self):
+        # On a host the tree is the guest runner's 0700 directory: this account sees nothing in it.
+        self.stage_toolchain()
+        tree = self.directory / "tree"
+        hidden = lambda path: tree in path.parents
+        real_exists, real_is_symlink = Path.exists, Path.is_symlink
+        report = dict(ok=True, commit=COMMIT, key=dict(schema=1, toolchain="leanprover/lean4:v4.36.0"),
+                      key_digest="e" * 64)
+        record = dict(pin="leanprover/lean4:v4.36.0", name="leanprover--lean4---v4.36.0", digest="f" * 64)
+        with patch.object(Path, "exists", lambda path, **kw: False if hidden(path) else real_exists(path, **kw)), \
+                patch.object(Path, "is_symlink", lambda path: False if hidden(path) else real_is_symlink(path)):
+            result = ci_tree.publish(self.directory, report, record)
+        entry = ci_tree.root() / "entries" / result["entry"]
+        self.assertEqual(result["toolchain"], "leanprover--lean4---v4.36.0")
+        self.assertTrue((entry / "toolchain/leanprover--lean4---v4.36.0/bin/lean").is_file())
+        self.assertFalse((entry / "lake" / ci_tree.TOOLCHAIN_STAGE).exists())
 
     def test_a_toolchain_that_fails_its_checks_is_dropped_not_published(self):
         cases = (

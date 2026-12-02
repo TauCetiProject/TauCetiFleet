@@ -637,7 +637,11 @@ def publish(directory, report, toolchain=None):
     # The tree is owned by the guest's mapped runner; moving a directory needs its owner's rights.
     # The toolchain copy leaves the tree first, so lake/ is exactly what the guest verified.
     staged = directory / "tree" / TOOLCHAIN_STAGE
-    if staged.exists() or staged.is_symlink():
+    # The tree's root is the guest runner's 0700 directory, which this account cannot search, so
+    # Path.exists here always says no: ask the mapped root whether the copy is there.
+    present = run(["unshare", "--user", "--map-auto", "--map-root-user", "sh", "-c",
+                   'test -e "$1" || test -L "$1"', "sh", staged], timeout=60, check=False)
+    if present.returncode == 0:
         run(["unshare", "--user", "--map-auto", "--map-root-user", "mv", "-T", "--", staged, entry / "toolchain"],
             timeout=60)
     run(["unshare", "--user", "--map-auto", "--map-root-user", "mv", "-T", "--", directory / "tree", entry / "lake"],
