@@ -421,9 +421,21 @@ def probe_main():
     return commit, True
 
 
+def module_env():
+    """The environment for a ``python -m tauceti_fleet...`` child of this process.
+
+    The controller imports Fleet from its release by editing ``sys.path`` (bin/tauceti-fleet),
+    which a child interpreter does not inherit; without PYTHONPATH it cannot import this module.
+    """
+    package_parent = str(Path(__file__).resolve().parent.parent)
+    inherited = os.environ.get("PYTHONPATH")
+    return dict(os.environ, PYTHONPATH=package_parent + (os.pathsep + inherited if inherited else ""))
+
+
 def ask_probe():
     """probe_main's answer from a child process, so one deadline bounds all its requests."""
-    return json.loads(run([sys.executable, "-m", MODULE, "probe"], timeout=PROBE_DEADLINE_SECONDS).stdout)
+    return json.loads(run([sys.executable, "-m", MODULE, "probe"], timeout=PROBE_DEADLINE_SECONDS,
+                           env=module_env()).stdout)
 
 
 def published_news(state, now):
@@ -652,7 +664,7 @@ def ship_toolchain(entry, record, key):
         return None
     inventory = entry / "toolchain-inventory.jsonl.gz"
     checked = run(["unshare", "--user", "--map-auto", "--map-root-user", sys.executable, "-m", MODULE,
-                   "inventory", directory, inventory], timeout=3600, check=False)
+                   "inventory", directory, inventory], timeout=3600, check=False, env=module_env())
     if checked.returncode != 0:
         inventory.unlink(missing_ok=True)
         return None
@@ -688,7 +700,7 @@ def publish(directory, report, toolchain=None):
         timeout=60)
     inventory = entry / "inventory.jsonl.gz"
     checked = run(["unshare", "--user", "--map-auto", "--map-root-user", sys.executable, "-m", MODULE,
-                   "inventory", entry / "lake", inventory], timeout=3600, check=False)
+                   "inventory", entry / "lake", inventory], timeout=3600, check=False, env=module_env())
     if checked.returncode != 0:
         detail = (checked.stdout.strip().splitlines() or checked.stderr.strip().splitlines() or ["no detail"])[-1]
         raise FleetError("structure check failed: " + detail[:300])
