@@ -1,5 +1,7 @@
 import unittest
 from unittest.mock import patch
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
+
 from tauceti_fleet import github
 from tauceti_fleet.store import FleetError
 

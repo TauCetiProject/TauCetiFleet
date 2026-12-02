@@ -10,6 +10,8 @@ import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
+
 from tauceti_fleet import spend_alert
 
 NOW = datetime.datetime(2026, 11, 25, 13, 0, tzinfo=datetime.UTC).timestamp()

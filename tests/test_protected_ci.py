@@ -3,6 +3,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
+
 from tauceti_fleet import broker, capacity, ci_autoscale, ci_pool, ci_priority, github, native_runner, store, vm
 from tests.test_nightly_runner_policy import harness_api
 
