@@ -31,25 +31,29 @@ def slice_cpu(name):
 # The controller rewrites status.json every few seconds. An older relief flag
 # may come from a controller which has stopped, so it lapses to the normal margin.
 RELIEF_STATUS_SECONDS = 30
+# Guest statistics older than this no longer describe its waiting compilers.
+TELEMETRY_SECONDS = 10
 # Relief starts once an ordinary guest's compilers have waited for starts this long
 # without a gap of RELIEF_GAP_SECONDS. A build briefly short of RAM keeps the normal margin.
 RELIEF_ENGAGE_SECONDS = 120
 RELIEF_GAP_SECONDS = 60
 # While a worker compiler has waited this long, ordinary CI uses the two-file margin, so
-# worker and CI compilers again compete on equal terms and a round's build cannot starve
-# behind a long CI backlog. It also covers rounds whose agent runs builds under a time limit.
+# worker and CI compilers compete on equal terms again, as without relief, and CI no
+# longer takes every freed GiB first while a round's build waits.
 RELIEF_WORKER_WAIT_SECONDS = 180
 
 
 def memory_relief(status, now):
     """Whether the controller lets starved ordinary CI use staging's one-file RAM margin.
 
-    The controller sets ``ci_memory_relief`` on hosts which run workers
+    The controller sets ``ci_starved_memory_relief`` on hosts which run workers
     (host.ci_memory_relief); the publisher then applies it per guest
-    (Publisher.step). A stale or missing status keeps the two-file margin.
+    (Publisher.step). A stale or missing status keeps the two-file margin. The
+    flag has a new name because publishers before it read ``ci_memory_relief`` as
+    "no worker round is running" and would relieve every guest at once.
     """
     at = status.get("observed_at")
-    return (status.get("ci_memory_relief") is True and type(at) in (int, float)
+    return (status.get("ci_starved_memory_relief") is True and type(at) in (int, float)
             and 0 <= now - at <= RELIEF_STATUS_SECONDS)
 
 
@@ -241,7 +245,7 @@ class Publisher:
                     pass
                 request, waiting = self.pending.get(path, (0, 0))
                 staging = path in staging_paths
-                backlog = self.backlog(path, request, now)
+                backlog = self.backlog(path, request or self.reported_waiting(path), now)
                 starved += not staging and backlog
                 # While a staging guest waits, ordinary CI keeps the two-file margin, so the
                 # band between the margins stays staging's. Staging guests are served first.
@@ -362,13 +366,25 @@ class Publisher:
             }
             atomic(state_dir() / "lean-statistics-report.json", report)
 
-    def backlog(self, path, request, now):
+    def reported_waiting(self, path):
+        """Whether the guest's fresh statistics report compilers waiting to start.
+
+        A compiler asks the guest broker for a permit only after the host frame shows
+        capacity, so compilers held back by the two-file margin send no request. Their
+        wrapper still reports the wait, once a second, in the guest's statistics.
+        """
+        sample = self.remote_statistics.get(str(path))
+        at = self.remote_statistics_times.get(str(path))
+        return (isinstance(sample, dict) and type(at) in (int, float)
+                and 0 <= time.time() - at <= TELEMETRY_SECONDS and sample.get("waiting_now", 0) > 0)
+
+    def backlog(self, path, waiting, now):
         """Whether the guest's compilers have waited for starts for RELIEF_ENGAGE_SECONDS.
 
-        The guest sends a nonzero request every 50 ms while any compiler waits. Gaps up
-        to RELIEF_GAP_SECONDS (a moment with every waiter admitted) do not reset it.
+        ``waiting`` is a broker request or reported waiting compilers. Gaps up to
+        RELIEF_GAP_SECONDS (a moment with every waiter admitted) do not reset it.
         """
-        if request:
+        if waiting:
             if now - self.backlog_seen.get(path, now) > RELIEF_GAP_SECONDS:
                 self.backlog_since.pop(path, None)
             self.backlog_since.setdefault(path, now)

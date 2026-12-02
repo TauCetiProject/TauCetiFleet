@@ -1039,10 +1039,12 @@ def ci_memory_relief(config):
     worker admission flaps between 0 and the ceiling every few minutes and about 20 rounds
     stay in flight, so the earlier rule (paused for RAM and no round running) never held
     (tauchonki, 2 Dec 2026: 35 nightly compilers waited against 12 running). Running
-    rounds lose nothing: their compilers wait at the two-file margin, the worker slice's
-    memory.high already leaves CI one worst-case file (worker_cache_headroom), and a
-    launched API session continues whatever worker admission says. Hosts without
-    workers keep the normal margin.
+    rounds lose nothing: their compilers wait at the two-file margin, a launched API
+    session continues whatever worker admission says, and if already running compilers
+    grow together past the shared ceiling the OOM killer takes CI first (native guests run
+    with OOMScoreAdjust=1000, workers with 100), the risk staging already takes. The
+    worker slice's memory.high already leaves CI one worst-case file
+    (worker_cache_headroom). Hosts without workers keep the normal margin.
     """
     return bool(config["workers_enabled"])
 
@@ -1726,7 +1728,7 @@ def daemon():
                         worker_memory=memory,
                         repair_memory=repair_memory,
                         memory_pressure=pressure,
-                        ci_memory_relief=ci_memory_relief(config),
+                        ci_starved_memory_relief=ci_memory_relief(config),
                         resources=caps,
                         drive_io=drives.poll(),
                         ci_shared_tree=tree_state,

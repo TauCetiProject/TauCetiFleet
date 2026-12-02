@@ -512,25 +512,28 @@ compilers can still grow together past it. The reserved staging guest can boot w
 Staging guests receive CPUWeight=10000 versus
 1000 for infra guests and 100 for PR guests; this is scheduling precedence, not a physical CPU reservation.
 
-On hosts which run workers, the controller sets `ci_memory_relief` in its status, and
-the pressure publisher gives an ordinary CI guest (nightly, PR, infra) staging's one-file
-margin once that guest's compilers have waited for starts for two minutes without a gap
-of a minute. Worker compilers keep the two-file margin, so freed RAM goes to the starved
-CI build first instead of racing worker rounds for it (on tauchonki on 2 Dec 2026, about
-35 nightly compilers waited against 12 running while worker admission flapped between 0
-and 60 and about 20 rounds stayed in flight). Running rounds keep going: their compilers
-wait, the worker slice's memory.high already leaves CI one worst-case file, and launched
-API sessions continue whatever worker admission says. New rounds wait while available
-RAM is below the worker reserve, as they would anyway. While any worker compiler has
-waited three minutes, ordinary CI returns to the two-file margin until it starts, which
-bounds how long a round's build can wait behind a CI backlog; unknown worker waits (no
-statistics collector) hold relief off too. Relief keeps ordinary CI's CPU check and
-priority. While any staging guest is waiting for a start, ordinary CI keeps the two-file
-margin, so the band between the margins stays staging's. Relief ends when the controller
-status is more than 30 seconds old; new starts then use the two-file margin at once, and
-running compilers finish. Guests take the one-file margin from the host frame's
-`memory_margin`, so guests booted before Fleet 3a23ab9 ignore it. `status` shows a
-`CI memory relief` line while it applies or while worker waits hold it off.
+On hosts which run workers, the controller sets `ci_starved_memory_relief` in its
+status, and the pressure publisher gives an ordinary CI guest (nightly, PR, infra)
+staging's one-file margin once that guest's compilers have waited for starts for two
+minutes without a gap of a minute. Waiting compilers count from broker requests and from
+the guest's statistics, since compilers held back by the two-file margin never reach the
+broker. Worker compilers keep the two-file margin, so freed RAM goes to the starved CI
+build first instead of racing worker rounds for it (on tauchonki on 2 Dec 2026, about 35
+nightly compilers waited against 12 running while worker admission flapped between 0 and
+60 and about 20 rounds stayed in flight). Running rounds keep going: their compilers
+wait, and launched API sessions continue whatever worker admission says. New rounds wait
+while available RAM is below the worker reserve, as they would anyway. While any worker
+compiler has waited three minutes, ordinary CI returns to the two-file margin until it
+starts, so CI and workers compete on equal terms again; unknown worker waits (no
+statistics collector) hold relief off too. Like staging, relieved CI accepts that
+compilers already running can grow together past the shared ceiling. Relief keeps
+ordinary CI's CPU check and priority. While any staging guest is waiting for a start,
+ordinary CI keeps the two-file margin, so the band between the margins stays staging's.
+Relief ends when the controller status is more than 30 seconds old; new starts then use
+the two-file margin at once, and running compilers finish. Guests take the one-file
+margin from the host frame's `memory_margin`, so guests booted before Fleet 3a23ab9
+ignore it. `status` shows a `CI memory relief` line while it applies or while worker
+waits hold it off.
 
 The host serves staging compiler requests first and accounts for all grants in
 one shared ramp allowance. Reserved staging guests need no API classification;

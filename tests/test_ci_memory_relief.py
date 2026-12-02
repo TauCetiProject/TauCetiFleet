@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
-from tauceti_fleet import ci_priority, host, lean_host, lean_pressure, store
+from tauceti_fleet import ci_priority, host, lean_host, lean_pressure, lean_statistics, store
 
 GIB = 1024**3
 TOTAL = 112 * GIB
@@ -60,7 +60,7 @@ class PublisherRelief(unittest.TestCase):
         self.last_status = dict(relief=relief, age=age, **extra)
         value = dict(ci_vms=self.receipts, observed_at=self.clock - age, **extra)
         if relief is not None:
-            value["ci_memory_relief"] = relief
+            value["ci_starved_memory_relief"] = relief
         store.atomic(self.root / "status.json", value)
 
     def cpu_sample(self):
@@ -135,6 +135,34 @@ class PublisherRelief(unittest.TestCase):
         self.assertEqual(nightly["cpu_percent"], nightly["observed_cpu_percent"])
         self.assertEqual(self.report(), dict(active=True, guests=1, starved_guests=1, worker_oldest_wait=0.0,
                                              held_for_workers=False))
+
+    def test_compilers_held_back_by_the_two_file_margin_count_through_statistics(self):
+        # They wait outside the guest broker, so the guest sends no request; its
+        # statistics still report them once a second.
+        self.guest("nightly", ["nightly"])
+        self.status(relief=True)
+        self.start()
+        sample = dict(lean_statistics.empty(), observed=42, waited=42, waiting_now=42)
+        target = self.clock + lean_host.RELIEF_ENGAGE_SECONDS
+        while True:
+            self.status(relief=True)
+            self.clients["nightly"].sendall(b"0:0\nS" + json.dumps(sample).encode() + b"\n")
+            self.step()
+            nightly = self.frames()["nightly"]
+            if self.clock > target:
+                break
+            self.clock += 5
+        self.assertEqual(nightly["memory_margin"], "one_file")
+        self.assertEqual(self.report()["starved_guests"], 1)
+        # Stale statistics stop counting: the backlog lapses after the gap.
+        self.clock += lean_host.RELIEF_GAP_SECONDS + lean_host.TELEMETRY_SECONDS
+        self.status(relief=True)
+        self.assertEqual(self.ask({})["nightly"]["memory_margin"], "two_file")
+
+    def test_old_publishers_never_see_the_new_flag(self):
+        # Publishers before it read ci_memory_relief as "no worker round is running".
+        self.assertNotIn("ci_memory_relief=", Path(host.__file__).read_text())
+        self.assertFalse(lean_host.memory_relief(dict(ci_memory_relief=True, observed_at=self.clock), self.clock))
 
     def test_a_brief_backlog_keeps_the_normal_margin(self):
         self.guest("nightly", ["nightly"])
