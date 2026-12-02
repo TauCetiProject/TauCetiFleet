@@ -41,6 +41,42 @@ RELIEF_GAP_SECONDS = 60
 # worker and CI compilers compete on equal terms again, as without relief, and CI no
 # longer takes every freed GiB first while a round's build waits.
 RELIEF_WORKER_WAIT_SECONDS = 180
+# Compiler starts admitted within this window count against the RAM they will
+# allocate, since a just-started compiler has not allocated yet.
+RAMP_SECONDS = 0.25
+# Peak RSS of a typical file: above 99.5% of the 23,622 files measured in
+# docs/evidence/lean-peak-rss-2026-11-03.json (median 1.34 GiB, 99.5th percentile
+# 1.94 GiB; 100 files exceed 2 GiB and 4 exceed 6 GiB).
+TYPICAL_FILE_RSS_BYTES = 2 * 1024**3
+
+
+def window_starts(available, headroom, floor):
+    """Compiler starts one ramp window may hold.
+
+    ``headroom`` is the guest's margin and ``floor`` the staging (one-file) margin,
+    the smallest any guest keeps free. Each start counts as a typical file and must
+    fit above the guest's margin; if one start in the window is the measured worst
+    file and the others are typical, RAM above ``floor`` still covers them all, and
+    since ``floor`` exceeds a worst file less a typical one, two worst files among
+    them still fit in the RAM free when the window opened. Near the margin, with
+    less than one worst file free above it, the earlier pacing (each start a worst
+    file) applies unchanged, so starts are no faster when RAM is short, and a window
+    never holds fewer starts than it did. A guest with a larger margin (ordinary CI)
+    leaves the last start of a window to guests with the one-file margin (staging,
+    relieved CI), as the earlier pacing did.
+    """
+    budget = available - headroom
+    if budget <= 0:
+        return 0
+    worst = lean_pressure.WORST_FILE_RSS_BYTES
+    earlier = math.ceil(budget / worst)
+    if budget < worst:
+        return earlier
+    typical = min(math.ceil(budget / TYPICAL_FILE_RSS_BYTES),
+                  1 + math.floor((available - floor - worst) / TYPICAL_FILE_RSS_BYTES))
+    if headroom > floor:
+        typical = min(typical, window_starts(available, floor, floor) - 1)
+    return max(earlier, typical)
 
 
 def memory_relief(status, now):
@@ -211,7 +247,8 @@ class Publisher:
         now = time.monotonic()
         # A brief ramp allowance covers compilers which were just admitted but
         # have not allocated yet. It reserves no physical CPUs or guest RAM.
-        self.recent = [at for at in self.recent if now - at < 0.25]
+        self.recent = [at for at in self.recent if now - at < RAMP_SECONDS]
+        floor = ci_priority.headroom(total, staging=True)
         for path in ordered:
             try:
                 if path not in self.clients:
@@ -255,7 +292,7 @@ class Publisher:
                 headroom = ci_priority.headroom(total, staging=staging or one_file)
                 # Staging (the head batch) needs only one worst-file margin, so it is admitted
                 # after ordinary CI stops and waits only when the shared ceiling is nearly full.
-                credits = max(0, math.ceil((available - headroom) / lean_pressure.WORST_FILE_RSS_BYTES) - len(self.recent))
+                credits = max(0, window_starts(available, headroom, floor) - len(self.recent))
                 if not staging and value["cpu_percent"] > lean_pressure.CPU_LIMIT_PERCENT:
                     credits = 0
                 unacknowledged = request != self.granted.get(path) or now - self.granted_at.get(path, 0) >= 2
@@ -290,6 +327,9 @@ class Publisher:
                                            cpu_sleeps=False, memory_sleeps=True,
                                            headroom_gib=ci_priority.headroom(total, staging=True) / 1024**3,
                                            normal_headroom_gib=ci_priority.headroom(total) / 1024**3),
+                     start_pacing=dict(window_seconds=RAMP_SECONDS, window_starts=len(self.recent),
+                                       typical_file_gib=TYPICAL_FILE_RSS_BYTES / 1024**3,
+                                       worst_file_gib=lean_pressure.WORST_FILE_RSS_BYTES / 1024**3),
                      ci_memory_relief=dict(active=relief, guests=relieved, starved_guests=starved,
                                            worker_oldest_wait=worker_wait,
                                            held_for_workers=bool(relief and starved and workers_waiting_long))),
