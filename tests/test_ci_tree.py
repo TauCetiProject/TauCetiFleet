@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -338,6 +339,23 @@ class Pool(unittest.TestCase):
                 patch("sys.argv", ["ci_tree", "probe"]), patch("builtins.print") as printed:
             self.assertEqual(ci_tree.main(), 0)
         self.assertEqual(json.loads(printed.call_args[0][0]), dict(commit=COMMIT, published=True))
+
+    def test_module_children_import_fleet_without_the_controllers_sys_path(self):
+        # The controller imports Fleet through a sys.path edit that child interpreters do not
+        # inherit; a `python -m tauceti_fleet...` child started from $HOME must still import.
+        bare = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        with tempfile.TemporaryDirectory() as elsewhere, patch.dict(os.environ, bare, clear=True):
+            probe = [sys.executable, "-c", "import tauceti_fleet.ci_tree"]
+            self.assertNotEqual(subprocess.run(probe, cwd=elsewhere, capture_output=True).returncode, 0)
+            self.assertEqual(subprocess.run(probe, cwd=elsewhere, capture_output=True,
+                                            env=ci_tree.module_env()).returncode, 0)
+        with patch.dict(os.environ, {"PYTHONPATH": "/kept"}):
+            self.assertEqual(ci_tree.module_env()["PYTHONPATH"].split(os.pathsep)[1:], ["/kept"])
+        calls = []
+        with patch.object(ci_tree, "run", side_effect=lambda args, **kw: calls.append(kw) or
+                          subprocess.CompletedProcess(args, 0, json.dumps(dict(commit=COMMIT, published=True)), "")):
+            ci_tree.ask_probe()
+        self.assertIn(str(Path(ci_tree.__file__).resolve().parent.parent), calls[0]["env"]["PYTHONPATH"])
 
     def test_finish_records_the_outcome_and_retires_staging(self):
         directory = ci_tree.root() / "staging" / "20261125T010000Z-00000000"
