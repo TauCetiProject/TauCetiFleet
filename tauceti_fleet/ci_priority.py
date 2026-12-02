@@ -15,16 +15,19 @@ def headroom(total, *, staging=False):
     return total * (1 - lean_pressure.memory_limit(total, staging=staging) / 100)
 
 
-def frame(observation, *, staging=False):
+def frame(observation, *, staging=False, one_file=False):
     """Keep live older guests compatible, with measured values explicit.
 
     Old wrappers only know the two-file CPU/RAM limit. For them the legacy
     fields express staging's one-file admission capacity. New wrappers use the
     measured fields and explicit priority. Host status reports the measurements.
+    ``one_file`` gives ordinary CI staging's one-file RAM margin (see
+    lean_host.memory_relief) without its priority or CPU-sleep bypass.
     """
     total = observation["memory_total"]
-    delta = headroom(total) - headroom(total, staging=True) if staging else 0
+    delta = headroom(total) - headroom(total, staging=True) if staging or one_file else 0
     return dict(observation, priority="staging" if staging else "normal", memory_admission="pressure",
+                memory_margin="one_file" if staging or one_file else "two_file",
                 measured_memory_available=observation["memory_available"],
                 observed_cpu_percent=observation["cpu_percent"],
                 observed_memory_available=observation["memory_available"],

@@ -624,6 +624,10 @@ def main(argv=None, *, _status_results=None, _standalone=False):
                         if priority:
                             print(f"Staging priority: CPU sleeps off; {priority['headroom_gib']:.1f} GiB RAM headroom "
                                   f"vs {priority['normal_headroom_gib']:.1f} GiB for other CI; first compiler permits")
+                        relief = pressure.get("ci_memory_relief") or {}
+                        if relief.get("active"):
+                            print(f"CI memory relief: worker rounds paused for RAM, so {relief.get('guests', 0)} other CI "
+                                  "guests use the staging RAM headroom while no staging guest waits")
                     if value.get('lean_statistics'):
                         from .lean_statistics import display as show_lean_statistics
 
