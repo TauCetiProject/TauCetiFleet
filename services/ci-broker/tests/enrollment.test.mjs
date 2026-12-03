@@ -143,7 +143,7 @@ test('one-time enrollment binds a durable credential to one machine',async()=>{
   assert.equal((await hostRequest(id1,token2,'/v1/policy')).status,401);
   assert.equal((await hostRequest(id2,token1,'/v1/policy')).status,401);
   assert.deepEqual(await (await hostRequest(id1,token1,'/v1/policy')).json(),
-    {runner_group_id:3,groups:{'queue-control':6,'pr-status':7,infra:8},max_jobs:4096,kinds:['staging']});
+    {runner_group_id:3,groups:{'queue-control':6,'pr-status':7,infra:8,docs:9,nightly:10},max_jobs:4096,kinds:['staging']});
 });
 test('concurrent registration creates one runner and cannot change its group, labels, or machine',async()=>{
   const name='fleet-'+id1.slice(0,12)+'-'+'a'.repeat(16);
@@ -443,7 +443,7 @@ test('special classes register in their own groups, appear in inventory and can 
   const id='4a'.repeat(16),token='q'.repeat(64),prefix='fleet-'+id.slice(0,12)+'-';
   await enroll(id,token,'special-host',{kinds:specialKinds});
   const policy=await (await hostRequest(id,token,'/v1/policy')).json();
-  assert.deepEqual(policy,{runner_group_id:3,groups:{'queue-control':6,'pr-status':7,infra:8},max_jobs:4096,kinds:specialKinds});
+  assert.deepEqual(policy,{runner_group_id:3,groups:{'queue-control':6,'pr-status':7,infra:8,docs:9,nightly:10},max_jobs:4096,kinds:specialKinds});
   const register=(slot,kinds,n)=>hostRequest(id,token,'/v1/runners','POST',{slot,kinds,name:prefix+String(n).repeat(16)});
   for (const kinds of [['pr','pr-status'],['queue-control','pr-status'],['staging','queue-control'],['control']])
     assert.equal((await register(9,kinds,1)).status,403);
@@ -553,7 +553,7 @@ test('group 3 drift blocks build registrations but not the special-group mapping
   await enroll(id,token,'group3-drift',{kinds:specialKinds});
   trustedPolicy=false;
   try {
-    assert.deepEqual(await (await hostRequest(id,token,'/v1/groups')).json(),{groups:{'queue-control':6,'pr-status':7,infra:8},kinds:specialKinds});
+    assert.deepEqual(await (await hostRequest(id,token,'/v1/groups')).json(),{groups:{'queue-control':6,'pr-status':7,infra:8,docs:9,nightly:10},kinds:specialKinds});
     assert.equal((await hostRequest(id,token,'/v1/runners','POST',{name:prefix+'1'.repeat(16),slot:2,kinds:['pr']})).status,503);
     assert.equal((await hostRequest(id,token,'/v1/runners','POST',{name:prefix+'2'.repeat(16),slot:7,kinds:['queue-control']})).status,200);
     assert.equal((await hostRequest(id,token,'/v1/runners','POST',{name:prefix+'3'.repeat(16),slot:11,kinds:['pr-status']})).status,200);
@@ -573,4 +573,27 @@ test('a special group outage leaves build-only hosts inventory working',async()=
     assert.equal((await hostRequest(special,ts,'/v1/runners')).status,503);
   } finally { failGroupListing=null; }
   assert.equal((await hostRequest(special,ts,'/v1/runners')).status,200);
+});
+
+test('a host registers a priority-only PR runner, replayed only with the same choice',async()=>{
+  const id='d1'.repeat(16),token='z'.repeat(64),prefix='fleet-'+id.slice(0,12)+'-';
+  await enroll(id,token,'priority-host',{kinds:['pr','staging']});
+  const register=(slot,data)=>hostRequest(id,token,'/v1/runners','POST',{slot,kinds:['pr'],...data});
+  for (const data of [{priority_only:'yes'},{priority_only:1},{kinds:['staging'],priority_only:true}])
+    assert.equal((await register(0,{name:prefix+'1'.repeat(16),...data})).status,400);
+  const ordinary=await (await register(0,{name:prefix+'2'.repeat(16)})).json();
+  assert.ok(runners.get(ordinary.runner_id).labels.some(l=>l.name==='tauceti-fleet-pr-priority'));
+  const name=prefix+'3'.repeat(16);
+  const response=await register(1,{name,priority_only:true});
+  assert.equal(response.status,200);
+  const value=await response.json();
+  const labels=runners.get(value.runner_id).labels.map(l=>l.name);
+  assert.ok(labels.includes('tauceti-fleet-pr-priority'));
+  for (const label of ['tauceti-fleet-pr','tauceti-fleet-staging','tauceti-fleet']) assert.ok(!labels.includes(label));
+  assert.equal(runners.get(value.runner_id).runner_group_id,3);
+  // A lost reply replays the same registration; the other choice cannot reuse the slot.
+  assert.equal((await (await register(1,{name,priority_only:true})).json()).runner_id,value.runner_id);
+  assert.equal((await register(1,{name})).status,409);
+  assert.equal((await register(0,{name:prefix+'2'.repeat(16),priority_only:true})).status,409);
+  assert.equal((await (await register(0,{name:prefix+'2'.repeat(16)})).json()).runner_id,ordinary.runner_id);
 });
