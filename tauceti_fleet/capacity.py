@@ -8,9 +8,43 @@ KINDS = {"pr": ["pr"], "staging": ["staging"], "both": ["pr", "staging"]}
 # Classes of protected slots, each in its own runner group. `infra` runs our own
 # infrastructure repositories' CI on native-disk slots, above PR builds' CPU
 # weight and below staging's: someone is usually waiting on an infra job.
-PROTECTED_KINDS = ("control", "roadmap", "queue-control", "pr-status", "infra")
+# `docs` runs TauCeti's API documentation build in a VM of its own (DOCS_SHAPE),
+# and `nightly` TauCeti's clean from-source verification (NIGHTLY_SHAPE).
+PROTECTED_KINDS = ("control", "roadmap", "queue-control", "pr-status", "infra", "docs", "nightly")
 # CPU weight of infra jobs; PR builds have 100 and staging 10000.
 INFRA_CPU_WEIGHT = 1000
+# The docs guest's fixed shape. A docs build re-analyses every changed TauCeti
+# module with doc-gen4 for hours, with LEAN_NUM_THREADS=8 (TauCetiTools'
+# api-docs.yml), and peaked at about 5.6 GB (25 Nov 2026); it also ran on 16 GB
+# hosted runners. Its VM size is a hard ceiling: the guest kernel sees only this
+# RAM, so an overrun fails inside the guest rather than pressing on the host.
+# Free-page reporting returns only freed guest pages, not the guest's page cache,
+# so over a long build the host comes to hold most of the VM's RAM until the job
+# ends. At 56 GiB that pushed tauchonki2, the queue host, 25 GiB into swap and
+# systemd-oomd killed repair workers (25 Nov 2026). 24 GiB is about four times
+# the observed peak, leaving room for the 32-vCPU steps that LEAN_NUM_THREADS does
+# not cover. A fixed shape also keeps it from inheriting the overcommitted size of
+# general guests.
+DOCS_SHAPE = dict(vcpus=32, memory_gib=24)
+# The nightly guest's fixed shape. TauCetiTools' nightly-verify.yml rebuilds every
+# TauCeti module from source and packs the outputs into a workspace-local Lake
+# cache. In November 2026 that took about 2 hours on 88 uncontended CPUs, and it
+# failed three ways on shared PR runners: out of disk on 100 GiB guests at 98%
+# (the build needed about 120 GiB on 27 Nov, growing 1 to 2 GiB a day), at a
+# 54 GiB memory cap with 96 CPUs exposed, and starved of CPU on a busy host.
+# 48 vCPUs with 64 GiB give each Lean process about 1.3 GiB; the guest's Lean
+# pressure gate holds back a start only when one worst-case file would not fit, so
+# the per-process budget, not the gate, is the protection. The build should take
+# about 4 hours. The disk (NIGHTLY_DISK_GIB) is a qcow2
+# overlay that allocates on write, independent of the host's ci_disk_gib.
+NIGHTLY_SHAPE = dict(vcpus=48, memory_gib=64)
+NIGHTLY_DISK_GIB = 320
+# The guest disk new hosts get for PR and staging jobs, and the least doctor accepts
+# without a warning. A PR build without the host's shared tree restores every
+# TauCeti and Mathlib artifact into its guest. By 26 Nov 2026 that no longer fit
+# some 100 GiB guests (the old default), and it grows 1 to 2 GiB a day. QCOW2
+# allocates on write, so a larger virtual size reserves nothing on the host.
+PR_DISK_GIB = 200
 MAX_JOBS = 4096
 
 
@@ -22,6 +56,10 @@ def guest_shape(config, caps=None):
         return dict(vcpus=2, memory_gib=4)
     if config.get("ci_kinds") == ["roadmap"]:
         return dict(vcpus=16, memory_gib=32)
+    if config.get("ci_kinds") == ["docs"]:
+        return dict(DOCS_SHAPE)
+    if config.get("ci_kinds") == ["nightly"]:
+        return dict(NIGHTLY_SHAPE)
     if caps is None:
         from .capabilities import resources
 
@@ -79,9 +117,14 @@ def memory_budget_gib(config, caps=None):
     return value
 
 
+def guest_disk_gib(config):
+    """Virtual size of a guest's disk: the host's ci_disk_gib, or the nightly slot's own size."""
+    return NIGHTLY_DISK_GIB if config.get("ci_kinds") == ["nightly"] else config["ci_disk_gib"]
+
+
 def disk_startup_gib(config):
     """QCOW2 disks allocate on write; virtual size is not reserved space."""
-    return min(4, config["ci_disk_gib"])
+    return min(4, guest_disk_gib(config))
 
 
 def disk_root():
@@ -183,6 +226,9 @@ def controller_config(config):
     if config.get("ci_memory_budget_gib") is not None:
         memory_budget_gib(config)
     staging_memory_gib(config)
+    from . import ci_tree
+
+    ci_tree.validate(config)
     if config["ci_enabled"]:
         protected_slots(config)
         if config.get("ci_broker_url"):

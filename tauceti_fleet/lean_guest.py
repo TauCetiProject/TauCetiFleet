@@ -26,6 +26,27 @@ SOCKET = Path("/usr/local/share/tauceti/admission.sock")
 # Match the measured two-file headroom used by the compiler gate. Keep this
 # standalone so cloud-init does not need to install a Python package.
 HEADROOM = 2 * 9_431_461_888
+# One batch of starts may hold one measured worst file and otherwise typical files
+# (2 GiB, above 99.5% of measured files); see lean_host.window_starts.
+WORST_FILE_RSS_BYTES = 9_431_461_888
+TYPICAL_FILE_RSS_BYTES = 2 * 1024**3
+
+
+def batch_limit(meminfo=Path("/proc/meminfo")):
+    """Compilers one host permit may release at once, from this guest's own free RAM.
+
+    Released compilers check guest RAM before they allocate, so a batch must fit
+    together: one worst file and typical files for the rest. Always at least one;
+    that compiler's own check still refuses to start without a worst file free.
+    """
+    try:
+        for line in meminfo.read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                available = int(line.split()[1]) * 1024
+                return max(1, 1 + (available - WORST_FILE_RSS_BYTES) // TYPICAL_FILE_RSS_BYTES)
+    except (OSError, ValueError, IndexError):
+        pass
+    return 1
 
 
 def reclaim(value, last_reclaim):
@@ -96,6 +117,8 @@ class Broker:
         remaining = value.get("starts", 1)
         if type(remaining) is not int or not 1 <= remaining <= 256:
             return
+        # The host paces by its own RAM; a smaller guest bounds the batch by its own.
+        remaining = min(remaining, batch_limit())
         while self.clients:
             client = self.clients.pop(0)
             try:
