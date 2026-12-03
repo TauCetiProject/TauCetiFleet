@@ -11,6 +11,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
+
 from tauceti_fleet import capabilities, host, remote, slot_groups, store
 from tauceti_fleet.cli import main
 
@@ -31,6 +33,10 @@ class SlotGroups(unittest.TestCase):
         service = patch.object(host, "install_service")
         service.start()
         self.addCleanup(service.stop)
+        # As on a machine without the worker: no test here runs an installed `tauceti`.
+        installed = patch.object(host, "installed_worker_supports", return_value=False)
+        installed.start()
+        self.addCleanup(installed.stop)
         host.configure(dict(claude_billing="subscription", github_account="operator", ci_allowed=False))
 
     def definitions(self):
@@ -59,10 +65,10 @@ class SlotGroups(unittest.TestCase):
                 written.append(value)
             atomic(path, value)
 
-        def renewal(published):
+        def renewal(published, **limits):
             renewing.append(1)
             try:
-                renew(published)
+                return renew(published, **limits)
             finally:
                 renewing.pop()
 
@@ -87,6 +93,8 @@ class SlotGroups(unittest.TestCase):
             patch.object(host, "install_pressure_service"),
             patch.object(host, "refresh_repair_memory", return_value=None),
             patch.object(host, "renew_admission", side_effect=renewal),
+            # Only the loop's own renewal at the start of a pass runs, never the heartbeat thread's.
+            patch.object(host, "ADMISSION_RENEW_INTERVAL", 3600),
             patch.object(host, "atomic", side_effect=record),
         ):
             host.daemon()
@@ -285,7 +293,8 @@ class SlotGroups(unittest.TestCase):
                                                       progress_skip=["Drafts", "Sandbox"])})
         for worker in workers.values():
             self.assertEqual(worker["env"], {"A": "1", "TAUCETI_PROGRESS_REPO": source["progress_repo"],
-                                             "TAUCETI_PROGRESS_REF": source["progress_ref"]})
+                                             "TAUCETI_PROGRESS_REF": source["progress_ref"],
+                                             host.SHARED_ATTEMPTS_ENV: str(store.state_dir() / "worker-attempts")})
         store.update_host(workers_enabled=True)
         path = store.config_dir() / "workers.toml"
         before = path.read_text().split("\n\n")
@@ -303,7 +312,8 @@ class SlotGroups(unittest.TestCase):
         host.configure(dict(plain, slots=None))
         _, workers = self.definitions()
         self.assertFalse([k for w in workers.values() for k in w if k.startswith("progress_")])
-        self.assertEqual([w["env"] for w in workers.values()], [{"A": "1"}] * len(workers))
+        shared = {"A": "1", host.SHARED_ATTEMPTS_ENV: str(store.state_dir() / "worker-attempts")}
+        self.assertEqual([w["env"] for w in workers.values()], [shared] * len(workers))
 
     def test_rejected_progress_settings(self):
         def group(**settings):
@@ -680,7 +690,8 @@ print(loads.call_count, [group for _, _, group in plan])
         host.configure(dict(slots=[dict(count=2, agent="auto"), reports], **source))
         store.update_host(max_workers=4, forgejo_workers=4)
         _, workers = self.definitions()
-        env = {"TAUCETI_PROGRESS_REPO": source["progress_repo"], "TAUCETI_PROGRESS_REF": source["progress_ref"]}
+        env = {"TAUCETI_PROGRESS_REPO": source["progress_repo"], "TAUCETI_PROGRESS_REF": source["progress_ref"],
+               host.SHARED_ATTEMPTS_ENV: str(store.state_dir() / "worker-attempts")}
         for n, worker in workers.items():
             self.assertEqual((worker["github"], worker["forgejo"], worker["new_pr_forge"], worker["env"]),
                              (False, True, "forgejo", env))
