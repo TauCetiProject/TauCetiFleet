@@ -43,6 +43,7 @@ from .store import (
     state_dir,
     update_host,
     change_host,
+    worker_data_home,
 )
 
 # Resolve once: switching the current symlink must not make an old controller
@@ -722,7 +723,7 @@ def run_workers():
         TAUCETI_FLEET_MACHINE_ID=config["machine_id"],
         TAUCETI_FLEET_EVENTS=str(state_dir() / "worker-events.jsonl"),
         **manager_environment(),
-        TAUCETI_DATA_HOME=str(data_dir() / "worker-data"),
+        TAUCETI_DATA_HOME=str(worker_data_home()),
         TAUCETI_WORKER_SLICE="tauceti-fleet-workers.slice",
         # The manager runs at the user manager's floor (100). Each worker
         # wrapper raises itself before starting rounds, so workers stay the

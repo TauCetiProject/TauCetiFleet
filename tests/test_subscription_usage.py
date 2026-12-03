@@ -10,6 +10,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
 
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
+
 from tauceti_fleet import cli, host, remote, store, subscription_usage
 
 NOW = 1_800_000_000.0
@@ -111,6 +113,20 @@ class SubscriptionUsage(unittest.TestCase):
         text = output.getvalue()
         self.assertIn("Claude usage: 5h 62% left, resets in 2h00m; 7d 41% left, resets in 3d08h (read 10m ago)\n", text)
         self.assertIn("Codex usage: 5h 60% left, resets in 58m; 7d 88% left, resets in 4d03h (read 2m ago)\n", text)
+
+    def test_readings_under_the_default_worker_data_root_reach_status(self):
+        hour = 3600
+        root = store.worker_data_home() / "root"
+        self.cache(root / "state/.quota-usage/0011223344556677/quota-claude-0123456789abcdef.json",
+                   flat(dict(utilization=25, resets_at=iso(NOW + hour)), None), 60)
+        self.codex(root / "state/fleet-1/cache/quota-codex.json", 30, (10, 5 * hour, hour))
+        value = subscription_usage.readings(SUBSCRIPTION, NOW)
+        self.assertEqual(value["claude"]["windows"]["session"]["left"], 75.0)
+        self.assertEqual(value["codex"]["windows"]["session"]["left"], 90.0)
+        configured = dict(SUBSCRIPTION, worker_env=dict(TAUCETI_LEGACY_DATA_ROOT=str(self.root / "kept")))
+        self.codex(self.root / "kept/state/fleet-2/cache/quota-codex.json", 5, (40, 5 * hour, hour))
+        self.assertEqual(subscription_usage.readings(configured, NOW)["codex"]["fetched_at"], NOW - 5)
+        self.assertEqual(subscription_usage.readings(configured, NOW)["claude"]["fetched_at"], NOW - 60)
 
     def test_windows_follow_the_worker_reading_of_each_response_shape(self):
         hour = 3600

@@ -9,7 +9,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from .store import data_dir, state_dir
+from .store import data_dir, state_dir, worker_data_home
 
 SESSION, WEEK = 5 * 3600.0, 7 * 86400.0
 # How long a worker keeps serving its cached reading for the credential it was fetched under.
@@ -50,8 +50,10 @@ def record_data_root(environment=None):
 
 
 def worker_roots(config):
-    # Worker state stays inside the runtime that created it, so an earlier runtime can hold the newest reading.
-    roots = list((data_dir() / "worker-runtimes").glob("*/lib/python*/site-packages/tauceti_worker"))
+    # Workers keep state under the shared data root; earlier worker revisions kept it inside the
+    # runtime that created it, so such a runtime can still hold the newest reading.
+    roots = [worker_data_home() / "root"]
+    roots += (data_dir() / "worker-runtimes").glob("*/lib/python*/site-packages/tauceti_worker")
     for root in ((config.get("worker_env") or {}).get("TAUCETI_LEGACY_DATA_ROOT"), recorded_source(launched_data_root())):
         if root and Path(root).is_absolute() and Path(root) not in roots:
             roots.append(Path(root))
