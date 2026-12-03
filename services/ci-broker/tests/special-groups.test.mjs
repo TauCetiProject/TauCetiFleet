@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {GitHub,PolicyError} from '../src/github.mjs';
-import {INFRA_GROUP,hostKinds,runnerKinds,groupFor,hostGroups,labels} from '../src/capacity.mjs';
+import {DOCS_GROUP,INFRA_GROUP,NIGHTLY_GROUP,PRIORITY_CLASS,hostKinds,runnerKinds,groupFor,hostGroups,labels} from '../src/capacity.mjs';
 import {INFRA_REPOSITORIES} from '../src/github.mjs';
 import {RegistrationRecovery,RECOVERY_DELAY} from '../src/recovery.mjs';
 
@@ -9,7 +9,9 @@ const workflow=(repo,name)=>'TauCetiProject/'+repo+'/.github/workflows/'+name+'@
 const queue=[workflow('TauCeti','pick-runner.yml'),workflow('TauCeti','pr-build.yml'),workflow('TauCeti','publish-lake-cache.yml')];
 const harness=[workflow('TauCetiTools','pr-build.yml'),workflow('TauCetiTools','publish-lake-cache.yml')];
 const status=[workflow('TauCeti','pr-status.yml'),workflow('TauCeti','pr-labels.yml')];
-const names={6:'TauCetiQueueControl',7:'TauCetiPRStatus',[INFRA_GROUP]:'TauCetiInfra'};
+const docs=[workflow('TauCeti','api-docs.yml'),workflow('TauCetiTools','api-docs.yml')];
+const nightly=[workflow('TauCeti','nightly-verify-schedule.yml'),workflow('TauCetiTools','nightly-verify.yml')];
+const names={6:'TauCetiQueueControl',7:'TauCetiPRStatus',[INFRA_GROUP]:'TauCetiInfra',[DOCS_GROUP]:'TauCetiDocs',[NIGHTLY_GROUP]:'TauCetiNightly'};
 function client(group,{workflows,visibility='selected',restricted=true,repositories=['TauCetiProject/TauCeti'],name=names[group]},calls=[]) {
   const github=new GitHub({});
   github.request=async path=>{
@@ -53,6 +55,37 @@ test('pr-status requires exactly its two main workflows on TauCeti',async()=>{
     {workflows:status,visibility:'all'},{workflows:status,restricted:false},
     {workflows:status,repositories:['TauCetiProject/TauCeti','someone/Other']}])
     await assert.rejects(client(7,settings).policy({group:7,fresh:true}),PolicyError);
+});
+test('docs requires exactly the API docs caller and its harness job at main, on TauCeti only',async()=>{
+  assert.equal(groupFor(['docs']),DOCS_GROUP);
+  assert.ok(runnerKinds(['docs']));
+  assert.ok(hostKinds(['pr','staging','docs']));
+  for (const kinds of [['pr','docs'],['docs','pr-status'],['staging','docs']]) assert.ok(!runnerKinds(kinds));
+  assert.deepEqual(labels('a'.repeat(32),'fleet-x-'+'b'.repeat(16),['docs'],'Tauchonki2').at(-1),'tauceti-fleet-docs');
+  assert.deepEqual(await client(DOCS_GROUP,{workflows:docs}).policy({group:DOCS_GROUP,fresh:true}),{runner_group_id:DOCS_GROUP});
+  assert.deepEqual(await client(DOCS_GROUP,{workflows:[...docs].reverse()}).policy({group:DOCS_GROUP,fresh:true}),{runner_group_id:DOCS_GROUP});
+  for (const settings of [{workflows:docs.slice(1)},{workflows:docs.slice(0,1)},{workflows:[...docs,queue[1]]},
+    {workflows:[...docs,workflow('TauCetiTools','pr-build.yml')]},
+    {workflows:docs.map(w=>w.replace('refs/heads/main','refs/heads/other'))},
+    {workflows:docs,visibility:'all'},{workflows:docs,restricted:false},{workflows:docs,name:'TauCetiFleet'},
+    {workflows:docs,repositories:['TauCetiProject/TauCeti','TauCetiProject/TauCetiTools']},
+    {workflows:docs,repositories:['TauCetiProject/TauCetiTools']},{workflows:docs,repositories:[]}])
+    await assert.rejects(client(DOCS_GROUP,settings).policy({group:DOCS_GROUP,fresh:true}),PolicyError);
+});
+test('nightly requires exactly the nightly caller and its harness job at main, on TauCeti only',async()=>{
+  assert.equal(NIGHTLY_GROUP,10);
+  assert.equal(groupFor(['nightly']),NIGHTLY_GROUP);
+  assert.ok(runnerKinds(['nightly']));
+  assert.ok(hostKinds(['staging','docs','nightly']));
+  for (const kinds of [['pr','nightly'],['docs','nightly'],['staging','nightly']]) assert.ok(!runnerKinds(kinds));
+  assert.deepEqual(labels('a'.repeat(32),'fleet-x-'+'b'.repeat(16),['nightly'],'Tauchonki').at(-1),'tauceti-fleet-nightly');
+  assert.deepEqual(await client(NIGHTLY_GROUP,{workflows:nightly}).policy({group:NIGHTLY_GROUP,fresh:true}),{runner_group_id:NIGHTLY_GROUP});
+  for (const settings of [{workflows:nightly.slice(1)},{workflows:nightly.slice(0,1)},{workflows:[...nightly,docs[0]]},
+    {workflows:[...nightly,workflow('TauCetiTools','pr-build.yml')]},
+    {workflows:nightly.map(w=>w.replace('refs/heads/main','refs/heads/other'))},
+    {workflows:nightly,visibility:'all'},{workflows:nightly,restricted:false},{workflows:nightly,name:'TauCetiDocs'},
+    {workflows:nightly,repositories:['TauCetiProject/TauCeti','TauCetiProject/TauCetiTools']},{workflows:nightly,repositories:[]}])
+    await assert.rejects(client(NIGHTLY_GROUP,settings).policy({group:NIGHTLY_GROUP,fresh:true}),PolicyError);
 });
 test('infra admits any workflow of exactly the four infrastructure repositories',async()=>{
   const infra=INFRA_REPOSITORIES;
@@ -121,4 +154,17 @@ test('recovery rechecks the group recorded with the reservation, or group 3 for 
     assert.deepEqual(await new RegistrationRecovery(storage,github).reconcile(host,0),{reconciled:true,removed:[expected]});
     assert.deepEqual(groups,[expected]);assert.deepEqual(deleted,[expected]);
   }
+});
+
+test('every PR runner offers the priority class; a priority-only runner offers nothing else',()=>{
+  const id='a'.repeat(32),name='fleet-x-'+'b'.repeat(16),base=['self-hosted','linux','x64','fleet-'+id,'fleet-instance-'+'b'.repeat(16),'fleet-host-c5'];
+  assert.equal(PRIORITY_CLASS,'tauceti-fleet-pr-priority');
+  assert.deepEqual(labels(id,name,['pr'],'C5'),[...base,'tauceti-fleet-pr',PRIORITY_CLASS]);
+  assert.deepEqual(labels(id,name,['pr','staging'],'C5'),
+    [...base.slice(0,5),'tauceti-fleet','fleet-host-c5','tauceti-fleet-pr','tauceti-fleet-staging',PRIORITY_CLASS]);
+  // Staging and special runners never take priority PR builds.
+  assert.deepEqual(labels(id,name,['staging'],'C5'),[...base.slice(0,5),'tauceti-fleet','fleet-host-c5','tauceti-fleet-staging']);
+  assert.ok(!labels(id,name,['queue-control'],'C5').includes(PRIORITY_CLASS));
+  for (const kinds of [['pr'],['pr','staging']])
+    assert.deepEqual(labels(id,name,kinds,'C5',true),[...base,PRIORITY_CLASS]);
 });
