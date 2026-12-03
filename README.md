@@ -223,6 +223,42 @@ need it. Replacing the base image remains a separate `prepare` operation. `prepa
 Existing releases and worker runtimes
 are retained while processes may still reference them.
 
+TauCeti's API docs build can reserve `ci_protected_slots` with `kind = "docs"` in the
+`TauCetiDocs` runner group (group 9), on a broker-enrolled host whose enrollment allows
+`docs`. The group must select only `TauCetiProject/TauCeti` and exactly TauCeti's
+`api-docs.yml` and TauCetiTools' `api-docs.yml`, both at `refs/heads/main`. Its runners carry
+the label `tauceti-fleet-docs`, which only docs slots offer, so docs builds land only on hosts
+the operator grants the class to and never on contributor hosts. The guest is a VM of fixed
+shape, 32 vCPUs and 24 GiB, with the host's `ci_disk_gib` of disk; the VM size is a hard memory
+ceiling for the build, which peaks at about 5.6 GB. The guest does not reserve that RAM, but
+free-page reporting returns only freed pages, not the guest's page cache, so a long docs build
+comes to hold most of the guest's size on the host. With other CI on the host the shared CI
+ceiling can still be reached first. The docs QEMU then has the highest kernel OOM score
+(`OOMScoreAdjust=1000`), ahead of staging and control guests, and its next run resumes from the
+last saved docs state. systemd-oomd ignores OOM scores and has no `prefer` setting, and a
+pressure kill only chooses among the pressured slice's own descendants, so pressure in
+TauCetiWorker's repair slice kills repair workers, never the docs guest. A small docs guest
+reduces that pressure; it cannot rule it out while a large staging guest shares the host.
+doc-gen4 runs its own executable, not `lean`, so the Lean pressure gate
+does not admit its processes; the guest's CPU weight is the PR builds' 100, below staging and
+infra. The slot stays warm and PR recovery cannot borrow it.
+
+TauCeti's nightly verification can reserve `ci_protected_slots` with `kind = "nightly"` in the
+`TauCetiNightly` runner group (group 10), on a broker-enrolled host whose enrollment allows
+`nightly`. The group must select only `TauCetiProject/TauCeti` and exactly TauCeti's
+`nightly-verify-schedule.yml` and TauCetiTools' `nightly-verify.yml`, both at `refs/heads/main`.
+Its runners carry `tauceti-fleet-nightly`, which only nightly slots offer, so the clean
+from-source build lands only on a host the operator chose for it. The guest is a VM of fixed
+shape, 48 vCPUs and 64 GiB, with its own 320 GiB disk rather than the host's `ci_disk_gib`: the
+build needed about 120 GiB of disk in November 2026 and grows by 1 to 2 GiB a day, and on shared
+PR runners it ran out of 100 GiB guest disks, hit a 54 GiB memory cap with 96 CPUs exposed, and
+was starved of CPU on a busy host. The qcow2 disk allocates on write, and the job runs once a
+day, so between runs the slot holds only an idle warm guest. Like PR guests, the nightly QEMU
+keeps `ManagedOOMPreference=avoid`, so systemd-oomd prefers other units under pressure (it does
+not change the kernel's choice at the CI slice's own ceiling), and it
+runs at the PR builds' CPU weight within the CI slice, which outranks the worker slice. Fleet
+has no on-demand protected slots: the guest stays warm, and PR recovery cannot borrow it.
+
 PR-status reconciliation can reserve `ci_protected_slots` with `kind = "pr-status"`
 in a separate `TauCetiPRStatus` runner group. These disposable guests have two CPUs
 and 4 GiB RAM, stay warm independently of the build backlog, and cannot be borrowed
@@ -286,7 +322,13 @@ faults retain that cooldown. New guests enable virtio free-page reporting.
 
 These are starting points for otherwise available machines, not measured
 optima. Keep the existing OS headroom and check actual RAM and disk availability
-with `doctor`. The default virtual disk limit is 100 GiB per slot. QCOW2 overlays
+with `doctor`. The default virtual disk limit is 200 GiB per slot. A PR build
+without the host's shared tree restores every TauCeti and Mathlib artifact into its
+guest, and in November 2026 that outgrew 100 GiB guests (the earlier default), whose
+builds then fail with "No space left on device". Doctor warns when PR guests get less
+than 200 GiB. Hosts enrolled with the old default can raise it live, keeping their
+current `--ci` class: `tauceti-fleet enable local --ci pr --ci-disk-gib 200`. Running
+guests keep their disks; each slot's next guest gets the new size. QCOW2 overlays
 allocate on write, so doctor requires up to 4 GiB of startup space per slot on
 the guest overlay filesystem, rather than the sum of virtual disk limits. Each launch
 also checks that headroom before registering a runner. Monitor actual overlay
@@ -435,7 +477,8 @@ policy that moves the root-owned `user.slice` pressure monitor to each delegated
 Lean starts wait when recent CPU use exceeds 90%, or available RAM falls below
 slightly more than twice the fixed worst-file RSS measured on 2026-11-03.
 The memory-use threshold has a 60% floor for small machines. Retries sleep for
-independent random 1–5 second intervals. Both host workers and newly started CI
+independent random 1–5 second intervals. Local CPU checks reuse counters shared
+between invocations, and sample briefly only when that history is missing or stale. Both host workers and newly started CI
 guests receive `LAKE_OVERRIDE_LEAN=true` and the standalone wrapper. Workers use
 a scoped PATH alias and toolchain overlay. A CI-only Bash hook wraps the prepared
 watchdog entry point, so capacity waits do not spend the compiler's execution
@@ -470,8 +513,46 @@ compilers can still grow together past it. The reserved staging guest can boot w
 Staging guests receive CPUWeight=10000 versus
 1000 for infra guests and 100 for PR guests; this is scheduling precedence, not a physical CPU reservation.
 
+On hosts which run workers, the controller sets `ci_starved_memory_relief` in its
+status, and the pressure publisher gives an ordinary CI guest (nightly, PR, infra)
+staging's one-file margin once that guest's compilers have waited for starts for two
+minutes without a gap of a minute. Waiting compilers count from broker requests and from
+the guest's statistics, since compilers held back by the two-file margin never reach the
+broker. Worker compilers keep the two-file margin, so freed RAM goes to the starved CI
+build first instead of racing worker rounds for it (on tauchonki on 2 Dec 2026, about 35
+nightly compilers waited against 12 running while worker admission flapped between 0 and
+60 and about 20 rounds stayed in flight). Running rounds keep going: their compilers
+wait, and launched API sessions continue whatever worker admission says. New rounds wait
+while available RAM is below the worker reserve, as they would anyway. While any worker
+compiler has waited three minutes, ordinary CI returns to the two-file margin until it
+starts, so CI and workers compete on equal terms again; unknown worker waits (no
+statistics collector) hold relief off too. Like staging, relieved CI accepts that
+compilers already running can grow together past the shared ceiling. Relief keeps
+ordinary CI's CPU check and priority. While any staging guest is waiting for a start,
+ordinary CI keeps the two-file margin, so the band between the margins stays staging's.
+Relief ends when the controller status is more than 30 seconds old; new starts then use
+the two-file margin at once, and running compilers finish. Guests take the one-file
+margin from the host frame's `memory_margin`, so guests booted before Fleet 3a23ab9
+ignore it. `status` shows a `CI memory relief` line while it applies or while worker
+waits hold it off.
+
 The host serves staging compiler requests first and accounts for all grants in
-one shared ramp allowance. Reserved staging guests need no API classification;
+one shared ramp allowance: starts granted in the last quarter second count against
+free RAM above the guest's margin at 2 GiB each, the peak RSS of a typical file
+(above 99.5% of the files measured on 3 Nov 2026), provided that one measured worst
+file among them would still leave the one-file margin free. With less than one worst
+file free above the guest's margin, or too little above the one-file margin for a
+worst file and a typical one, each start counts as a worst file, as before, so starts
+are no faster when RAM is short. Two worst files among a window's starts still fit
+in the RAM free when it opened. Ordinary CI leaves each window's last start to staging
+and relieved guests, as before. A guest releases at most one worst file and otherwise
+typical files' worth of compilers per host permit, by its own free RAM, so a smaller
+guest is not handed a batch it cannot hold (guests booted before this change release
+the host's whole batch). Margins stay as described above, so a genuinely large file
+still finds room. With about 30 GiB available this allows five or six starts per
+quarter second instead of two or three; on tauchonki on 2 Dec 2026 the
+nightly's small files waited 1 to 3 s each for a start with 28 to 30 GiB free.
+`lean-host-pressure.json` reports the window as `start_pacing`. Reserved staging guests need no API classification;
 shared guests are classified once per job from trusted GitHub event/title data
 and a matching active runner assignment,
 with a two-minute retry backoff on read failures. Guest notices cannot assert
@@ -500,8 +581,8 @@ instrumented compiler stream. First samples, stale samples, and counter resets
 show unknown instead of inventing a rate.
 Waiting share is summed capacity-wait seconds divided by summed wait plus
 execution seconds, including live invocations. It is neither host CPU utilization
-nor a percentage of the report's wall-clock interval. The normal CPU sampling
-delay is counted separately. Quantiles cover admitted invocations that waited;
+nor a percentage of the report's wall-clock interval. The CPU sampling delay
+(taken only without recent shared CPU history) is counted separately. Quantiles cover admitted invocations that waited;
 active and abandoned waits still contribute elapsed waiting time. The timing
 start and CI guest coverage are explicit; pre-instrumentation worker processes
 have separate observed counts and lower bounds for their current waits.
@@ -558,10 +639,13 @@ reservation, deducted from its resident RAM limit; swapped bytes also count in
 the estimated working set. This bounds zram use outside resident accounting.
 
 New work pauses when host available memory falls below the OS reserve or worker
-working memory reaches 90% of its hard RAM limit. After a memory pause it must
-fall below 85% before resuming, preventing repeated start/pause cycles. Missing
+working memory reaches 90% of its hard RAM limit. After a memory pause, working
+memory must fall below 85% and host available memory must exceed the reserve by
+max(2 GiB, 5% of host RAM) before resuming, preventing repeated start/pause cycles. Missing
 memory evidence fails closed. Existing paid sessions finish. When safe memory
-returns, the entire configured allowance is restored immediately. External admission leases and manual pauses
+returns, the configured allowance comes back in six steps 30 seconds apart, so the
+surveys of newly admitted rounds cannot push headroom back below the reserve at once;
+after other pauses it is restored immediately. External admission leases and manual pauses
 retain their existing semantics. JSON status includes the decision under
 `worker_admission`.
 
@@ -648,6 +732,18 @@ inventory reads do not authorize cleanup. Job timeouts remain the workflow's
 responsibility. Orphan retirements appear as `ci_orphan_retired` in local events.
 An offline runner that remains registered waits for GitHub's ephemeral-runner
 cleanup; the controller does not infer job completion from lost connectivity.
+
+When the runner inventory fetch fails (a CI broker 503, for instance), the
+controller keeps AI workers admitted for a grace period, 15 minutes by default,
+set by `ci_inventory_grace_seconds` in `host.json` (0 disables it). During the
+grace it starts no CI guest and retires none on inventory evidence, counts every
+live guest as busy for the worker memory reserve, and admits at most the workers
+the last pass with a fresh inventory admitted; memory, schedule, lease and
+manual pauses still apply. It retries the fetch every 10 seconds. Status shows
+the failure under `ci_errors.inventory` and `ci_inventory_grace`, and local
+events record `ci_inventory_unavailable` and `ci_inventory_recovered`. Past the
+grace, or after a controller restart with no good inventory yet, workers pause
+with `controller error; run doctor` until the inventory returns.
 For broker-enrolled hosts, deploy the accompanying broker change before updating
 hosts: inventory observations must retain ownership until explicit retirement,
 so a runner omitted once can appear again on the next observation.
@@ -850,7 +946,7 @@ author/reviewer split. Every recorded review pass counts equally.
 `bump`, `progress` and other overhead, against this attributed output. Fleet totals
 sum locally estimated credit and dollars before dividing. Attribution coverage
 is explicit; missing cost links, LOC, review records or calibration samples add
-no credited output. Partial rates are labelled explicitly; all-missing rates are unavailable. Host-local worker/group credits share common denominators and sum to the host total. Cross-host production assists can overlap; no global ownership reconciliation is attempted. The original authored-LOC rate remains visible. Older hosts
+no credited output. Partial rates are labelled explicitly; all-missing rates are unavailable. Host-local worker/group credits share common denominators and sum to the host total. Cross-host production assists can overlap; no global ownership reconciliation is attempted. Fleet totals still count each landed PR once: updated hosts name the landed PRs behind their counts, and a PR touched by several hosts has attribution data only when every one of them has it. While any host still reports counts without PR names, the fleet's landed PR coverage shows as unavailable rather than an overlapping sum. A host with workers disabled and no prepared activity, such as a CI or queue host, is left out of the fleet totals rather than blanking them. The original authored-LOC rate remains visible. Older hosts
 show attribution as unavailable until their worker collectors are updated.
 This uses existing local receipts and already-synced review archive records,
 with bounded cached reads in the existing worker collector. Fleet status adds
@@ -957,7 +1053,12 @@ python tests/host_priority.py
 Configuration: `~/.config/tauceti-fleet`; state: `~/.local/state/tauceti-fleet`;
 runtime/images: `~/.local/share/tauceti-fleet`. These roots support corresponding
 `TAUCETI_FLEET_CONFIG`, `TAUCETI_FLEET_STATE`, and `TAUCETI_FLEET_DATA` overrides
-for isolated tests. Credentials and runtime state are never part of release
+for isolated tests. Those overrides do not cover systemd user units, which Fleet
+writes under `~/.config/systemd/user` and drives with `systemctl --user`, so every
+test module (and `tests/__init__.py`, for `python -m unittest tests.test_x`)
+imports `tests/fleet_test_home.py` before any project code: it gives the run a temporary
+HOME and XDG directories and a recording `systemctl`, and fails the run if a real
+user unit names its temporary directory. Credentials and runtime state are never part of release
 archives. `release.json` pins the required TauCetiWorker commit.
 
 See [local validation](docs/validation.md) for measured rootless tests and the
@@ -1164,7 +1265,8 @@ and the last success is more than 24 hours old, it sends one alert; the next suc
 one recovery message. An unreadable run list neither opens nor closes the alert.
 
 Without `--zulip-config` the messages go only to the unit's journal
-(`journalctl --user -u tauceti-fleet-alert`). With it, they are posted as a Zulip bot. The file
+(`journalctl --user -u tauceti-fleet-alert`). With it, they are posted as a Zulip bot,
+each opening with ":robot: Claude says:". The file
 must be mode 0600 and names either a stream and topic or a user to message privately:
 
 ```json
@@ -1173,6 +1275,32 @@ must be mode 0600 and names either a stream and topic or a user to message priva
 
 Use `"recipient_id": USER_ID` in place of `stream` and `topic` for a direct message; this is
 the format of the queue's `TAUCETI_QUEUE_ZULIP_CONFIG`. A failed post is retried on the next run.
+
+## Cloudflare spend alerts
+
+`tauceti-fleet install-spend-alert --zulip-config FILE` on the operator's control host installs
+an hourly systemd timer running `tauceti-fleet spend-alert` from the installed Fleet release. Once
+per UTC day, from 02:00 UTC, it reads the previous day's Durable Object SQLite rows (by namespace)
+and R2 operations (by bucket and action) for the TauCeti account from Cloudflare's GraphQL
+Analytics API. When Durable Object rows written exceed 30 million or R2 Class A operations exceed
+3 million (`--rows-written-threshold`, `--class-a-threshold`), it sends one message, in the
+fleet alert's Zulip format, naming the largest namespaces and buckets with their counts and an
+estimated cost at list prices before free allowances. A day is reported once; a failed read or
+post is retried every hour for up to three days, and a reply lost after delivery repeats the
+message rather than dropping it. A result that fills a whole page counts as a failed read, never
+as complete totals. Without `--zulip-config` the totals and messages go only to
+`journalctl --user -u tauceti-spend-alert`, recorded apart from delivered days, so configuring
+delivery later still sends that day's message. State lives in
+`~/.local/state/tauceti-fleet/spend-alert.json`.
+
+The credential is wrangler's OAuth login on the account (`~/.config/.wrangler`, whose
+`account:read` scope covers analytics), so `wrangler` must be on the `PATH` the installer
+records. The alert only reads that file: when the access token has expired, or Cloudflare rejects
+it, it runs `wrangler whoami` once to let wrangler refresh it. Redirects are refused, so the
+token goes only to `api.cloudflare.com`. `--token-file` uses a mode-0600
+Cloudflare API token with Account Analytics read instead. `tauceti-fleet spend-alert --dry-run
+[--day YYYY-MM-DD]` prints the totals and the message that would be sent, sending and recording
+nothing; `--day` is accepted only with `--dry-run`.
 
 ## Public operations telemetry
 
@@ -1333,6 +1461,20 @@ Before downgrading to a Worker release without source-selection support, set the
 to `0` and wait for those workers to adopt their GitHub definitions. Keep at least one
 native worker elsewhere while native PRs still need maintenance. A routing rollback
 takes effect at safe idle windows; it is not an emergency stop for an active round.
+
+A host's workers act as one account, so they share one repair attempt budget per PR: each
+generated worker definition's `env` table sets `TAUCETI_SHARED_ATTEMPTS_DIR` to
+`worker-attempts/` in the Fleet state directory, created mode 0700. The manager replaces a
+running worker whose definition changed after its current round, including one that outlived a
+manager restart. A manager without `graceful_restart` support would instead stop those rounds at
+once, so Fleet adds the default only when the running manager's ping reports that support, or, with
+no manager running, when no worker is alive or the installed Worker reports it. Otherwise, and when
+the manager does not answer, the definitions keep their current environment until Fleet next
+writes them (controller start, `enable` or a `workers` policy change). Point the workers elsewhere
+with `--env TAUCETI_SHARED_ATTEMPTS_DIR=PATH` on a local filesystem, or give each worker its own
+budget again with `--env TAUCETI_SHARED_ATTEMPTS_DIR=`. The workers read the directory from their
+own process on the host, never from inside a Bubble sandbox, so it needs no mount. A Worker
+release without shared attempt budgets ignores the variable, so this is safe to deploy before it.
 
 ## Lapsed contributors
 

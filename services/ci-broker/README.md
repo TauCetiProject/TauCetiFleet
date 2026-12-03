@@ -88,7 +88,11 @@ does not enable CI, enable workers, grant a budget, or authenticate any AI agent
 It preserves an existing worker profile and identity. Software updates retain
 the enrolled server's credentials without copying the operator machine's profile.
 `prepare` currently installs the worker package alongside the CI image, but does
-not run workers. Existing hosts must drain before enrollment or reconfiguration.
+not run workers. A host whose CI is enabled must drain its CI before enrollment or CI
+reconfiguration. A host that runs only workers needs no drain: while its CI is disabled and no
+guest or registration is outstanding, `enroll`, `prepare` and `enable --ci` change only CI
+settings and leave its workers running. Run `update` first, so the release `enroll` installs is
+the one the controller runs. Worker settings such as the profile still need a drain.
 
 Every slot has a separate GitHub registration and pending-registration record.
 The service issues class, machine, and instance labels; a PR-only guest never
@@ -141,7 +145,16 @@ The `hosts` command includes pending timestamps, a sanitized original failure,
 recovery attempts, the latest recovery error and the last successful recovery.
 Logs retain only structured recovery events, GitHub HTTP status and request IDs;
 they exclude tokens, callback URLs, exception messages and upstream bodies.
-Invocation logs stay disabled to avoid recording enrollment URLs.
+Invocation logs stay disabled to avoid recording enrollment URLs. Every request
+that fails with an exception (HTTP 503 `request failed`) logs `request_failed`
+from the Worker and, if the Durable Object's code threw, `registry_request_failed`
+from the object: method, the matching known route template (else `other`),
+error class, GitHub status and request ID, and the platform's
+`retryable`/`overloaded` flags. Only a Durable Object platform error keeps its
+message (overload, reset, lost connection). An exception leaves the object as a
+message-free `RegistryFailure`, since Cloudflare logs uncaught exception
+messages even with invocation logs off. Workers Logs keeps these for the plan's retention, 7 days on
+Workers Paid; query them in the dashboard under Workers, tauceti-ci-broker, Logs.
 
 `/healthz` returns HTTP 503 if the App is unconfigured or a registration remains
 pending for ten minutes. It exposes only aggregate counts and adopts existing
@@ -174,6 +187,25 @@ Keeping Fleet administration credentials on the broker does not remove that
 existing trust in the build server. Invitations should be issued only for hosts
 whose operators are trusted with the CI workflow's credentials and results.
 
+## Priority PR builds
+
+GitHub gives a free runner to the oldest queued job its labels match, so Fleet PR builds start
+in queue order. While TauCeti's `FLEET_PRIORITY_LABEL` Actions variable names a PR label (empty
+is off), TauCetiTools' picker sends the PR builds of PRs carrying it to the
+`tauceti-fleet-pr-priority` class instead of `tauceti-fleet-pr`. Every PR runner the broker
+registers offers both classes, so a priority build can use any of them.
+
+A host may ask for a priority-only runner (`priority_only` on `POST /v1/runners`, PR runners
+only). It offers `tauceti-fleet-pr-priority` and none of the build classes, so only a priority
+build can take it, however many ordinary PR builds queued first. Updated PR-only hosts with a
+github-state credential ask for one when a general PR slot frees while more priority builds
+wait than their unassigned priority-only guests cover. They read the queue by asking
+github-state for a refresh (at most one scan per two and a half minutes) and fall back to its
+cache. A priority-only guest still unassigned 90 seconds after coming online is retired, and its
+slot registers an ordinary guest next. A lost reply is replayed with the same choice; the other
+choice cannot reuse the slot's registration. Staging, mixed PR and staging, reserved and special
+slots never register priority-only runners, so staging capacity is unchanged.
+
 ## Special runner classes
 
 Operator hosts can be authorized for `queue-control` and `pr-status` as well as
@@ -199,10 +231,23 @@ group 3. Runner inventory lists the groups of a host's classes and registered
 slots (group 3 alone for build-only hosts), so special runners can be observed,
 retired, suspended and recovered like any other, a special group's outage does not
 affect build-only hosts, and runners in other groups are never touched. `/v1/policy` keeps `runner_group_id: 3` and adds
-`groups: {"queue-control": 6, "pr-status": 7}`, which hosts compare with their
+`groups: {"queue-control": 6, "pr-status": 7, "infra": 8, "docs": 9, "nightly": 10}`, which hosts compare with their
 local `ci_protected_slots`. `/v1/groups` returns that mapping and the host's
 classes without the group 3 check, so group 3 drift does not stop special slots. The `control` and `roadmap` classes (TauCetiRoadmap)
 are outside the App installation and stay unsupported.
+
+The `docs` class runs TauCeti's API docs build in group 9 (`TauCetiDocs`). The broker
+requires selected-repository visibility with exactly `TauCetiProject/TauCeti`, and exactly two
+selected workflows: TauCeti's `api-docs.yml` and the shared harness's `api-docs.yml`, both at
+main. Runners carry `tauceti-fleet-docs`; hosts run them in protected slots
+(`ci_protected_slots` kind `docs`), in a fixed-size VM.
+
+The `nightly` class runs TauCeti's clean from-source verification in group 10
+(`TauCetiNightly`). The broker requires selected-repository visibility with exactly
+`TauCetiProject/TauCeti`, and exactly two selected workflows: TauCeti's
+`nightly-verify-schedule.yml` and the shared harness's `nightly-verify.yml`, both at main.
+Runners carry `tauceti-fleet-nightly`; hosts run them in protected slots
+(`ci_protected_slots` kind `nightly`), in a fixed-size VM with its own disk.
 
 The `infra` class runs CI for our own infrastructure repositories (TauCetiCI,
 TauCetiFleet, TauCetiTools and TauCetiWorker) in group 8 (`TauCetiInfra`). Those
