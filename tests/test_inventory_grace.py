@@ -1,13 +1,14 @@
 import os
 import signal
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
-from tauceti_fleet import host, store
+from tauceti_fleet import host, store, vm
 from tauceti_fleet.store import FleetError
 
 GIB = 1024**3
@@ -28,6 +29,8 @@ class BrokerOutage(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         store.update_host(workers_enabled=True, max_workers=2, ci_enabled=True)
+        self.outstanding = True
+        self.fail_admission = False
 
     def run_passes(self, outcomes, *, step=30, between=None):
         """Run one controller pass per runner list outcome, `step` seconds apart.
@@ -44,6 +47,9 @@ class BrokerOutage(unittest.TestCase):
         def publish(path, value):
             name = Path(path).name
             if name == "admission.json":
+                if self.fail_admission and value["workers"]:
+                    self.fail_admission = False
+                    raise OSError("disk full")
                 current["admission"] = value
             elif name == "status.json":
                 passes.append(dict(current, status=value))
@@ -88,7 +94,7 @@ class BrokerOutage(unittest.TestCase):
             patch.object(host.ci_pool, "priority_observation", return_value=None),
             patch.object(host.ci_pool, "plan", return_value={0}),
             patch.object(host.vm, "slots_in_use", return_value=[0]),
-            patch.object(host.vm, "outstanding", return_value=True),
+            patch.object(host.vm, "outstanding", side_effect=lambda: self.outstanding),
             patch.object(host.CISlot, "step", autospec=True, side_effect=slot_step),
             patch.object(host.signal, "signal", side_effect=handlers.__setitem__),
             patch.object(host.time, "sleep"),
@@ -203,12 +209,113 @@ class BrokerOutage(unittest.TestCase):
         self.assertEqual(fetched, [0, 6, 8])
         self.assertHeld(passes[9], ["w1", "w2"])
 
+    def test_ci_no_longer_needing_a_runner_list_ends_the_grace(self):
+        def stop_ci(index):
+            if index == 2:
+                store.update_host(ci_enabled=False, max_workers=4)
+                self.outstanding = False
+
+        passes = self.run_passes([RUNNERS, BROKER_DOWN, RUNNERS, RUNNERS], between=stop_ci)
+        self.assertHeld(passes[1], ["w1", "w2"])
+        for record in passes[2:]:
+            self.assertEqual(record["admission"]["workers"], ["w1", "w2", "w3", "w4"])
+            self.assertIsNone(record["status"]["ci_inventory_grace"])
+            self.assertEqual((record["slot"]["refresh"], record["slot"]["cooling"]), (False, False))
+            self.assertNotIn("fetched", record)
+
+    def test_a_first_failure_after_ci_is_enabled_fails_closed(self):
+        # Worker-only passes never fetched a runner list, so they hold nothing; nor does a
+        # failure whose CI is then disabled.
+        store.update_host(ci_enabled=False)
+        self.outstanding = False
+
+        def start_ci(index):
+            if index == 1:
+                store.update_host(ci_enabled=True)
+                self.outstanding = True
+            if index == 2:
+                store.update_host(ci_enabled=False)
+                self.outstanding = False
+
+        passes = self.run_passes([RUNNERS, BROKER_DOWN, RUNNERS], between=start_ci)
+        self.assertEqual(passes[0]["admission"]["workers"], ["w1", "w2"])
+        self.assertNotIn("fetched", passes[0])
+        self.assertClosed(passes[1])
+        self.assertEqual(passes[2]["admission"]["workers"], ["w1", "w2"])
+
+    def test_only_a_published_admission_is_held(self):
+        def raise_ceiling(index):
+            if index == 1:
+                store.update_host(max_workers=4)
+                self.fail_admission = True
+
+        passes = self.run_passes([RUNNERS, RUNNERS, BROKER_DOWN], between=raise_ceiling)
+        self.assertFresh(passes[0], ["w1", "w2"])
+        self.assertEqual(passes[1]["status"]["error"], "disk full")
+        self.assertHeld(passes[2], ["w1", "w2"])
+
+    def test_admission_held_on_a_stale_list_never_outlives_the_grace(self):
+        store.update_host(ci_inventory_grace_seconds=40)
+        passes = self.run_passes([RUNNERS, BROKER_DOWN, BROKER_DOWN])
+        # The outage began at 1 000 030; the grace ends at 1 000 070, before the usual 25 s lease.
+        self.assertEqual(passes[2]["admission"]["expires_at"], 1_000_070)
+        published = dict(version=1, expires_at=time.time() + 20, workers=["w1"], reason="allowed")
+        store.atomic(store.state_dir() / "admission.json", published)
+        renewed = host.renew_admission(published, until=time.time() + 10)
+        self.assertLessEqual(renewed["expires_at"], time.time() + 10)
+        self.assertIsNone(host.renew_admission(renewed, until=time.time() - 1))
+        heartbeat = host.AdmissionHeartbeat()
+        heartbeat.publish(renewed, until=time.time() - 1)
+        heartbeat.beat()
+        self.assertEqual(store.read(store.state_dir() / "admission.json"), renewed)
+
     def test_grace_seconds_fall_back_to_the_default_when_invalid(self):
         for value in (None, -1, True, "900"):
             self.assertEqual(host.InventoryGrace.seconds(dict(ci_inventory_grace_seconds=value)),
                              host.INVENTORY_GRACE_SECONDS)
         self.assertEqual(host.InventoryGrace.seconds({}), host.INVENTORY_GRACE_SECONDS)
         self.assertEqual(host.InventoryGrace.seconds(dict(ci_inventory_grace_seconds=0)), 0)
+
+
+class StaleSlot(unittest.TestCase):
+    """What the controller passes CISlot.step on a stale list: no guest starts, none retires."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        env = patch.dict(os.environ, {
+            "TAUCETI_FLEET_" + key.upper(): str(Path(temporary.name) / key) for key in ("config", "state", "data")
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        self.config = dict(store.host_config(), ci_enabled=True)
+        self.directory = temporary.name
+
+    def step(self, slot, **kwargs):
+        with (
+            patch.object(host, "ci_service_state", return_value=(True, "healthy")),
+            patch.object(host.socket, "socket", side_effect=OSError()),
+            patch.object(vm, "start", return_value={}) as start,
+            patch.object(vm, "retire") as retire,
+            patch.object(vm, "retire_idle") as retire_idle,
+            patch.object(host, "run") as stop,
+        ):
+            slot.step(self.config, inventory=[], refresh=False, cooling=True, admitted=True, **kwargs)
+        start.assert_not_called()
+        retire.assert_not_called()
+        retire_idle.assert_not_called()
+        stop.assert_not_called()
+
+    def test_an_empty_slot_starts_no_guest_even_to_recover_one(self):
+        self.step(host.CISlot(0))
+        self.step(host.CISlot(1), recovery=dict(instance="a" * 16, ci_kinds=["pr"]))
+
+    def test_a_guest_missing_from_the_old_list_is_not_retired(self):
+        value = dict(slot=0, instance="guest", unit="guest.service", directory=self.directory, runner_id=12,
+                     started_at=time.time() - 3600, runner_missing_since=time.time() - 3600, phase="ready")
+        store.atomic(vm.slot_file(self.config, "vm.json"), value)
+        self.step(host.CISlot(0))
+        self.assertEqual(store.read(vm.slot_file(self.config, "vm.json")), value)
 
 
 if __name__ == "__main__":

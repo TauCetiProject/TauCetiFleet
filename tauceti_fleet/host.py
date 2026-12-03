@@ -1314,7 +1314,10 @@ class InventoryGrace:
     def __init__(self):
         self.failing_since = None
         self.error = None
-        self.held = None  # Workers the last pass with a fresh runner list admitted.
+        # Whether the runner list has been fetched since CI last needed none, and the workers the
+        # last published pass with that fresh list admitted. Grace needs both.
+        self.good = False
+        self.held = None
 
     @staticmethod
     def seconds(config):
@@ -1327,34 +1330,48 @@ class InventoryGrace:
     def stale(self):
         return self.failing_since is not None
 
+    def deadline(self, config):
+        """Wall-clock end of the grace while the list is stale, else None."""
+        return self.failing_since + self.seconds(config) if self.stale else None
+
     def failed(self, config, exc, now):
-        """Record a failed fetch; re-raise it once workers can no longer be held."""
+        """Record a failed fetch; raise once workers can no longer be held."""
         if self.failing_since is None:
             self.failing_since = now
             event("ci_inventory_unavailable", reason=str(exc)[:200], held_workers=self.held,
                   grace_seconds=self.seconds(config))
         self.error = str(exc)[:200]
-        if self.held is None or now - self.failing_since >= self.seconds(config):
-            raise exc
+        self.check(config, now)
+
+    def check(self, config, now):
+        """While stale, raise the last failure once the grace has ended or if nothing is held."""
+        if self.stale and (not self.good or self.held is None or now >= self.deadline(config)):
+            raise FleetError(self.error)
 
     def recovered(self, now):
         if self.failing_since is not None:
             event("ci_inventory_recovered", unavailable_seconds=round(now - self.failing_since))
         self.failing_since = self.error = None
+        self.good = True
+
+    def unneeded(self):
+        """CI needs no runner list: forget the failure, and what a list once showed."""
+        self.failing_since = self.error = self.held = None
+        self.good = False
 
     def limit(self, target):
         return min(target, self.held) if self.stale else target
 
     def settle(self, target):
-        """Remember a pass's admission; only a pass with a fresh runner list sets what is held."""
-        if not self.stale:
+        """Remember a published admission; only a pass with a fresh runner list sets what is held."""
+        if self.good and not self.stale:
             self.held = target
 
     def status(self, config):
         if not self.stale:
             return None
         return dict(error=self.error, failing_since=self.failing_since,
-                    grace_until=self.failing_since + self.seconds(config), held_workers=self.held)
+                    grace_until=self.deadline(config), held_workers=self.held)
 
 
 class CISlot:
@@ -1510,13 +1527,14 @@ def admission_lock():
     return locked(state_dir() / "admission.lock")
 
 
-def renew_admission(published, *, hold_until=None):
+def renew_admission(published, *, hold_until=None, until=None):
     """Extend the previous pass's admission decision while it still stands; return the renewal.
 
     A newer write (drain, pause, error, the next pass) or a withdrawal the configuration, lease or
     schedule already shows keeps the decision from renewing; the pass itself recomputes everything
     else. Every write of admission.json holds admission_lock, so a renewal never lands on top of one.
-    `hold_until` is a time.monotonic() deadline, checked last, after any wait for the lock.
+    `hold_until` is a time.monotonic() deadline, checked last, after any wait for the lock. `until`
+    is a wall-clock deadline the renewed decision may not outlive (InventoryGrace.deadline).
     """
     if not published or not published["workers"]:
         return None
@@ -1539,7 +1557,9 @@ def renew_admission(published, *, hold_until=None):
                 return None
             if hold_until is not None and time.monotonic() > hold_until:
                 return None
-            renewed = dict(published, expires_at=time.time() + ADMISSION_TTL)
+            if until is not None and time.time() >= until:
+                return None
+            renewed = dict(published, expires_at=min(time.time() + ADMISSION_TTL, until or float("inf")))
             atomic(path, renewed)
             return renewed
     except (FleetError, OSError, ValueError, KeyError, TypeError):
@@ -1566,12 +1586,13 @@ class AdmissionHeartbeat:
         self.guard = threading.Lock()
         self.value = None
         self.decided = 0
+        self.until = None
         self.stopping = threading.Event()
         self.thread = None
 
-    def publish(self, value):
+    def publish(self, value, *, until=None):
         with self.guard:
-            self.value, self.decided = value, time.monotonic()
+            self.value, self.decided, self.until = value, time.monotonic(), until
 
     def withdraw(self):
         with self.guard:
@@ -1579,10 +1600,10 @@ class AdmissionHeartbeat:
 
     def beat(self):
         with self.guard:
-            value, decided = self.value, self.decided
+            value, decided, until = self.value, self.decided, self.until
         if value is None:
             return
-        renewed = renew_admission(value, hold_until=decided + ADMISSION_HOLD)
+        renewed = renew_admission(value, hold_until=decided + ADMISSION_HOLD, until=until)
         if renewed is not None:
             with self.guard:
                 if self.value is value:
@@ -1666,7 +1687,10 @@ def daemon():
                 idle = (current[1] - previous[1]) / max(1, current[0] - previous[0])
                 previous = current
                 indexes = sorted(set(range(capacity.jobs(config))) | set(vm.slots_in_use()))
-                refresh = (config["ci_enabled"] or vm.outstanding()) and time.time() - last_github >= 30
+                needed = config["ci_enabled"] or vm.outstanding()
+                refresh = needed and time.time() - last_github >= 30
+                if not needed:
+                    grace.unneeded()
                 if refresh:
                     try:
                         inventory = github.runners(config)
@@ -1677,6 +1701,8 @@ def daemon():
                     else:
                         grace.recovered(time.time())
                         last_github = time.time()
+                else:
+                    grace.check(config, time.time())
                 if refresh and not grace.stale:
                     if config.get("ci_idle_pool"):
                         try:
@@ -1779,18 +1805,20 @@ def daemon():
                 if grace.limit(target) < target:
                     target = grace.limit(target)
                     reason = f"CI runner list unavailable; holding admission at {target} workers"
-                grace.settle(target)
                 roadmap_focus = focus.policy(config, ids[:target])
+                deadline = grace.deadline(config)
                 published = dict(
                     version=1,
-                    expires_at=time.time() + ADMISSION_TTL,
+                    # A decision held on a stale runner list never outlives the grace.
+                    expires_at=min(time.time() + ADMISSION_TTL, deadline or float("inf")),
                     workers=ids[:target],
                     reason=reason,
                     roadmap_focus=roadmap_focus,
                 )
                 with admission_lock():
                     atomic(state_dir() / "admission.json", published)
-                heartbeat.publish(published)
+                grace.settle(target)
+                heartbeat.publish(published, until=deadline)
                 statuses = worker_statuses()  # Parsed after publication: on a loaded host it is slow.
                 atomic(
                     state_dir() / "status.json",
