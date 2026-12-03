@@ -2,6 +2,7 @@ import {suspendHost} from './suspension.mjs';
 import {telemetry} from './monitoring.mjs';
 import { DurableObject } from 'cloudflare:workers';
 import {GitHub, UpstreamError} from './github.mjs';
+import {logFailure,sanitized} from './failure.mjs';
 import {MAX_JOBS,SPECIAL_GROUPS,capacity,hostKinds,runnerKinds,groupFor,hostGroups,slots,labels} from './capacity.mjs';
 import {RegistrationRecovery,diagnosis,STUCK_AFTER} from './recovery.mjs';
 
@@ -65,8 +66,8 @@ export class FleetRegistry extends DurableObject {
     // Monitoring has no authority to mutate runner policy/ownership. A slow
     // downstream observer must not hold the global registration serial queue.
     if (['/v1/monitoring','/v1/monitoring-policy'].includes(new URL(req.url).pathname) && ['POST','GET'].includes(req.method))
-      return telemetry(req, this.env, this.ctx.storage);
-    return this.serialize(()=>this.handle(req));
+      return sanitized('registry_request_failed',req,()=>telemetry(req, this.env, this.ctx.storage));
+    return this.serialize(()=>sanitized('registry_request_failed',req,()=>this.handle(req)));
   }
   alarm() { return this.serialize(()=>this.recovery.run()); }
   async handle(req) {
@@ -411,8 +412,10 @@ export default {
         req=new Request(req,{body});
       }
       return await env.REGISTRY.get(env.REGISTRY.idFromName('fleet')).fetch(req);
-    } catch {
-      // Never log callback URLs, setup codes, tokens, or upstream response bodies.
+    } catch (error) {
+      // Never log callback URLs, setup codes, tokens, or upstream response bodies; failure.mjs
+      // keeps only sanitized fields.
+      logFailure('request_failed',req,error);
       return json({error: 'request failed'}, 503);
     }
   }
