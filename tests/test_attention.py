@@ -16,6 +16,8 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import ANY, Mock, patch
 
+import fleet_test_home  # noqa: F401
+
 from tauceti_fleet import attention, claude_credentials, forgejo, github, host, remote, store
 from tauceti_fleet.cli import main
 
@@ -86,7 +88,9 @@ class Attention(unittest.TestCase):
         self.record("declined", "fix", 7, summary="left alone")
         host.worker_config(store.host_config())
         before = (store.config_dir() / "workers.toml").read_text()
-        self.assertNotIn("env", before)
+        # The only `env` entry is main's shared attempt directory; no incident variable is written.
+        self.assertNotIn("TAUCETI_INCIDENTS_DIR", before)
+        self.assertNotIn("TAUCETI_HOLD_DECLINED", before)
         value = self.listed()
         self.assertEqual((value["incidents"], value["items"]), (False, []))
         with patch.object(host.ci_overview, "cached", return_value={}):
@@ -105,8 +109,9 @@ class Attention(unittest.TestCase):
             store.update_host(max_workers=2)
             host.worker_config(store.host_config())
             workers = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
+            shared = {host.SHARED_ATTEMPTS_ENV: str(self.root / "state/worker-attempts")}
             self.assertEqual([w["env"] for w in workers], [
-                {"TAUCETI_INCIDENTS_DIR": str(self.root / "state/incidents"), "TAUCETI_HOLD_DECLINED": "1"}] * 2)
+                {"TAUCETI_INCIDENTS_DIR": str(self.root / "state/incidents"), "TAUCETI_HOLD_DECLINED": "1", **shared}] * 2)
             store.update_host(forgejo_workers=1)
             host.worker_config(store.host_config())
             workers = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
@@ -116,13 +121,13 @@ class Attention(unittest.TestCase):
             store.update_host(worker_env={"EXTRA": "1", "TAUCETI_INCIDENTS_DIR": "/elsewhere"})
             host.worker_config(store.host_config())
             workers = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
-            self.assertEqual(workers[0]["env"], {"EXTRA": "1", "TAUCETI_HOLD_DECLINED": "1",
+            self.assertEqual(workers[0]["env"], {"EXTRA": "1", "TAUCETI_HOLD_DECLINED": "1", **shared,
                                                  "TAUCETI_INCIDENTS_DIR": str(self.root / "state/incidents")})
             store.update_host(worker_env={})
             host.configure(dict(hold_declined=False))
             host.worker_config(store.host_config())
             workers = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
-            self.assertEqual(workers[0]["env"], {"TAUCETI_INCIDENTS_DIR": str(self.root / "state/incidents")})
+            self.assertEqual(workers[0]["env"], {"TAUCETI_INCIDENTS_DIR": str(self.root / "state/incidents"), **shared})
             with self.assertRaisesRegex(store.FleetError, "incidents must be true or false"):
                 host.configure(dict(incidents="yes"))
             store.update_host(workers_enabled=True)
@@ -1176,7 +1181,8 @@ class Attention(unittest.TestCase):
                                 credentials=dict(claude_token_file="sk-ant-oat01-token")))
             host.set_worker_policy(dict(worker_env={"A": "1"}))
             worker = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"][0]
-            self.assertEqual(sorted(worker["env"]), ["A", "CLAUDE_CONFIG_DIR", "TAUCETI_HOLD_DECLINED", "TAUCETI_INCIDENTS_DIR"])
+            self.assertEqual(sorted(worker["env"]), ["A", "CLAUDE_CONFIG_DIR", "TAUCETI_HOLD_DECLINED", "TAUCETI_INCIDENTS_DIR",
+                                                   host.SHARED_ATTEMPTS_ENV])
 
 if __name__ == "__main__":
     unittest.main()

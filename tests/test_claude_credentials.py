@@ -13,6 +13,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import fleet_test_home  # noqa: F401
+
 from tauceti_fleet import capabilities, claude_credentials, cli, host, remote, store
 
 DAY = 86400
@@ -73,6 +75,7 @@ class ClaudeCredentials(unittest.TestCase):
         self.assertEqual(len(workers), 2)
         for worker in workers:
             self.assertEqual(worker["env"], {"A": "1", "CLAUDE_CONFIG_DIR": str(secrets / "claude"),
+                                             host.SHARED_ATTEMPTS_ENV: str(store.state_dir() / "worker-attempts"),
                                              "TAUCETI_CLAUDE_USAGE_CREDENTIALS": str(secrets / "claude-usage/.credentials.json")})
             self.assertIs(worker["auto_refresh"], True)
         self.assertFalse({"github", "forgejo", "new_pr_forge"} & set(workers[0]))
@@ -84,11 +87,12 @@ class ClaudeCredentials(unittest.TestCase):
 
         self.add(claude_usage_credentials_file=None)
         worker = self.workers()[1][0]
-        self.assertEqual(worker["env"], {"A": "1", "CLAUDE_CONFIG_DIR": str(secrets / "claude")})
+        self.assertEqual(worker["env"], {"A": "1", "CLAUDE_CONFIG_DIR": str(secrets / "claude"),
+                                         host.SHARED_ATTEMPTS_ENV: str(store.state_dir() / "worker-attempts")})
         self.assertNotIn("auto_refresh", worker)
         self.add(claude_token_file=None, claude_usage_credentials_file=None)
         worker = self.workers()[1][0]
-        self.assertEqual(worker["env"], {"A": "1"})
+        self.assertEqual(worker["env"], {"A": "1", host.SHARED_ATTEMPTS_ENV: str(store.state_dir() / "worker-attempts")})
         self.assertNotIn("auto_refresh", worker)
 
     def test_repeated_add_keeps_a_login_the_host_has_renewed(self):
