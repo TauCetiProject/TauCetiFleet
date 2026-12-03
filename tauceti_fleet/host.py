@@ -171,6 +171,7 @@ def configure(payload):
     current = host_config()
     capacity.staging_slots(dict(current, **updates))
     attention.validate(updates)
+    definition_env(dict(current, **updates))
     # Worker definition settings apply between rounds, like `workers`; the rest need a drain.
     live = {"max_open_prs", "author_model", "author_effort", "github_state_url"}
     if ci_role_idle(current):
@@ -505,6 +506,17 @@ def shared_attempts_ready(prior):
         return False
 
 
+def definition_env(config, shared_attempts=True):
+    """The env table of each worker definition: worker_env with the variables Fleet adds to it."""
+    env = dict(config.get("worker_env") or {})
+    if shared_attempts and SHARED_ATTEMPTS_ENV not in env:
+        env[SHARED_ATTEMPTS_ENV] = str(state_dir() / "worker-attempts")
+    env.update(attention.worker_env(config))
+    # The worker refuses to load a definition whose env table is larger than this.
+    if sum(len(k) + len(v) + 2 for k, v in env.items()) > 16 * 1024:
+        raise FleetError("worker_env and the incident variables Fleet adds to it exceed 16 KB; shorten worker_env")
+    return env
+
 
 # TauCetiWorker's unrestricted stages, without roadmap authoring: `progress` stays, since its globally
 # paced TauCetiRoadmap reports are not new mathematics. The overlap stages are left out:
@@ -535,12 +547,10 @@ def _worker_config(config):
     # An install's workers act as one account, so they share one repair attempt budget per PR. It
     # lives in each definition, not the manager's environment, so the changed spec replaces workers
     # that outlive a manager restart. worker_env overrides it; an empty value turns sharing off.
-    env = dict(config.get("worker_env") or {})
-    if SHARED_ATTEMPTS_ENV not in env and shared_attempts_ready(prior):
-        attempts = state_dir() / "worker-attempts"
-        attempts.mkdir(parents=True, exist_ok=True, mode=0o700)
-        env[SHARED_ATTEMPTS_ENV] = str(attempts)
-    env.update(attention.worker_env(config))
+    shared = SHARED_ATTEMPTS_ENV not in (config.get("worker_env") or {}) and shared_attempts_ready(prior)
+    env = definition_env(config, shared)
+    if shared:
+        Path(env[SHARED_ATTEMPTS_ENV]).mkdir(parents=True, exist_ok=True, mode=0o700)
     if env:
         fields["env"] = dict(sorted(env.items()))
     lines = ["version = 1"]
@@ -1037,6 +1047,7 @@ def set_worker_policy(payload):
         # the counts since. Recheck under the host.json lock, against this command's own changes.
         config = {**config, **changes}
         _preferences_within_maintenance(config)
+        definition_env(config)
         if forgejo_checked and config.get("forgejo_workers", 0) > config["max_workers"]:
             raise FleetError("Forgejo worker count exceeds the worker maximum; lower --forgejo-workers with --max")
         if tending_checked:

@@ -136,6 +136,29 @@ class Attention(unittest.TestCase):
             sent = remote.profile("p")
         self.assertEqual((sent["incidents"], sent["hold_declined"]), (True, False))
 
+    def test_the_worker_env_limit_counts_the_incident_variables(self):
+        def sized(total):
+            # Four variables A0..A3 whose name=value entries take `total` bytes in all.
+            values = [(total - 16) // 4 + (n < (total - 16) % 4) for n in range(4)]
+            return {f"A{n}": "x" * v for n, v in enumerate(values)}
+
+        added = attention.worker_env(dict(incidents=True))
+        added[host.SHARED_ATTEMPTS_ENV] = str(store.state_dir() / "worker-attempts")
+        room = 16 * 1024 - sum(len(k) + len(v) + 2 for k, v in added.items())
+        with patch.object(host, "install_service"), patch.object(host, "shared_attempts_ready", return_value=True):
+            host.set_worker_policy(dict(worker_env=sized(room + 1)))
+            with self.assertRaisesRegex(store.FleetError, "incident variables Fleet adds to it exceed 16 KB"):
+                host.configure(dict(incidents=True))
+            self.assertIsNot(store.host_config().get("incidents"), True)
+            store.update_host(incidents=True)
+            with self.assertRaisesRegex(store.FleetError, "exceed 16 KB"):
+                host.worker_config(store.host_config())
+            with self.assertRaisesRegex(store.FleetError, "exceed 16 KB"):
+                host.set_worker_policy(dict(worker_env={"B": "x"}))
+            host.set_worker_policy(dict(worker_env=sized(room)))
+            env = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"][0]["env"]
+            self.assertEqual(sum(len(k) + len(v) + 2 for k, v in env.items()), 16 * 1024)
+
     def test_list_shows_live_records_oldest_first_with_the_agents_words(self):
         self.on()
         self.record("declined", "rebase", 412, at="2026-01-15T09:30:00Z", reason="conflicting", count=3,
