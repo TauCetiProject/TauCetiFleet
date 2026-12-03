@@ -196,8 +196,50 @@ def cpu_percent(before, after):
     return max(0, min(100, 100 * (1 - (after[1] - before[1]) / elapsed)))
 
 
+def cpu_usage():
+    """CPU use from counters shared between invocations, or None without a usable history.
+
+    None means the caller must sample for itself: a missing, stale or unreadable history
+    never admits a compiler as if the host were idle.
+    """
+    try:
+        base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "lean-throttle"
+        base.mkdir(parents=True, exist_ok=True)
+        with (base / "cpu.json").open("a+") as cache:
+            fcntl.flock(cache, fcntl.LOCK_EX)
+            now = time.monotonic()
+            current = cpu_sample()
+            percent = None
+            cache.seek(0)
+            try:
+                saved = json.loads(cache.read(4096))
+                age = now - saved["at"]
+                previous = saved["sample"]
+                known = saved["percent"]
+                valid = (
+                    0 <= age <= 10
+                    and len(previous) == 2
+                    and all(type(x) is int and x >= 0 for x in previous)
+                    and current[0] >= previous[0]
+                    and current[1] >= previous[1]
+                    and (known is None or (type(known) in (int, float) and 0 <= known <= 100))
+                )
+                if valid and age < 0.25:
+                    # Too short an interval to measure; reuse a measured value, never a bare baseline.
+                    return known
+                if valid and current[0] > previous[0]:
+                    percent = cpu_percent(previous, current)
+            except (ValueError, TypeError, KeyError):
+                pass
+            cache.seek(0)
+            cache.truncate()
+            json.dump(dict(at=now, sample=current, percent=percent), cache)
+            return percent
+    except OSError:
+        return None
+
+
 def wait_for_capacity():
-    before = None
     waiting = False
     # Successful compiler output is a build failure under `lake build --iofail`.
     debug = os.environ.get("TAUCETI_LEAN_PRESSURE_DEBUG") == "1"
@@ -235,11 +277,11 @@ def wait_for_capacity():
             )
             pause(random.uniform(1, 5), reason)
             continue
-        if before is None:
+        cpu = cpu_usage()
+        if cpu is None:
             before = cpu_sample()
             pause(random.uniform(0.2, 0.5), "probe")
-        after = cpu_sample()
-        cpu = cpu_percent(before, after)
+            cpu = cpu_percent(before, cpu_sample())
         total, available = memory()
         used = 100 * (1 - available / total)
         limit = memory_limit(total)
@@ -255,7 +297,6 @@ def wait_for_capacity():
                 flush=True,
             )
         waiting = True
-        before = after
         pause(
             random.uniform(1, 5),
             "cpu+ram" if cpu > CPU_LIMIT_PERCENT and used > limit else "cpu" if cpu > CPU_LIMIT_PERCENT else "ram",
