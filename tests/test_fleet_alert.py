@@ -6,6 +6,8 @@ import unittest
 import urllib.parse
 from unittest.mock import patch
 
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
+
 from tauceti_fleet import fleet_alert
 
 MINUTE = 60
@@ -207,7 +209,7 @@ class Episodes(unittest.TestCase):
 
 
 class Delivery(unittest.TestCase):
-    def post(self, config):
+    def post(self, config, text="hello"):
         requests = []
 
         class Response:
@@ -226,7 +228,7 @@ class Delivery(unittest.TestCase):
                 return Response()
 
         with patch.object(fleet_alert.urllib.request, "build_opener", return_value=Opener()):
-            fleet_alert.zulip(config, "hello")
+            fleet_alert.zulip(config, text)
         return requests[0]
 
     def test_stream_topic_and_private_targets(self):
@@ -234,9 +236,13 @@ class Delivery(unittest.TestCase):
         request = self.post(dict(base, stream="ops", topic="fleet health"))
         self.assertEqual(request.full_url, "https://example.zulipchat.com/api/v1/messages")
         self.assertEqual(urllib.parse.parse_qs(request.data.decode()),
-                         dict(type=["stream"], to=["ops"], topic=["fleet health"], content=["hello"]))
+                         dict(type=["stream"], to=["ops"], topic=["fleet health"],
+                              content=[":robot: Claude says: hello"]))
         request = self.post(dict(base, recipient_id=7))
         self.assertEqual(urllib.parse.parse_qs(request.data.decode())["to"], ["[7]"])
+        self.assertEqual(urllib.parse.parse_qs(request.data.decode())["content"], [":robot: Claude says: hello"])
+        request = self.post(dict(base, recipient_id=7), fleet_alert.PREFIX + "hello")
+        self.assertEqual(urllib.parse.parse_qs(request.data.decode())["content"], [":robot: Claude says: hello"])
         for bad in (dict(base, site="http://example.zulipchat.com", stream="ops", topic="t"), base):
             with self.assertRaises(ValueError):
                 fleet_alert.zulip(bad, "hello")
