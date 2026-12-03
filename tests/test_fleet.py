@@ -852,6 +852,9 @@ class Isolated(unittest.TestCase):
                 if name in forgejo:
                     row.update(self.FORGEJO_HALT)
             store.atomic(store.state_dir() / "workers" / f"{name}.json", row)
+        definitions = store.config_dir() / "workers.toml"
+        definitions.parent.mkdir(parents=True, exist_ok=True)
+        definitions.write_text("version = 1\n" + "".join(f'\n[[workers]]\nid = "{w}"\n' for w in ("w1", "w2", "w3")))
 
     def test_status_shows_a_halted_worker_with_its_reason_and_the_command_that_clears_it(self):
         self.write_workers(w1="running")
@@ -939,6 +942,37 @@ class Isolated(unittest.TestCase):
         ):
             self.assertEqual(main(["clear-halt", "big", "w3"]), 0)
         self.assertEqual(call.call_args.args[1], dict(action="clear-halt", worker="w3"))
+
+    def test_clear_halt_without_the_workers_own_clear_runs_in_the_workers_definition_environment(self):
+        legacy = str(self.root / "legacy-data")
+        store.update_host(max_workers=1, worker_env={"TAUCETI_LEGACY_DATA_ROOT": legacy})
+        with patch.object(host, "shared_attempts_ready", return_value=False):
+            [wid] = host._worker_config(store.host_config())
+        store.atomic(store.state_dir() / "workers" / f"{wid}.json",
+                     dict(id=wid, state="halted", alive=False, halt_reason="forgejo:account-halt"))
+        argv = ["/runtime/old/bin/python", "/runtime/old/bin/tauceti", "workers", "--config", "w.toml", "manager"]
+        manager = dict(TAUCETI_DATA_HOME="/manager/data", TAUCETI_LEGACY_DATA_ROOT="/manager/legacy")
+        envs = {}
+
+        def fake(args, **kwargs):
+            envs[tuple(str(a) for a in args[1:])] = kwargs.get("env")
+            return subprocess.CompletedProcess(args, 2 if args[-1] == "--help" else 0)
+
+        with (
+            patch.dict(os.environ, TAUCETI_LEGACY_DATA_ROOT="/fleet/legacy"),
+            patch.object(host, "run", side_effect=fake),
+            patch.object(host, "manager_process", return_value=(argv, manager)),
+        ):
+            self.assertEqual(host.rpc(dict(action="clear-halt"))["cleared"], [wid])
+        clear = envs[("work", "--worker-id", wid, "--clear-halt")]
+        self.assertEqual((clear["TAUCETI_LEGACY_DATA_ROOT"], clear["TAUCETI_DATA_HOME"]), (legacy, "/manager/data"))
+        # Without a definition there is no environment to clear the halt in.
+        (store.config_dir() / "workers.toml").write_text("version = 1\n")
+        envs.clear()
+        with patch.object(host, "run", side_effect=fake), patch.object(host, "manager_process", return_value=(argv, manager)):
+            with self.assertRaisesRegex(store.FleetError, f"{wid} has no definition"):
+                host.rpc(dict(action="clear-halt"))
+        self.assertNotIn(("work", "--worker-id", wid, "--clear-halt"), envs)
 
     def test_clear_halt_uses_the_workers_own_clear_when_the_worker_offers_it(self):
         self.write_workers(w1="halted")

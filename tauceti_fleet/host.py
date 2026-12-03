@@ -719,6 +719,7 @@ def manager_environment():
     return dict(
         TAUCETI_WORKERS_STATE_DIR=str(state_dir() / "workers"),
         TAUCETI_RUNTIME_DIR=str(state_dir() / "worker-runtime"),
+        TAUCETI_DATA_HOME=str(data_dir() / "worker-data"),
     )
 
 
@@ -730,7 +731,6 @@ def run_workers():
         TAUCETI_FLEET_MACHINE_ID=config["machine_id"],
         TAUCETI_FLEET_EVENTS=str(state_dir() / "worker-events.jsonl"),
         **manager_environment(),
-        TAUCETI_DATA_HOME=str(data_dir() / "worker-data"),
         TAUCETI_WORKER_SLICE="tauceti-fleet-workers.slice",
         # The manager runs at the user manager's floor (100). Each worker
         # wrapper raises itself before starting rounds, so workers stay the
@@ -779,12 +779,26 @@ def manager_process():
     return [os.fsdecode(a) for a in argv if a], dict(os.fsdecode(e).split("=", 1) for e in environ if b"=" in e)
 
 
+def worker_definition_env(wid):
+    """The `env` table of this worker's definition in workers.toml, which the manager lays over its own."""
+    import tomllib
+
+    try:
+        specs = tomllib.loads((config_dir() / "workers.toml").read_text(encoding="utf-8")).get("workers", [])
+    except (OSError, ValueError) as exc:
+        raise FleetError(f"Cannot read the worker definitions: {type(exc).__name__}") from None
+    spec = next((s for s in specs if s.get("id") == wid), None)
+    if spec is None:
+        raise FleetError(f"Worker {wid} has no definition in workers.toml")
+    return {str(k): str(v) for k, v in (spec.get("env") or {}).items()}
+
+
 def running_manager():
     """The runtime and token digest of the running manager, read from its process before its start record."""
     recorded = read(state_dir() / "worker-manager.json", {})
     argv, environ = manager_process() or ([], {})
     binary = next((argv[i - 1] for i in range(1, len(argv)) if argv[i] == "workers" and Path(argv[i - 1]).name == "tauceti"), None)
-    return dict(binary=binary or recorded.get("binary"),
+    return dict(binary=binary or recorded.get("binary"), environ=environ,
                 github_token_sha256=token_digest(environ["GH_TOKEN"]) if environ.get("GH_TOKEN") else recorded.get("github_token_sha256"))
 
 
@@ -848,14 +862,17 @@ def clear_halt(worker=None):
     if current and manager.get("github_token_sha256") != current:
         raise FleetError(f"{token_file} differs from the token the worker manager started with, which "
                          f"{', '.join(github)} would restart with; " + RESTART_MANAGER)
-    env = dict(os.environ, **manager_environment())
+    # A worker resolves its halt record's data root from the manager's environment under its
+    # definition's `env`, so the direct clear runs in that environment too.
+    env = {**os.environ, **manager_environment(), **manager["environ"]}
     workers_config = config_dir() / "workers.toml"
     managed = run([binary, "workers", "clear-halt", "--help"], env=env, check=False).returncode == 0
+    definitions = {} if managed else {wid: worker_definition_env(wid) for wid in cleared}
     for wid in cleared:
         if managed:
             run([binary, "workers", "--config", workers_config, "clear-halt", wid], env=env)
         else:
-            run([binary, "work", "--worker-id", wid, "--clear-halt"], env=env)
+            run([binary, "work", "--worker-id", wid, "--clear-halt"], env={**env, **definitions[wid]})
         run([binary, "workers", "--config", workers_config, "restart", wid], env=env, timeout=60)
     return dict(cleared=cleared, detail="Halt records removed and workers restarted; a worker whose account is still wrong halts again")
 

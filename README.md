@@ -550,7 +550,9 @@ tauceti-fleet clear-halt big-server fleet-1a2b3c4d-2   # one worker
 ```
 
 For each worker this runs `tauceti workers clear-halt ID` (`tauceti work
---worker-id ID --clear-halt` with a worker release that lacks it) and `tauceti
+--worker-id ID --clear-halt` with a worker release that lacks it, in the
+manager's environment under the worker definition's `env`, so a data root set in
+`worker_env` names the same `halt.json` the worker reads) and `tauceti
 workers restart ID` on the host, with the worker runtime the running manager was
 started from; it requires that manager to be running. A restarted worker gets its
 GitHub token from the manager, which reads `github_token_file` when it starts, so
