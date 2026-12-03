@@ -1,4 +1,3 @@
-import fleet_test_home  # noqa: F401  isort: skip
 import contextlib
 import fcntl
 import io
@@ -13,6 +12,8 @@ import tomllib
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
 from tauceti_fleet import capabilities, claude_credentials, cli, host, remote, store
 
@@ -92,6 +93,26 @@ class ClaudeCredentials(unittest.TestCase):
         worker = self.workers()[1][0]
         self.assertEqual(worker["env"], {"A": "1", **shared})
         self.assertNotIn("auto_refresh", worker)
+
+    def test_slots_that_ran_with_another_credential_directory_refuse_the_token(self):
+        store.update_host(max_workers=2)
+        self.add(claude_billing=None, claude_token_file=None, claude_usage_credentials_file=None)
+        first, second = (w["id"] for w in self.workers()[1])
+        ran = store.state_dir() / "workers" / f"{first}.json"
+        ran.parent.mkdir(parents=True)
+        ran.write_text(json.dumps(dict(id=first)))
+        with self.assertRaisesRegex(store.FleetError, f"Worker slots {first} have run") as refused:
+            self.add()
+        self.assertNotIn(second, str(refused.exception))
+        self.assertFalse((store.config_dir() / "secrets/claude").exists())
+        self.assertIsNone(store.host_config().get("claude_token_file"))
+
+        ran.unlink()
+        self.add()
+        self.workers()
+        ran.write_text(json.dumps(dict(id=first)))
+        self.add()
+        self.add(claude_billing=None, claude_token_file=None, claude_usage_credentials_file=None)
 
     def test_repeated_add_keeps_a_login_the_host_has_renewed(self):
         self.add()

@@ -210,7 +210,16 @@ then; a profile may name a file the operator's machine does not hold when the
 host is signed in that way. Adding or removing either key takes a
 drained `add`; replacing a credential does not. A worker slot keeps the Claude
 credential directory it first ran with, so give a host these keys before its
-workers first start.
+workers first start. On a host whose workers have already run, `add` with
+`claude_token_file` refuses and names the slots that ran with another
+directory. To move them, keep the workers role stopped and, for each named slot,
+delete `.credentials.json` and `.tauceti-creds-source` from its isolated Claude
+config directory (`state/<slot>/home/.claude` under the worker's data root,
+`worker-data/root` in Fleet's data directory by default) and its status file
+`workers/<slot>.json` in Fleet's state directory; then repeat `add`. The slot
+copies the stored token at its next start. The usage login is never copied: each
+worker reads it where it is stored, so changing it reaches every slot at its
+next start.
 
 ## Protected roadmap capacity
 
