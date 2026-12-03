@@ -11,6 +11,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
+
 from tauceti_fleet import capabilities, host, remote, slot_groups, store
 from tauceti_fleet.cli import main
 
@@ -31,6 +33,10 @@ class SlotGroups(unittest.TestCase):
         service = patch.object(host, "install_service")
         service.start()
         self.addCleanup(service.stop)
+        # As on a machine without the worker: no test here runs an installed `tauceti`.
+        installed = patch.object(host, "installed_worker_supports", return_value=False)
+        installed.start()
+        self.addCleanup(installed.stop)
         host.configure(dict(claude_billing="subscription", github_account="operator", ci_allowed=False))
 
     def definitions(self):
@@ -59,10 +65,10 @@ class SlotGroups(unittest.TestCase):
                 written.append(value)
             atomic(path, value)
 
-        def renewal(published):
+        def renewal(published, **limits):
             renewing.append(1)
             try:
-                renew(published)
+                return renew(published, **limits)
             finally:
                 renewing.pop()
 
@@ -87,6 +93,8 @@ class SlotGroups(unittest.TestCase):
             patch.object(host, "install_pressure_service"),
             patch.object(host, "refresh_repair_memory", return_value=None),
             patch.object(host, "renew_admission", side_effect=renewal),
+            # Only the loop's own renewal at the start of a pass runs, never the heartbeat thread's.
+            patch.object(host, "ADMISSION_RENEW_INTERVAL", 3600),
             patch.object(host, "atomic", side_effect=record),
         ):
             host.daemon()
