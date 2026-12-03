@@ -12,7 +12,10 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
+
 from tauceti_fleet import activity, capabilities, host, pool_activity, remote, report, store, vm
+from tauceti_fleet import cli
 from tauceti_fleet.cli import main
 
 
@@ -634,22 +637,60 @@ class Isolated(unittest.TestCase):
             with self.assertRaises(store.FleetError):
                 host.workers_swap_bytes(dict(workers_swap_gib=value))
 
-    def test_low_memory_or_disable_blocks_new_work_and_recovers_immediately(self):
+    def test_low_memory_or_disable_blocks_new_work_and_recovers(self):
         scaler = host.Scaler()
         args = dict(enabled=True, available=20, reserve=10, idle=0, maximum=12, ci_busy=True)
         self.assertEqual(scaler.step(now=100, **args)[0], 12)
         self.assertEqual(scaler.step(now=101, **{**args, "available": 1})[0], 0)
         self.assertEqual(scaler.decision["state"], "paused")
         self.assertIn("host memory", scaler.decision["reason"])
-        self.assertEqual(scaler.step(now=102, **args)[0], 12)
+        self.assertEqual(scaler.step(now=102, **args)[0], 2)
+        self.assertEqual(scaler.decision["state"], "ramping")
+        for step in range(1, 6):
+            limit = scaler.step(now=102 + step * host.RAMP_INTERVAL, **args)[0]
+        self.assertEqual(limit, 12)
         reason = "worker working set near hard memory limit"
-        self.assertEqual(scaler.step(now=103, **{**args, "enabled": False, "pause_reason": reason})[0], 0)
+        self.assertEqual(scaler.step(now=300, **{**args, "enabled": False, "pause_reason": reason})[0], 0)
         self.assertEqual(scaler.decision["reason"], reason)
-        self.assertEqual(scaler.step(now=104, **args)[0], 12)
+        # Other pauses (disable, drain, schedule, lease) restore every worker at once.
+        self.assertEqual(scaler.step(now=301, **args)[0], 12)
         self.assertEqual(scaler.step(now=105, **{**args, "maximum": 0})[0], 0)
         self.assertIn("ceiling is zero", scaler.decision["reason"])
         scaler.step(now=106, **{**args, "maximum": 0, "pause_reason": "worker admission lease expired"})
         self.assertEqual(scaler.decision["reason"], "worker admission lease expired")
+
+    def test_memory_pause_restores_admission_in_steps(self):
+        scaler = host.Scaler()
+        args = dict(enabled=True, available=30, reserve=10, idle=0, maximum=60, ci_busy=True)
+        self.assertEqual(scaler.step(now=0, **args)[0], 60)
+        pause = dict(args, enabled=False, pause_reason="host memory headroom low", memory_pause=True)
+        self.assertEqual(scaler.step(now=1, **pause)[0], 0)
+        limits = [scaler.step(now=t, **args)[0] for t in (2, 10, 32, 33, 62, 92, 122, 152, 182)]
+        self.assertEqual(limits, [10, 10, 20, 20, 30, 40, 50, 60, 60])
+        self.assertEqual(scaler.decision["state"], "at_ceiling")
+        # A pause during the ramp starts it again from the first step.
+        scaler.step(now=200, **pause)
+        self.assertEqual(scaler.step(now=201, **args)[0], 10)
+        self.assertEqual(scaler.decision["next_worker_limit"], 20)
+        self.assertEqual(scaler.decision["next_increase_at"], 201 + host.RAMP_INTERVAL)
+        # A lower ceiling during the ramp caps it.
+        self.assertEqual(scaler.step(now=240, **{**args, "maximum": 8})[0], 8)
+        self.assertEqual(scaler.decision["state"], "at_ceiling")
+
+    def test_memory_recovery_survives_a_zero_ceiling_and_a_controller_restart(self):
+        args = dict(enabled=True, available=30, reserve=10, idle=0, maximum=60, ci_busy=True)
+        scaler = host.Scaler()
+        scaler.step(now=0, **dict(args, enabled=False, pause_reason="host memory headroom low", memory_pause=True))
+        self.assertEqual(scaler.step(now=1, **{**args, "maximum": 0})[0], 0)
+        self.assertEqual(scaler.step(now=2, **args)[0], 10)
+        for previous in (
+            dict(worker_admission=dict(state="ramping"), memory_pressure=[]),
+            dict(worker_admission=dict(state="paused"), memory_pressure=["host memory headroom low"]),
+        ):
+            self.assertEqual(host.Scaler(previous).step(now=3, **args)[0], 10)
+        for previous in (None, {}, dict(worker_admission=dict(state="paused"), memory_pressure=[]),
+                         dict(error="controller error")):
+            self.assertEqual(host.Scaler(previous).step(now=3, **args)[0], 60)
 
     def test_drain_changes_admission_not_desired_worker_configuration(self):
         store.host_config()
@@ -838,6 +879,32 @@ class Isolated(unittest.TestCase):
         summaries = combine.call_args.args[0]
         self.assertEqual([v["summary"]["source_id"] for v in summaries], ["one", "two"])
         self.assertIn("_fleet", json.loads(output.getvalue()))
+
+    def test_fleet_totals_skip_hosts_that_run_no_workers(self):
+        entries = {name: dict(machine_id=name + "-id", target=name) for name in ("a", "b", "ci", "down")}
+        values = dict(
+            a=dict(workers_enabled=True, activity=dict(available=True, summary=dict(source_id="a"))),
+            b=dict(workers_enabled=True, activity=dict(available=True, summary=dict(source_id="b"))),
+            ci=dict(workers_enabled=False, activity=dict(available=False), status=dict(workers=[])),
+            down=dict(workers_enabled=False, activity=dict(available=False), status=dict(workers=[dict(id="w")])),
+        )
+
+        def prepared(target, payload, **kwargs):
+            return dict(values[target], machine_id=target + "-id")
+
+        with (
+            patch.object(remote, "inventory", return_value=entries),
+            patch.object(remote, "call", side_effect=prepared),
+            patch.object(activity, "combine_status", return_value=dict(available=False)) as combine,
+            patch("sys.stdout", io.StringIO()),
+        ):
+            main(["status", "--json"])
+        # The CI host is left out; a worker host without a summary stays a gap.
+        self.assertEqual(
+            [v.get("summary", {}).get("source_id") for v in combine.call_args.args[0]], ["a", "b", None]
+        )
+        self.assertFalse(cli.reports_activity(values["ci"]))
+        self.assertTrue(cli.reports_activity(dict(error="unreachable")))
 
     def test_named_hosts_are_fetched_in_parallel_and_shown_side_by_side(self):
         entries = {name: dict(machine_id=name + "-id", target=name, aliases=[name * 2]) for name in ("a", "b", "c")}
