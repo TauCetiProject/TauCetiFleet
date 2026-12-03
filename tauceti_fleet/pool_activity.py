@@ -71,10 +71,13 @@ def parse(manifest, jobs):
                     if seconds in windows:
                         raise ValueError("Duplicate pool activity window")
                     windows[seconds] = {key: count(window.get(key)) for key in OUTCOMES}
+            # Servers before stale_waiting existed count every queued job as waiting.
             row[category] = dict(running=count(source.get("running")), waiting=count(source.get("waiting")),
+                                 stale_waiting=count(source.get("stale_waiting", 0)),
                                  latest_completion=job(source.get("latest_completion"), "completed_at"),
                                  oldest_running=job(source.get("oldest_running"), "started_at"),
                                  oldest_waiting=job(source.get("oldest_waiting"), "created_at"),
+                                 oldest_stale_waiting=job(source.get("oldest_stale_waiting"), "created_at"),
                                  windows=[dict(seconds=seconds, **value) for seconds, value in windows.items()])
         pools.append(row)
     # Aggregate coverage is independent of the bounded job-detail pages.
@@ -133,8 +136,8 @@ def refresh():
     return value
 
 
-def age(value, now):
-    seconds = max(0, int(now - timestamp(value)))
+def elapsed(seconds):
+    seconds = max(0, int(seconds))
     if seconds < 60:
         return f"{seconds}s"
     minutes = seconds // 60
@@ -142,6 +145,10 @@ def age(value, now):
         return f"{minutes}m"
     hours, minutes = divmod(minutes, 60)
     return f"{hours}h{minutes:02}m" if hours < 48 else f"{hours // 24}d{hours % 24:02}h"
+
+
+def age(value, now):
+    return elapsed(now - timestamp(value))
 
 
 def display(report, *, now=None, all_jobs=False):
@@ -184,8 +191,15 @@ def display(report, *, now=None, all_jobs=False):
         widths = [max(len(row[index]) for row in rows) for index in range(len(rows[0]))]
         for row in rows:
             print("  " + "  ".join(cell.ljust(width) for cell, width in zip(row, widths, strict=True)).rstrip())
+        # Jobs queued over 24h are known GitHub zombies or missed completions: harmless, never
+        # reported (TauCetiWorker docs/queue/github-zombie-runs.md). Only --json carries them.
         print("  Run/Wait = running/waiting. Windows: finished (incl skipped/other); f=failures, c=cancellations.")
         print("  — = none observed; unknown = incomplete coverage. Oldest columns show ages; --json includes job identities/URLs.")
+        if any(pool["pool"] == "self-hosted" for pool in value["pools"]):
+            # The shared Fleet PR label names no host, so its jobs wait here and move to
+            # their host's row (brett, eastanglia, ...) once a guest takes them.
+            print("  self-hosted = shared Fleet PR queue waiting for any enrolled host; running jobs appear under"
+                  " their host. Its cancellations are usually superseded runs (new push or self-tested label).")
         if not value["pools"]:
             print("  No pools observed; this does not establish zero activity.")
     except (ValueError, KeyError, TypeError, AttributeError):

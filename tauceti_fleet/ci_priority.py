@@ -1,4 +1,4 @@
-"""Staging gets CPU precedence and unrestricted compiler memory admission."""
+"""Staging gets CPU precedence and a smaller compiler memory margin."""
 
 from . import lean_pressure
 from .process import run
@@ -8,39 +8,37 @@ FIELDS = ("ci_job_kind", "ci_kind_retry_at", "ci_priority_error", "cpu_weight")
 
 
 def staging(value):
-    return value.get("ci_kinds") in (["staging"], ["roadmap"], ["control"], ["queue-control"]) or value.get("ci_job_kind") == "staging"
-
-
-def staging_build(value):
-    return value.get("ci_kinds") == ["staging"] or value.get("ci_job_kind") == "staging"
+    return value.get("ci_kinds") in (["staging"], ["roadmap"], ["control"], ["queue-control"], ["pr-status"]) or value.get("ci_job_kind") == "staging"
 
 
 def headroom(total, *, staging=False):
     return total * (1 - lean_pressure.memory_limit(total, staging=staging) / 100)
 
 
-def frame(observation, *, staging=False, unrestricted_memory=False):
-    """Express admission policy to both current and already-running guest gates.
+def frame(observation, *, staging=False, one_file=False):
+    """Keep live older guests compatible, with measured values explicit.
 
-    Historical gates inspect observed_memory_available even for staging. Give
-    those gates unrestricted host admission capacity, while retaining the real
-    observation separately. New gates also bypass their guest-local RAM guard.
-    The host's prepared pressure report always retains actual measurements.
+    Old wrappers only know the two-file CPU/RAM limit. For them the legacy
+    fields express staging's one-file admission capacity. New wrappers use the
+    measured fields and explicit priority. Host status reports the measurements.
+    ``one_file`` gives ordinary CI staging's one-file RAM margin (see
+    lean_host.memory_relief) without its priority or CPU-sleep bypass.
     """
     total = observation["memory_total"]
-    delta = headroom(total) - headroom(total, staging=True) if staging else 0
-    unrestricted_memory = staging and unrestricted_memory
-    return dict(observation, priority="staging" if staging else "normal",
-                memory_admission="unrestricted" if unrestricted_memory else "pressure",
+    delta = headroom(total) - headroom(total, staging=True) if staging or one_file else 0
+    return dict(observation, priority="staging" if staging else "normal", memory_admission="pressure",
+                memory_margin="one_file" if staging or one_file else "two_file",
                 measured_memory_available=observation["memory_available"],
                 observed_cpu_percent=observation["cpu_percent"],
-                observed_memory_available=total if unrestricted_memory else observation["memory_available"],
+                observed_memory_available=observation["memory_available"],
                 cpu_percent=0 if staging else observation["cpu_percent"],
-                memory_available=total if unrestricted_memory else min(total, observation["memory_available"] + delta))
+                memory_available=min(total, observation["memory_available"] + delta))
 
 
 def apply(value):
-    weight = 10000 if staging(value) else 100
+    from .capacity import INFRA_CPU_WEIGHT
+
+    weight = 10000 if staging(value) else INFRA_CPU_WEIGHT if value.get("ci_kinds") == ["infra"] else 100
     if value.get("cpu_weight") != weight:
         run(["systemctl", "--user", "set-property", "--runtime", value["unit"], f"CPUWeight={weight}"])
         value["cpu_weight"] = weight
@@ -88,7 +86,7 @@ def classify(config, value, now):
 
     if value.get("ci_kinds") == ["staging"]:
         value["ci_job_kind"] = "staging"
-    elif value.get("ci_kinds") in (["roadmap"], ["control"], ["queue-control"]):
+    elif value.get("ci_kinds") in (["roadmap"], ["control"], ["queue-control"], ["pr-status"], ["infra"], ["docs"], ["nightly"]):
         value["ci_job_kind"] = value["ci_kinds"][0]
     elif value.get("ci_kinds") == ["pr"]:
         value["ci_job_kind"] = "pr"

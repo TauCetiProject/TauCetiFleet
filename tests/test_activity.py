@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
+
 from tauceti_fleet import activity, activity_summary, host, report
 
 
@@ -27,7 +29,7 @@ class ActivityTests(unittest.TestCase):
         self.addCleanup(self.env.stop)
 
     def test_attributed_output_pools_local_credit_and_keeps_status_read_only(self):
-        def host_value(cost, credit):
+        def host_value(cost, credit, number):
             return dict(
                 available=True,
                 summary=dict(
@@ -53,6 +55,7 @@ class ActivityTests(unittest.TestCase):
                                 attributed_loc=str(credit),
                                 attribution_known_prs=1,
                                 attribution_missing_prs=0,
+                                attribution_prs=dict(known={"org/a": [number]}, missing={}),
                             )
                             for w in ("24h", "7d", "total")
                         },
@@ -60,7 +63,7 @@ class ActivityTests(unittest.TestCase):
                 ),
             )
 
-        first, second = host_value(17, 8000), host_value(20, 2000)
+        first, second = host_value(17, 8000, 1), host_value(20, 2000, 2)
         with (
             patch("sqlite3.connect", side_effect=AssertionError("SQL in status")),
             patch("subprocess.run", side_effect=AssertionError("process in status")),
@@ -77,7 +80,12 @@ class ActivityTests(unittest.TestCase):
         self.assertIn("~$0.0037", output.getvalue())
         self.assertIn("2/2", output.getvalue())
         for row in second["summary"]["costs"]["windows"].values():
-            row.update(attributed_loc=None, attribution_known_prs=0, attribution_missing_prs=1)
+            row.update(
+                attributed_loc=None,
+                attribution_known_prs=0,
+                attribution_missing_prs=1,
+                attribution_prs=dict(known={}, missing={"org/a": [2]}),
+            )
         with contextlib.redirect_stdout(io.StringIO()) as partial_output:
             partial = activity.combine_status([first, second])
             activity.display(partial)
@@ -97,6 +105,56 @@ class ActivityTests(unittest.TestCase):
         del second["summary"]["costs"]["windows"]["24h"]["attribution_version"]
         row = activity.combine_status([first, second])["summary"]["costs"]["windows"]["24h"]
         self.assertIsNone(row["attributed_loc"])
+
+    def test_fleet_attribution_counts_each_landed_pr_once(self):
+        def host_value(known, missing):
+            prs = dict(known={"org/a": known}, missing={"org/a": missing} if missing else {})
+            windows = {
+                w: dict(
+                    estimated_usd="1",
+                    landed_prs=len(known),
+                    attribution_version=1,
+                    attributed_loc="10",
+                    attribution_known_prs=len(known),
+                    attribution_missing_prs=len(missing),
+                    attribution_prs=prs,
+                )
+                for w in ("24h", "7d", "total")
+            }
+            return dict(available=True, summary=dict(
+                prepared_at=100, history_since=1, rounds={w: {} for w in activity.WINDOWS},
+                pr_windows={w: dict(authored=1, landed=1) for w in activity.WINDOWS},
+                running=0, open_prs=0, unknown_prs=0, unknown_landings=0,
+                costs=dict(accounting_version=3, windows=windows),
+            ))
+
+        # PR 2 was authored on one host and reviewed from the other; PR 3 is
+        # complete on one host but missing on the other, so it lacks data.
+        first, second = host_value([1, 2, 3], []), host_value([2], [3, 4])
+        row = activity.combine_status([first, second])["summary"]["costs"]["windows"]["24h"]
+        self.assertEqual((row["attribution_known_prs"], row["attribution_missing_prs"]), (2, 2))
+        self.assertNotIn("attribution_prs", row)
+        # An older host that counts no landed PRs cannot overlap the others.
+        idle = host_value([], [])
+        for row in idle["summary"]["costs"]["windows"].values():
+            del row["attribution_prs"]
+        row = activity.combine_status([first, second, idle])["summary"]["costs"]["windows"]["24h"]
+        self.assertEqual((row["attribution_known_prs"], row["attribution_missing_prs"]), (2, 2))
+        # A lone counting host keeps its own count beside an idle updated host.
+        legacy = host_value([7], [8])
+        for row in legacy["summary"]["costs"]["windows"].values():
+            del row["attribution_prs"]
+        row = activity.combine_status([legacy, host_value([], [])])["summary"]["costs"]["windows"]["24h"]
+        self.assertEqual((row["attribution_known_prs"], row["attribution_missing_prs"]), (1, 1))
+        # An older host without identities leaves the distinct count unknown.
+        del second["summary"]["costs"]["windows"]["24h"]["attribution_prs"]
+        mixed = activity.combine_status([first, second])
+        row = mixed["summary"]["costs"]["windows"]["24h"]
+        self.assertEqual((row["attribution_known_prs"], row["attribution_missing_prs"]), (None, None))
+        self.assertEqual(row["attributed_loc"], "20")
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            activity.display(mixed)
+        self.assertRegex(output.getvalue(), r"\nLanded PRs with attribution data +— +2/4 +2/4\n")
 
     def test_backfill_never_displays_full_spend_over_partial_history(self):
         row = dict(
@@ -147,6 +205,53 @@ class ActivityTests(unittest.TestCase):
         self.assertNotIn("Outcome rows are subsets", output.getvalue())
         pr_start = next(i for i, line in enumerate(lines) if line.startswith("PRs authored"))
         self.assertEqual(lines[pr_start - 1], "")
+
+    def test_own_pr_closures_are_combined_and_shown_apart_from_failures(self):
+        def host(closed):
+            return dict(
+                prepared_at=100,
+                history_since=1,
+                rounds={w: {"rebase": dict(finished=3, failed=1, unknown=0, closed=closed)} for w in activity.WINDOWS},
+                pr_windows={w: dict(authored=0, landed=0) for w in activity.WINDOWS},
+                running=0,
+                open_prs=0,
+                unknown_prs=0,
+                unknown_landings=0,
+            )
+
+        combined = activity_summary.combine(
+            [dict(available=True, summary=host(2)), dict(available=True, summary=host(1))]
+        )
+        self.assertEqual(combined["summary"]["rounds"]["1h"]["rebase"], dict(finished=6, failed=2, unknown=0, closed=3))
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            activity.display(combined)
+        self.assertRegex(output.getvalue(), r"\n    failed/timed out +2 ")
+        self.assertRegex(output.getvalue(), r"\n    closed own PR +3 ")
+        older = host(0)
+        for row in older["rounds"].values():
+            del row["rebase"]["closed"]
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            activity.display(dict(available=True, summary=older))
+        self.assertNotIn("closed own PR", output.getvalue())
+
+    def test_forgejo_pr_counts_show_beneath_the_totals_and_stay_unknown_for_older_hosts(self):
+        def host(forgejo):
+            counts = dict(authored=5, landed=2) | (dict(authored_forgejo=3, landed_forgejo=1) if forgejo else {})
+            return dict(available=True, summary=dict(
+                prepared_at=100, history_since=1, rounds={w: {} for w in activity.WINDOWS},
+                pr_windows={w: dict(counts) for w in activity.WINDOWS},
+                running=0, open_prs=0, unknown_prs=0, unknown_landings=0,
+            ))
+
+        both = activity_summary.combine([host(True), host(True)])
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            activity.display(both)
+        self.assertRegex(output.getvalue(), r"\nPRs authored +10 .*\n  on Forgejo +6 .*\nAuthored PRs landed +4 .*\n  from Forgejo +2 ")
+        mixed = activity_summary.combine([host(True), host(False)])
+        self.assertIsNone(mixed["summary"]["pr_windows"]["24h"]["authored_forgejo"])
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            activity.display(mixed)
+        self.assertNotIn("Forgejo", output.getvalue())
 
     def test_storage_and_expansion_status_uses_only_prepared_data(self):
         summary = dict(

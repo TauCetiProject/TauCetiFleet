@@ -11,7 +11,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import github, lean_pressure, lean_runtime
+from . import ci_tree, github, lean_pressure, lean_runtime
 from .process import executable, run
 from .store import FleetError, atomic, data_dir, event, host_config, locked, read, state_dir, try_lock
 
@@ -186,8 +186,11 @@ def prepare_image(config=None):
         disk = staging / "disk.qcow2"
         disk.unlink(missing_ok=True)
         run([executable("qemu-img"), "create", "-f", "qcow2", "-F", "qcow2", "-b", root / "ubuntu.qcow2", disk, "20G"])
+        # gcc and libc6-dev supply the system `cc` that Lake's C builds call (see
+        # native_runner.C_COMPILER_PACKAGES). Native images install them on export
+        # too, so they do not depend on the base image having been rebuilt.
         commands = [
-            "export DEBIAN_FRONTEND=noninteractive; apt-get update; apt-get install -y ca-certificates curl git sudo python3 jq libicu74 libssl3t64 zlib1g libkrb5-3 liblttng-ust1t64",
+            "export DEBIAN_FRONTEND=noninteractive; apt-get update; apt-get install -y ca-certificates curl git sudo python3 jq libicu74 libssl3t64 zlib1g libkrb5-3 liblttng-ust1t64 gcc libc6-dev",
             "curl --fail --location https://github.com/cli/cli/releases/download/v"
             + GH_VERSION
             + "/gh_"
@@ -208,6 +211,7 @@ def prepare_image(config=None):
         ]
         seed = cloud_seed(staging, commands, name="fleet-prepare-" + secrets.token_hex(6))
         unit = "tauceti-fleet-image-" + secrets.token_hex(4)
+        require_helper_memory()
         try:
             result = run(
                 scope_args(unit, qemu_args(config, staging, disk, seed, small=True), small=True),
@@ -245,6 +249,34 @@ def prepare_image(config=None):
 
 # Shared across CI slots, including replacements and recovery attempts.
 CI_START_GAP_SECONDS = 10
+CONTROL_START_GAP_SECONDS = 2
+SMALL_CONTROL_KINDS = (["control"], ["queue-control"], ["pr-status"])
+
+
+def control_boot_reservation():
+    """Reserve untouched RAM of small guests until online or accepting a job.
+
+    Their measured RSS can still be tiny immediately after launch. Counting
+    their remaining shape prevents faster starts from overfilling the slice.
+    Already charged cgroup RAM is present in the measured slice usage.
+    """
+    reserved = 0
+    for index in slots_in_use():
+        value = read(slot_file({"ci_slot": index}, "vm.json"), {})
+        if (value.get("ci_kinds") not in SMALL_CONTROL_KINDS
+                or value.get("online_observed_at") or value.get("busy")):
+            continue
+        charged = 0
+        if value.get("unit"):
+            result = run(["systemctl", "--user", "show", value["unit"], "-p", "ControlGroup", "--value"], check=False)
+            relative = (result.stdout or "").strip() if result.returncode == 0 else ""
+            if relative:
+                try:
+                    charged = max(0, int((Path("/sys/fs/cgroup") / relative.lstrip("/") / "memory.current").read_text()))
+                except (OSError, ValueError):
+                    pass  # Unknown usage retains the full conservative reservation.
+        reserved += max(0, value.get("memory_gib", 8) * 1024**3 - charged)
+    return reserved
 
 
 def start(config):
@@ -282,16 +314,31 @@ def start(config):
                     return {}
             from . import native_runner
             available = start_memory_available()
+            boot_reservation = control_boot_reservation()
+            small_control = config.get("ci_kinds") in SMALL_CONTROL_KINDS
+            measured_available = available
+            if available is not None:
+                available = max(0, available - boot_reservation)
             native = native_runner.choose(config, available)
-            config = dict(config, _ci_backend=native_runner.RUNTIME if native else "vm", _ci_start_available=available)
-            if native:
+            # A native infra guest is a cgroup-limited process tree with no VM boot
+            # to settle; its RAM grows with the job, as the startup check expects.
+            fast_control = (small_control or (native and config.get("ci_kinds") == ["infra"])) and available is not None
+            config = dict(config, _ci_backend=native_runner.RUNTIME if native else "vm", _ci_start_available=available,
+                          _ci_start_measured_available=measured_available, _ci_start_boot_reservation=boot_reservation)
+            if native and config.get("ci_kinds") != ["infra"]:
                 config["ci_kinds"] = ["pr"]
             if not start_memory_ok(config):
                 # Defer without consuming the startup interval; the slot retries in 5s.
                 return {}
 
             def reserve(*, starting=False):
-                atomic(path, dict(boot_id=boot, next_start_monotonic=time.monotonic() + CI_START_GAP_SECONDS, starting=starting))
+                # Heavy guests keep their existing ten-second settling time.
+                # Small, isolated control VMs need only two seconds, backed by
+                # explicit reservations for every unobserved control boot, and
+                # so do native infra guests, which have no boot to reserve.
+                gap = CONTROL_START_GAP_SECONDS if fast_control and not starting else CI_START_GAP_SECONDS
+                atomic(path, dict(boot_id=boot, next_start_monotonic=time.monotonic() + gap, starting=starting,
+                                  measured_available_bytes=measured_available, boot_reserved_bytes=boot_reservation))
 
             # Reserve before registration for crash safety, then measure the
             # interval from launch completion (or a failed attempt).
@@ -324,19 +371,35 @@ def start_memory_available():
         return None
 
 
+# Image preparation and smoke guests run in 3 GiB scopes inside the CI slice, which
+# shares its parent ceiling with running workers. Booting one with less than this
+# free there could make a worker the victim of the parent's OOM kill.
+HELPER_START_MEMORY_BYTES = 6 * 1024**3
+
+
+def require_helper_memory():
+    """Refuse a preparation or smoke guest that the shared ceiling cannot hold."""
+    available = start_memory_available()
+    if available is not None and available < HELPER_START_MEMORY_BYTES:
+        raise FleetError(f"Only {available / 1024**3:.1f} GiB is free under the shared CI and worker ceiling; "
+                         f"a preparation guest needs {HELPER_START_MEMORY_BYTES // 1024**3} GiB. Retry when running work frees memory")
+
+
 def start_memory_ok(config=None):
     """Unmeasurable memory does not block CI; a measured shortfall defers the start."""
     global _start_memory_deferred
     available = config["_ci_start_available"] if config and "_ci_start_available" in config else start_memory_available()
     required = STAGING_START_MEMORY_BYTES if (config or {}).get("ci_kinds") == ["staging"] else START_MEMORY_BYTES
-    if (config or {}).get("ci_kinds") == ["control"]:
+    if (config or {}).get("ci_kinds") in (["control"], ["pr-status"]):
         required = 5 * 1024**3
     if (config or {}).get("ci_kinds") == ["queue-control"]:
         required = 9 * 1024**3
     deferred = available is not None and available < required
     if deferred and not _start_memory_deferred:
+        reservation = (config or {}).get("_ci_start_boot_reservation", 0)
+        detail = f" ({config['_ci_start_measured_available'] / 1024**3:.1f} GiB measured, {reservation / 1024**3:.1f} GiB reserved for control boots)" if reservation else ""
         print(
-            f"CI guest start deferred: {available / 1024**3:.1f} GiB available, "
+            f"CI guest start deferred: {available / 1024**3:.1f} GiB available{detail}, "
             f"{required / 1024**3:.0f} GiB required",
             flush=True,
         )
@@ -349,6 +412,31 @@ def start_memory_ok(config=None):
 def slot_file(config, name):
     slot = config.get("ci_slot", 0)
     return (state_dir() if slot == 0 else state_dir() / "ci-slots" / str(slot)) / name
+
+
+# Reserved staging slots used to keep one disk (`warm.qcow2`) across their guests so a batch's
+# next attempt could reuse its build tree. TauCetiTools no longer uses it (the reuse never
+# activated: TauCetiTools #354), so each slot deletes its leftover disk when it next starts a guest.
+WARM_DISK = "warm.qcow2"
+
+
+def remove_warm_disk(config):
+    """Delete the slot's leftover staging disk, unless something still holds it open.
+
+    Called with the slot lock held and the slot's previous guest retired. A disk that
+    `qemu-img check` cannot open (exit 1, for example one a QEMU that has not exited still
+    locks) is left for the next start. No failure here stops the slot.
+    """
+    path = slot_file(config, WARM_DISK)
+    try:
+        if path.exists():
+            result = run([executable("qemu-img"), "check", "-q", path], timeout=60, check=False)
+            if result.returncode == 1:
+                print("Leftover staging disk is still open; keeping it until the next start", flush=True)
+                return
+            path.unlink()
+    except (OSError, FleetError) as error:
+        print(f"Leftover staging disk not removed: {error}", flush=True)
 
 
 def slots_in_use():
@@ -384,7 +472,7 @@ def _cancel_registration(config):
 
 def _start(config):
     from . import native_runner
-    from .capacity import disk_root, disk_startup_gib, guest_shape
+    from .capacity import INFRA_CPU_WEIGHT, disk_root, disk_startup_gib, guest_disk_gib, guest_shape
 
     root = data_dir() / "images"
     if not (root / "prepared.json").exists():
@@ -397,6 +485,10 @@ def _start(config):
             return prior
         if _retire(config, prior) is False:
             return {}
+    if config.get("ci_kinds") == ["infra"] and config.get("_ci_backend") != native_runner.RUNTIME:
+        raise FleetError("Infra slots run only on the native backend")
+    # Before the space check, so a leftover staging disk is reclaimed first.
+    remove_warm_disk(config)
     startup_disk = native_runner.DISK_START_GIB if config.get("_ci_backend") == native_runner.RUNTIME else disk_startup_gib(config)
     if shutil.disk_usage(disk_root()).free < startup_disk * 1024**3:
         raise FleetError("Insufficient free space on the guest overlay filesystem for another guest")
@@ -412,10 +504,15 @@ def _start(config):
     instance = intent.get("instance") or config.get("ci_recover_instance") or secrets.token_hex(8)
     if not re.fullmatch(r"[a-f0-9]{16}", instance):
         raise FleetError("Invalid CI instance identity")
+    # A runner only priority PR builds can take (ci_pool.PRIORITY_CLASS). A pending
+    # registration keeps the choice it was requested with, so the broker can replay it.
+    priority_only = (bool(intent.get("priority_only")) if intent else bool(config.get("ci_priority_only"))) and (
+        "pr" in config["ci_kinds"] and config.get("ci_slot_runner_group_id") is None)
+    config = dict(config, ci_priority_only=priority_only)
     if config.get("ci_broker_url"):
         # Keep the request identity across lost replies and controller restarts.
         # The broker can replay the existing JIT config without registering twice.
-        atomic(registration, dict(instance=instance, ci_kinds=config["ci_kinds"]))
+        atomic(registration, dict(instance=instance, ci_kinds=config["ci_kinds"], **({"priority_only": True} if priority_only else {})))
     name = "fleet-" + config["machine_id"][:12] + "-" + instance
     runner_id, jit = github.jit_config(config, name)
     directory = state_dir() / "vms" / instance
@@ -426,7 +523,15 @@ def _start(config):
         native = config.get("_ci_backend") == native_runner.RUNTIME
         runtime_fields = {}
         if native:
-            runtime_fields = native_runner.stage(directory, jit)
+            infra = config.get("ci_kinds") == ["infra"]
+            shared_tree = None
+            if not infra and ci_tree.offered(config):
+                try:
+                    shared_tree = ci_tree.lease(instance)
+                except (FleetError, OSError) as exc:
+                    # The shared tree is an optimisation: a job without one takes today's path.
+                    event("ci_shared_tree_unavailable", reason=str(exc)[:200])
+            runtime_fields = native_runner.stage(directory, jit, infra=infra, shared_tree=shared_tree)
         else:
             run(
                 [
@@ -439,7 +544,7 @@ def _start(config):
                     "-b",
                     root / "prepared.qcow2",
                     disk,
-                    str(config["ci_disk_gib"]) + "G",
+                    str(guest_disk_gib(config)) + "G",
                 ]
             )
             # Actions runs .sh hooks with bash, regardless of their shebang.
@@ -468,6 +573,7 @@ def _start(config):
         value = dict(
             slot=config.get("ci_slot", 0),
             ci_kinds=config.get("ci_kinds", ["staging"]),
+            **({"ci_priority_only": True} if priority_only else {}),
             repository="TauCetiProject/TauCetiRoadmap" if config.get("ci_kinds") in (["roadmap"], ["control"]) else "TauCetiProject/TauCeti",
             instance=instance,
             unit=unit + ".service",
@@ -479,7 +585,7 @@ def _start(config):
             phase="starting",
             pressure_protocol=2,
             lean_statistics_protocol=1,
-            **(runtime_fields if native else guest_shape(config)),
+            **(runtime_fields if native else dict(guest_shape(config), disk_gib=guest_disk_gib(config))),
         )
         # Record the prospective unit before launch: a controller/process crash
         # can then recover either the existing guest or the unused registration.
@@ -494,9 +600,14 @@ def _start(config):
                 "--unit=" + unit,
                 "--slice=tauceti-fleet-ci.slice",
                 "-p",
-                "CPUWeight=" + ("10000" if config.get("ci_kinds") in (["staging"], ["queue-control"]) else "100"),
-                "-p",
-                "ManagedOOMPreference=avoid",
+                "CPUWeight=" + ("10000" if config.get("ci_kinds") in (["staging"], ["queue-control"], ["pr-status"])
+                                else str(INFRA_CPU_WEIGHT) if config.get("ci_kinds") == ["infra"] else "100"),
+                # If the shared ceiling is reached, the docs guest goes first: its
+                # QEMU is one large process at the highest OOM score, so the kernel
+                # picks it before staging and control guests or single build
+                # processes. Its next run resumes from the last saved docs state.
+                *(["-p", "OOMScoreAdjust=1000"] if config.get("ci_kinds") == ["docs"]
+                  else ["-p", "ManagedOOMPreference=avoid"]),
                 "-p",
                 "MemorySwapMax=0",
                 "-p",
@@ -523,6 +634,9 @@ def _start(config):
         if config.get("_ci_backend") == native_runner.RUNTIME and (directory / "rootfs").exists():
             native_runner.cleanup(dict(directory=str(directory), unit=unit + ".service"))
         shutil.rmtree(directory, ignore_errors=True)
+        if (config.get("_ci_backend") == native_runner.RUNTIME
+                and run(["systemctl", "--user", "is-active", unit + ".service"], check=False).returncode in (3, 4)):
+            ci_tree.release(instance)
         if read(slot_file(config, "vm.json"), {}).get("instance") == instance:
             slot_file(config, "vm.json").unlink(missing_ok=True)
         raise
@@ -633,6 +747,7 @@ print('FLEET_SANDBOX_OK')
         commands += [f"echo FLEET_SMOKE_{number}_OK; sync; poweroff"]
         seed = cloud_seed(directory, commands, name="fleet-smoke-" + secrets.token_hex(6))
         unit = "tauceti-fleet-smoke-" + secrets.token_hex(4)
+        require_helper_memory()
         try:
             result = run(
                 scope_args(unit, qemu_args(config, directory, disk, seed, small=True), small=True),

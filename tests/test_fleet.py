@@ -6,12 +6,16 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
+
 from tauceti_fleet import activity, capabilities, host, pool_activity, remote, report, store, vm
+from tauceti_fleet import cli
 from tauceti_fleet.cli import main
 
 
@@ -73,7 +77,7 @@ class Isolated(unittest.TestCase):
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
                 server.bind(str(path))
                 server.listen(1)
-                def serve():
+                def serve(reply=reply):
                     connection, _ = server.accept()
                     with connection:
                         connection.recv(4096)
@@ -109,6 +113,410 @@ class Isolated(unittest.TestCase):
                 self.assertEqual(call.call_args.args[1], dict(action="workers", self_tested=enabled))
             self.assertEqual(main(["workers", "test", "--max", "4", "--json"]), 0)
             self.assertEqual(call.call_args.args[1], dict(action="workers", maximum=4))
+            self.assertEqual(main(["workers", "test", "--swap-gib", "12", "--json"]), 0)
+            self.assertEqual(call.call_args.args[1], dict(action="workers", swap_gib=12))
+
+    def test_gradual_forgejo_routing_preserves_admissions_and_other_slots(self):
+        import tomllib
+        original = store.update_host(max_workers=6, workers_enabled=True, ci_enabled=True)
+        lease = store.state_dir() / "admission.json"
+        store.atomic(lease, dict(expires_at=12345, workers=["already-admitted"]))
+        for count in (1, 3, 6, 0):
+            with patch.object(host, "require_source_selection_support"), patch.object(host, "require_forgejo_credential"):
+                value = host.set_worker_policy(dict(forgejo_workers=count))
+            self.assertEqual(value["forgejo_workers"], count)
+            self.assertEqual(store.host_config(), {**original, "forgejo_workers": count})
+            self.assertEqual(store.read(lease), dict(expires_at=12345, workers=["already-admitted"]))
+            specs = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
+            self.assertEqual(len(specs), 6)
+            for index, spec in enumerate(specs):
+                if index >= 6 - count:
+                    self.assertEqual((spec["github"], spec["forgejo"], spec["new_pr_forge"]),
+                                     (False, True, "forgejo"))
+                else:
+                    self.assertFalse({"github", "forgejo", "new_pr_forge"} & spec.keys())
+        with patch.object(host, "require_source_selection_support", side_effect=store.FleetError("old manager")):
+            with self.assertRaisesRegex(store.FleetError, "old manager"):
+                host.set_worker_policy(dict(forgejo_workers=1, maximum=3))
+        self.assertEqual(store.host_config(), {**original, "forgejo_workers": 0})
+
+    def test_maintenance_slots_tend_both_forges_without_authoring(self):
+        import tomllib
+        original = store.update_host(max_workers=6, workers_enabled=True, ci_enabled=True)
+        with patch.object(host, "require_source_selection_support"), patch.object(host, "require_forgejo_credential"):
+            host.set_worker_policy(dict(forgejo_workers=6))
+            value = host.set_worker_policy(dict(maintenance_workers=2))
+        self.assertEqual(value["maintenance_workers"], 2)
+        self.assertEqual(store.host_config(), {**original, "forgejo_workers": 6, "maintenance_workers": 2})
+        # A controller rewrite from an older snapshot keeps the maintenance slots.
+        host.worker_config(original)
+        specs = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
+        self.assertEqual(len(specs), 6)
+        for spec in specs[:2]:
+            self.assertEqual((spec["github"], spec["forgejo"], spec["new_pr_forge"]), (True, True, "forgejo"))
+            self.assertEqual(spec["only"], list(host.MAINTENANCE_STAGES))
+            self.assertFalse({"roadmap", "overlap-fix", "overlap-scan"} & set(spec["only"]))
+            self.assertIn("progress", spec["only"])
+        for spec in specs[2:]:
+            self.assertEqual((spec["github"], spec["forgejo"], spec["new_pr_forge"]), (False, True, "forgejo"))
+            self.assertNotIn("only", spec)
+        for count in (True, -1, 4097, "1", 7):
+            with self.assertRaises(store.FleetError):
+                host.set_worker_policy(dict(maintenance_workers=count))
+        with self.assertRaisesRegex(store.FleetError, "Maintenance"):
+            host.set_worker_policy(dict(maximum=1, forgejo_workers=1))
+        with patch.object(host, "require_source_selection_support"), patch.object(host, "require_forgejo_credential"):
+            host.set_worker_policy(dict(maintenance_workers=0))
+        specs = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
+        self.assertFalse(any("only" in spec or spec["github"] for spec in specs))
+
+    def test_github_first_slots_are_the_lowest_maintenance_slots(self):
+        import tomllib
+        original = store.update_host(max_workers=6, workers_enabled=True, ci_enabled=True)
+        with (patch.object(host, "require_source_selection_support"), patch.object(host, "require_forgejo_credential"),
+              patch.object(host, "require_worker_support") as support):
+            host.set_worker_policy(dict(maintenance_workers=4))
+            with self.assertRaisesRegex(store.FleetError, "exceeds the maintenance"):
+                host.set_worker_policy(dict(github_first_workers=5))
+            value = host.set_worker_policy(dict(github_first_workers=2))
+            support.assert_called_with("prefer_forge", "--github-first-workers")
+            # Lowering maintenance below the GitHub-first slots would leave a preference on a
+            # GitHub-only roadmap slot; the operator lowers both together.
+            with self.assertRaisesRegex(store.FleetError, "exceeds the maintenance"):
+                host.set_worker_policy(dict(maintenance_workers=1))
+        self.assertEqual(value["github_first_workers"], 2)
+        # The commit rechecks under the host.json lock: a maintenance count lowered by a concurrent
+        # command after the early check still refuses the preference.
+        real_update = store.update_host
+        def lowered_meanwhile(**changes):
+            real_update(maintenance_workers=1)
+            return real_update(**changes)
+        with (patch.object(host, "require_worker_support"),
+              patch.object(host, "update_host", side_effect=lowered_meanwhile)):
+            with self.assertRaisesRegex(store.FleetError, "exceeds the maintenance"):
+                host.set_worker_policy(dict(github_first_workers=3))
+        self.assertEqual(store.host_config()["github_first_workers"], 2)
+        real_update(maintenance_workers=4)
+        # A controller rewrite from an older snapshot keeps the preference.
+        host.worker_config(original)
+        specs = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
+        self.assertEqual([spec.get("prefer_forge") for spec in specs], ["github", "github", None, None, None, None])
+        self.assertTrue(all(spec["github"] and spec["forgejo"] for spec in specs[:4]))
+        for count in (True, -1, 4097, "1"):
+            with self.assertRaises(store.FleetError):
+                host.set_worker_policy(dict(github_first_workers=count))
+        host.set_worker_policy(dict(github_first_workers=0))
+        specs = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
+        self.assertFalse(any("prefer_forge" in spec for spec in specs))
+        with (patch.object(remote, "inventory", return_value={}),
+              patch.object(remote, "resolve", return_value=dict(target="target", machine_id="m")),
+              patch.object(remote, "call", return_value={}) as call,
+              patch("sys.stdout", new=io.StringIO())):
+            self.assertEqual(main(["workers", "test", "--github-first-workers", "15", "--json"]), 0)
+            self.assertEqual(call.call_args.args[1], dict(action="workers", github_first_workers=15))
+
+    def test_review_first_slots_follow_the_github_first_slots(self):
+        import tomllib
+        original = store.update_host(max_workers=7, workers_enabled=True, ci_enabled=True)
+        with (patch.object(host, "require_source_selection_support"), patch.object(host, "require_forgejo_credential"),
+              patch.object(host, "require_worker_support") as support):
+            host.set_worker_policy(dict(maintenance_workers=5))
+            host.set_worker_policy(dict(github_first_workers=2))
+            with self.assertRaisesRegex(store.FleetError, "together exceed the maintenance"):
+                host.set_worker_policy(dict(review_first_workers=4))
+            value = host.set_worker_policy(dict(review_first_workers=2))
+            support.assert_called_with("review_first", "--review-first-workers")
+            with self.assertRaisesRegex(store.FleetError, "together exceed the maintenance"):
+                host.set_worker_policy(dict(maintenance_workers=3))
+            with self.assertRaisesRegex(store.FleetError, "together exceed the maintenance"):
+                host.set_worker_policy(dict(github_first_workers=4))
+        self.assertEqual(value["review_first_workers"], 2)
+        # The commit rechecks under the host.json lock.
+        real_update = store.update_host
+        def lowered_meanwhile(**changes):
+            real_update(maintenance_workers=4)
+            return real_update(**changes)
+        with (patch.object(host, "require_worker_support"),
+              patch.object(host, "update_host", side_effect=lowered_meanwhile)):
+            with self.assertRaisesRegex(store.FleetError, "together exceed the maintenance"):
+                host.set_worker_policy(dict(review_first_workers=3))
+        self.assertEqual(store.host_config()["review_first_workers"], 2)
+        real_update(maintenance_workers=5)
+        # A controller rewrite from an older snapshot keeps the reserve.
+        host.worker_config(original)
+        specs = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
+        self.assertEqual([spec.get("prefer_forge") for spec in specs], ["github", "github"] + [None] * 5)
+        self.assertEqual([spec.get("review_first", False) for spec in specs],
+                         [False, False, True, True, False, False, False])
+        self.assertTrue(all(spec["github"] and spec["forgejo"] for spec in specs[:5]))
+        for count in (True, -1, 4097, "1"):
+            with self.assertRaises(store.FleetError):
+                host.set_worker_policy(dict(review_first_workers=count))
+        host.set_worker_policy(dict(review_first_workers=0))
+        specs = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
+        self.assertFalse(any("review_first" in spec for spec in specs))
+        with (patch.object(remote, "inventory", return_value={}),
+              patch.object(remote, "resolve", return_value=dict(target="target", machine_id="m")),
+              patch.object(remote, "call", return_value={}) as call,
+              patch("sys.stdout", new=io.StringIO())):
+            self.assertEqual(main(["workers", "test", "--review-first-workers", "5", "--json"]), 0)
+            self.assertEqual(call.call_args.args[1], dict(action="workers", review_first_workers=5))
+
+    def test_forgejo_first_slots_follow_the_review_first_slots(self):
+        import tomllib
+        original = store.update_host(max_workers=8, workers_enabled=True, ci_enabled=True)
+        with (patch.object(host, "require_source_selection_support"), patch.object(host, "require_forgejo_credential"),
+              patch.object(host, "require_worker_support") as support):
+            host.set_worker_policy(dict(maintenance_workers=2, both_forge_workers=4))
+            host.set_worker_policy(dict(github_first_workers=2, review_first_workers=1))
+            with self.assertRaisesRegex(store.FleetError, "Forgejo-first worker counts together exceed the maintenance"):
+                host.set_worker_policy(dict(forgejo_first_workers=4))
+            value = host.set_worker_policy(dict(forgejo_first_workers=3))
+            support.assert_called_with("prefer_forge", "--forgejo-first-workers")
+            # Lowering the both-forge count or raising another preference would make the slots overlap.
+            for changes in (dict(both_forge_workers=3), dict(github_first_workers=3), dict(review_first_workers=2)):
+                with self.assertRaisesRegex(store.FleetError, "together exceed the maintenance"):
+                    host.set_worker_policy(changes)
+        self.assertEqual(value["forgejo_first_workers"], 3)
+        # The commit rechecks under the host.json lock: a both-forge count lowered by a concurrent
+        # command after the early check still refuses the preference.
+        real_update = store.update_host
+        def lowered_meanwhile(**changes):
+            real_update(both_forge_workers=3)
+            return real_update(**changes)
+        with (patch.object(host, "require_worker_support"),
+              patch.object(host, "update_host", side_effect=lowered_meanwhile)):
+            with self.assertRaisesRegex(store.FleetError, "Forgejo-first worker counts together exceed"):
+                host.set_worker_policy(dict(forgejo_first_workers=3))
+        self.assertEqual(store.host_config()["forgejo_first_workers"], 3)
+        real_update(both_forge_workers=4)
+        # A controller rewrite from an older snapshot keeps the preferences, in disjoint slots.
+        host.worker_config(original)
+        specs = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
+        self.assertEqual([spec.get("prefer_forge") for spec in specs],
+                         ["github", "github", None, "forgejo", "forgejo", "forgejo", None, None])
+        self.assertEqual([spec.get("review_first", False) for spec in specs], [False, False, True] + [False] * 5)
+        self.assertTrue(all(spec["github"] and spec["forgejo"] for spec in specs[:6]))
+        for count in (True, -1, 4097, "1"):
+            with self.assertRaises(store.FleetError):
+                host.set_worker_policy(dict(forgejo_first_workers=count))
+        host.set_worker_policy(dict(forgejo_first_workers=0))
+        specs = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
+        self.assertEqual([spec.get("prefer_forge") for spec in specs], ["github", "github"] + [None] * 6)
+        with (patch.object(remote, "inventory", return_value={}),
+              patch.object(remote, "resolve", return_value=dict(target="target", machine_id="m")),
+              patch.object(remote, "call", return_value={}) as call,
+              patch("sys.stdout", new=io.StringIO())):
+            self.assertEqual(main(["workers", "test", "--forgejo-first-workers", "20", "--json"]), 0)
+            self.assertEqual(call.call_args.args[1], dict(action="workers", forgejo_first_workers=20))
+
+    def test_both_forge_slots_author_on_forgejo_after_the_maintenance_slots(self):
+        import tomllib
+        original = store.update_host(max_workers=8, workers_enabled=True, ci_enabled=True)
+        with (patch.object(host, "require_source_selection_support") as sources,
+              patch.object(host, "require_forgejo_credential") as credential,
+              patch.object(host, "require_worker_support")):
+            value = host.set_worker_policy(dict(both_forge_workers=3))
+            sources.assert_called_once()
+            credential.assert_called_once()
+            host.set_worker_policy(dict(maintenance_workers=2, forgejo_workers=2))
+            # The preferences cover the maintenance slots, then the both-forge slots after them.
+            host.set_worker_policy(dict(github_first_workers=3, review_first_workers=1))
+            with self.assertRaisesRegex(store.FleetError, "together exceed the maintenance and both-forge"):
+                host.set_worker_policy(dict(review_first_workers=3))
+            with self.assertRaisesRegex(store.FleetError, "together exceed the maintenance and both-forge"):
+                host.set_worker_policy(dict(both_forge_workers=1))
+            with self.assertRaisesRegex(store.FleetError, "together exceed the worker maximum"):
+                host.set_worker_policy(dict(both_forge_workers=7))
+            with self.assertRaisesRegex(store.FleetError, "together exceed the worker maximum"):
+                host.set_worker_policy(dict(maximum=4))
+        self.assertEqual(value["both_forge_workers"], 3)
+        self.assertEqual(store.host_config(), {**original, "both_forge_workers": 3, "maintenance_workers": 2,
+                                               "forgejo_workers": 2, "github_first_workers": 3,
+                                               "review_first_workers": 1})
+        # A controller rewrite from an older snapshot keeps the layout.
+        host.worker_config(original)
+        specs = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
+        self.assertEqual(len(specs), 8)
+        self.assertEqual([(s.get("github"), s.get("forgejo"), s.get("new_pr_forge")) for s in specs],
+                         [(True, True, "forgejo")] * 5 + [(None, None, None)] + [(False, True, "forgejo")] * 2)
+        self.assertEqual([s.get("only") for s in specs[:5]], [list(host.MAINTENANCE_STAGES)] * 2 + [None] * 3)
+        self.assertEqual([s.get("prefer_forge") for s in specs], ["github"] * 3 + [None] * 5)
+        self.assertEqual([s.get("review_first", False) for s in specs], [False] * 3 + [True] + [False] * 4)
+        # The ceiling is rechecked under the host.json lock: a maximum lowered by a concurrent
+        # command after the early check still refuses more both-forge slots.
+        real_update = store.update_host
+        def lowered_meanwhile(**changes):
+            real_update(max_workers=5)
+            return real_update(**changes)
+        with (patch.object(host, "require_source_selection_support"), patch.object(host, "require_forgejo_credential"),
+              patch.object(host, "update_host", side_effect=lowered_meanwhile)):
+            with self.assertRaisesRegex(store.FleetError, "together exceed the worker maximum"):
+                host.set_worker_policy(dict(both_forge_workers=4))
+        self.assertEqual(store.host_config()["both_forge_workers"], 3)
+        # A lowered maximum is also rechecked under the lock: both-forge slots raised by a
+        # concurrent command after the early check refuse it.
+        real_update(max_workers=8)
+        lease = store.state_dir() / "worker-admission-lease.json"
+        store.atomic(lease, dict(expires_at=12345))
+        def raised_meanwhile(**changes):
+            real_update(both_forge_workers=4)
+            return real_update(**changes)
+        with patch.object(host, "update_host", side_effect=raised_meanwhile):
+            with self.assertRaisesRegex(store.FleetError, "together exceed the worker maximum"):
+                host.set_worker_policy(dict(maximum=5))
+        self.assertEqual(store.host_config()["max_workers"], 8)
+        self.assertEqual(store.read(lease), dict(expires_at=12345), "a refused maximum keeps the lease")
+        real_update(both_forge_workers=3)
+        # A pause lowers the maximum elsewhere; unrelated policy changes still apply.
+        real_update(max_workers=0)
+        host.set_worker_policy(dict(self_tested=False))
+        with patch.object(host, "require_source_selection_support"), patch.object(host, "require_forgejo_credential"):
+            host.set_worker_policy(dict(forgejo_workers=0))
+            with self.assertRaisesRegex(store.FleetError, "Forgejo worker count exceeds"):
+                host.set_worker_policy(dict(forgejo_workers=1))
+            real_update(max_workers=8)
+            host.set_worker_policy(dict(forgejo_workers=2))
+        for count in (True, -1, 4097, "1"):
+            with self.assertRaises(store.FleetError):
+                host.set_worker_policy(dict(both_forge_workers=count))
+        with patch.object(host, "require_worker_support"):
+            host.set_worker_policy(dict(github_first_workers=0, review_first_workers=0))
+        host.set_worker_policy(dict(both_forge_workers=0))
+        specs = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
+        self.assertEqual([s.get("github") for s in specs], [True, True] + [None] * 4 + [False, False])
+        # One command moves every maintenance slot to both-forge authoring, preferences included.
+        with (patch.object(host, "require_source_selection_support"), patch.object(host, "require_forgejo_credential"),
+              patch.object(host, "require_worker_support")):
+            host.set_worker_policy(dict(github_first_workers=1, review_first_workers=1))
+            host.set_worker_policy(dict(maintenance_workers=0, both_forge_workers=2))
+        specs = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
+        self.assertEqual([s.get("forgejo") for s in specs[:3]], [True, True, None])
+        self.assertFalse(any("only" in s for s in specs))
+        self.assertEqual([s.get("prefer_forge") for s in specs[:2]], ["github", None])
+        self.assertTrue(specs[1]["review_first"])
+        with (patch.object(remote, "inventory", return_value={}),
+              patch.object(remote, "resolve", return_value=dict(target="target", machine_id="m")),
+              patch.object(remote, "call", return_value={}) as call,
+              patch("sys.stdout", new=io.StringIO())):
+            for count in (40, 0):
+                self.assertEqual(main(["workers", "test", "--both-forge-workers", str(count), "--json"]), 0)
+                self.assertEqual(call.call_args.args[1], dict(action="workers", both_forge_workers=count))
+
+    def test_stale_controller_snapshot_keeps_raised_maintenance_slots(self):
+        import tomllib
+        stale = store.update_host(max_workers=2, workers_enabled=True)
+        host.worker_config(stale)
+        with patch.object(host, "require_source_selection_support"), patch.object(host, "require_forgejo_credential"):
+            host.set_worker_policy(dict(maximum=4, maintenance_workers=4))
+        host.worker_config(stale)
+        specs = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
+        self.assertEqual(len(specs), 4)
+        self.assertTrue(all(spec["github"] and spec["forgejo"] and "only" in spec for spec in specs))
+
+    def test_maintenance_count_cli_preserves_explicit_zero(self):
+        with (patch.object(remote, "inventory", return_value={}),
+              patch.object(remote, "resolve", return_value=dict(target="target", machine_id="m")),
+              patch.object(remote, "call", return_value={}) as call,
+              patch("sys.stdout", new=io.StringIO())):
+            for count in (10, 0):
+                self.assertEqual(main(["workers", "test", "--maintenance-workers", str(count), "--json"]), 0)
+                self.assertEqual(call.call_args.args[1], dict(action="workers", maintenance_workers=count))
+
+    def test_worker_env_survives_controller_rewrites(self):
+        import tomllib
+        original = store.update_host(max_workers=3, workers_enabled=True)
+        value = host.set_worker_policy(dict(worker_env={"TAUCETI_ROUND_WORKTREES": "1", "OTHER": 'a "b"'}))
+        self.assertEqual(value["worker_env"], {"TAUCETI_ROUND_WORKTREES": "1", "OTHER": 'a "b"'})
+        # A controller rewrite from an older snapshot keeps the newer environment.
+        host.worker_config(original)
+        specs = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
+        self.assertEqual(len(specs), 3)
+        self.assertTrue(all(s["env"] == {"OTHER": 'a "b"', "TAUCETI_ROUND_WORKTREES": "1"} for s in specs))
+        host.set_worker_policy(dict(worker_env={"OTHER": None}))
+        specs = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
+        self.assertTrue(all(s["env"] == {"TAUCETI_ROUND_WORKTREES": "1"} for s in specs))
+        host.set_worker_policy(dict(worker_env={"TAUCETI_ROUND_WORKTREES": None}))
+        specs = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
+        self.assertFalse(any("env" in s for s in specs))
+
+    def test_worker_env_rejects_unsafe_names_and_values(self):
+        original = store.update_host(max_workers=2, workers_enabled=True)
+        for env in ({}, [], {"lower": "1"}, {"A B": "1"}, {"X": 1}, {"X": "line\nbreak"}, {"X": "x" * 4097}):
+            with self.assertRaises(store.FleetError):
+                host.set_worker_policy(dict(worker_env=env))
+            self.assertEqual(store.host_config(), original)
+
+    def test_worker_cli_passes_env_changes(self):
+        with (patch.object(remote, "inventory", return_value={"test": dict(target="target", machine_id="m")}),
+              patch.object(remote, "resolve", return_value=dict(target="target", machine_id="m")),
+              patch.object(remote, "call", return_value={}) as call,
+              patch("sys.stdout", new=io.StringIO())):
+            out = io.StringIO()
+            with patch("sys.stdout", new=out):
+                self.assertEqual(main(["workers", "test", "--env", "A=1=2", "--unset-env", "B", "--json"]), 0)
+            self.assertEqual(call.call_args.args[1], dict(action="workers", worker_env={"A": "1=2", "B": None}))
+            self.assertEqual(list(json.loads(out.getvalue())), ["test"])
+            call.reset_mock()
+            with patch("sys.stderr", new=io.StringIO()):
+                self.assertNotEqual(main(["workers", "test", "--env", "NOEQUALS", "--json"]), 0)
+            call.assert_not_called()
+
+    def test_forgejo_routing_validates_before_any_capacity_change(self):
+        original = store.update_host(max_workers=6, workers_enabled=True)
+        for count in (True, -1, 4097, "1", 7):
+            with self.assertRaises(store.FleetError):
+                host.set_worker_policy(dict(forgejo_workers=count, maximum=6))
+            self.assertEqual(store.host_config(), original)
+        with patch.object(host, "require_source_selection_support"), patch.object(host, "require_forgejo_credential"):
+            host.set_worker_policy(dict(forgejo_workers=3))
+        with self.assertRaises(store.FleetError):
+            host.set_worker_policy(dict(maximum=2))
+        host.worker_config(original)
+        import tomllib
+        specs = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
+        self.assertEqual(sum(s.get("forgejo", False) for s in specs), 3)
+
+    def test_forgejo_credentials_are_checked_without_publishing_or_changing_policy(self):
+        original = store.update_host(max_workers=6, workers_enabled=True)
+        with patch.object(Path, "home", return_value=self.root):
+            token = self.root / ".config/tauceti-forgejo/worker-token"
+            with patch.object(host, "require_source_selection_support"):
+                with self.assertRaisesRegex(store.FleetError, "credential"):
+                    host.set_worker_policy(dict(forgejo_workers=1))
+            self.assertEqual(store.host_config(), original)
+            token.parent.mkdir(parents=True)
+            token.write_text("test-token\n")
+            token.chmod(0o644)
+            with self.assertRaises(store.FleetError):
+                host.require_forgejo_credential()
+            token.chmod(0o600)
+            host.require_forgejo_credential()
+            token.unlink()
+            token.symlink_to("missing-token")
+            with self.assertRaises(store.FleetError):
+                host.require_forgejo_credential()
+
+    def test_budget_set_grant_reaches_the_worker_ledger(self):
+        with (patch.object(remote, "inventory", return_value={}),
+              patch.object(remote, "resolve", return_value=dict(target="target", machine_id="m")),
+              patch.object(remote, "call", return_value={}) as call,
+              patch("sys.stdout", new=io.StringIO())):
+            self.assertEqual(main(["budget", "test", "--set-grant", "0", "--json"]), 0)
+        self.assertEqual(call.call_args.args[1], dict(action="budget", grant=None, set_grant="0", grant_rate=None))
+        completed = subprocess.CompletedProcess([], 0, stdout="{}")
+        with patch.object(host, "executable", return_value="/bin/tauceti"), patch.object(host, "run", return_value=completed) as run:
+            host.budget(dict(set_grant="0"))
+        self.assertEqual(run.call_args.args[0], ["/bin/tauceti", "budget", "--json", "--set-grant=0"])
+
+    def test_forgejo_count_cli_preserves_explicit_zero(self):
+        with (patch.object(remote, "inventory", return_value={}),
+              patch.object(remote, "resolve", return_value=dict(target="target", machine_id="m")),
+              patch.object(remote, "call", return_value={}) as call,
+              patch("sys.stdout", new=io.StringIO())):
+            for count in (1, 3, 0):
+                self.assertEqual(main(["workers", "test", "--forgejo-workers", str(count), "--json"]), 0)
+                self.assertEqual(call.call_args.args[1], dict(action="workers", forgejo_workers=count))
 
     def test_identity_and_private_configuration_survive_reinstallation(self):
         one = store.host_config()
@@ -143,6 +551,19 @@ class Isolated(unittest.TestCase):
             host.configure(dict(profile="different"))
         with self.assertRaisesRegex(store.FleetError, "JSON object"):
             host.configure(dict(credentials=[]))
+
+    def test_worker_definition_settings_apply_live_between_rounds(self):
+        store.update_host(workers_enabled=True, max_workers=2)
+        with patch.object(host, "install_service"), patch.object(host, "worker_config") as definitions:
+            host.configure(dict(github_state_url="https://state.example", max_open_prs=1024,
+                                credentials={"github_state_token_file": "state-secret"}))
+        value = store.host_config()
+        self.assertEqual(value["github_state_url"], "https://state.example")
+        self.assertEqual(value["max_open_prs"], 1024)
+        self.assertTrue(value["workers_enabled"])
+        self.assertEqual(definitions.call_args.args[0]["github_state_url"], "https://state.example")
+        with self.assertRaisesRegex(store.FleetError, "Drain"):
+            host.configure(dict(github_state_url="https://other.example", max_workers=3))
 
     def test_unsupported_user_services_still_allow_actionable_doctor_reporting(self):
         with patch.object(host, "install_service", side_effect=store.FleetError("user manager unavailable")):
@@ -188,26 +609,87 @@ class Isolated(unittest.TestCase):
         ci = (self.root / "tauceti-fleet-ci.slice").read_text()
         self.assertIn("CPUWeight=10\n", workers)
         self.assertIn("CPUWeight=1000\n", ci)
+        self.assertIn(f"TasksMax={host.CI_TASKS_MAX}\n", ci)
+        self.assertIn(f"TasksMax={host.WORKER_TASKS_MAX}\n", workers)
         self.assertIn(f"MemorySwapMax={gib}\n", workers)
         self.assertIn(f"MemoryMax={int(worker)}\n", workers)
         self.assertIn(f"MemoryHigh={int(worker * 0.95)}\n", workers)
 
-    def test_low_memory_or_disable_blocks_new_work_and_recovers_immediately(self):
+    def test_workers_swap_is_a_host_setting_applied_live(self):
+        gib = 1024**3
+        caps = dict(memory_total=128 * gib, memory_available=128 * gib)
+        with (
+            patch.object(host, "units", return_value=self.root),
+            patch.object(host, "run", return_value=subprocess.CompletedProcess([], 0, stdout="0")) as run,
+        ):
+            host.write_slices(dict(ci_allowed=True, ci_memory_gib=64, workers_swap_gib=12), caps)
+            path = self.root / "tauceti-fleet-workers.slice"
+            self.assertIn(f"MemorySwapMax={12 * gib}\n", path.read_text())
+            before = path.read_text()
+            host.apply_workers_swap(dict(workers_swap_gib=3))
+            after = path.read_text()
+            run.assert_called_with(["systemctl", "--user", "daemon-reload"])
+        # Only the swap line changes, and it stays inside [Slice].
+        self.assertEqual(after.replace(f"MemorySwapMax={3 * gib}", f"MemorySwapMax={12 * gib}"), before)
+        self.assertEqual(after.count("MemorySwapMax="), 1)
+        for value in (-1, 1025, "12", True):
+            with self.assertRaises(store.FleetError):
+                host.workers_swap_bytes(dict(workers_swap_gib=value))
+
+    def test_low_memory_or_disable_blocks_new_work_and_recovers(self):
         scaler = host.Scaler()
         args = dict(enabled=True, available=20, reserve=10, idle=0, maximum=12, ci_busy=True)
         self.assertEqual(scaler.step(now=100, **args)[0], 12)
         self.assertEqual(scaler.step(now=101, **{**args, "available": 1})[0], 0)
         self.assertEqual(scaler.decision["state"], "paused")
         self.assertIn("host memory", scaler.decision["reason"])
-        self.assertEqual(scaler.step(now=102, **args)[0], 12)
+        self.assertEqual(scaler.step(now=102, **args)[0], 2)
+        self.assertEqual(scaler.decision["state"], "ramping")
+        for step in range(1, 6):
+            limit = scaler.step(now=102 + step * host.RAMP_INTERVAL, **args)[0]
+        self.assertEqual(limit, 12)
         reason = "worker working set near hard memory limit"
-        self.assertEqual(scaler.step(now=103, **{**args, "enabled": False, "pause_reason": reason})[0], 0)
+        self.assertEqual(scaler.step(now=300, **{**args, "enabled": False, "pause_reason": reason})[0], 0)
         self.assertEqual(scaler.decision["reason"], reason)
-        self.assertEqual(scaler.step(now=104, **args)[0], 12)
+        # Other pauses (disable, drain, schedule, lease) restore every worker at once.
+        self.assertEqual(scaler.step(now=301, **args)[0], 12)
         self.assertEqual(scaler.step(now=105, **{**args, "maximum": 0})[0], 0)
         self.assertIn("ceiling is zero", scaler.decision["reason"])
         scaler.step(now=106, **{**args, "maximum": 0, "pause_reason": "worker admission lease expired"})
         self.assertEqual(scaler.decision["reason"], "worker admission lease expired")
+
+    def test_memory_pause_restores_admission_in_steps(self):
+        scaler = host.Scaler()
+        args = dict(enabled=True, available=30, reserve=10, idle=0, maximum=60, ci_busy=True)
+        self.assertEqual(scaler.step(now=0, **args)[0], 60)
+        pause = dict(args, enabled=False, pause_reason="host memory headroom low", memory_pause=True)
+        self.assertEqual(scaler.step(now=1, **pause)[0], 0)
+        limits = [scaler.step(now=t, **args)[0] for t in (2, 10, 32, 33, 62, 92, 122, 152, 182)]
+        self.assertEqual(limits, [10, 10, 20, 20, 30, 40, 50, 60, 60])
+        self.assertEqual(scaler.decision["state"], "at_ceiling")
+        # A pause during the ramp starts it again from the first step.
+        scaler.step(now=200, **pause)
+        self.assertEqual(scaler.step(now=201, **args)[0], 10)
+        self.assertEqual(scaler.decision["next_worker_limit"], 20)
+        self.assertEqual(scaler.decision["next_increase_at"], 201 + host.RAMP_INTERVAL)
+        # A lower ceiling during the ramp caps it.
+        self.assertEqual(scaler.step(now=240, **{**args, "maximum": 8})[0], 8)
+        self.assertEqual(scaler.decision["state"], "at_ceiling")
+
+    def test_memory_recovery_survives_a_zero_ceiling_and_a_controller_restart(self):
+        args = dict(enabled=True, available=30, reserve=10, idle=0, maximum=60, ci_busy=True)
+        scaler = host.Scaler()
+        scaler.step(now=0, **dict(args, enabled=False, pause_reason="host memory headroom low", memory_pause=True))
+        self.assertEqual(scaler.step(now=1, **{**args, "maximum": 0})[0], 0)
+        self.assertEqual(scaler.step(now=2, **args)[0], 10)
+        for previous in (
+            dict(worker_admission=dict(state="ramping"), memory_pressure=[]),
+            dict(worker_admission=dict(state="paused"), memory_pressure=["host memory headroom low"]),
+        ):
+            self.assertEqual(host.Scaler(previous).step(now=3, **args)[0], 10)
+        for previous in (None, {}, dict(worker_admission=dict(state="paused"), memory_pressure=[]),
+                         dict(error="controller error")):
+            self.assertEqual(host.Scaler(previous).step(now=3, **args)[0], 60)
 
     def test_drain_changes_admission_not_desired_worker_configuration(self):
         store.host_config()
@@ -309,6 +791,76 @@ class Isolated(unittest.TestCase):
         self.assertEqual([v["summary"]["source_id"] for v in summaries], ["one", "two"])
         self.assertIn("_fleet", json.loads(output.getvalue()))
 
+    def test_fleet_totals_skip_hosts_that_run_no_workers(self):
+        entries = {name: dict(machine_id=name + "-id", target=name) for name in ("a", "b", "ci", "down")}
+        values = dict(
+            a=dict(workers_enabled=True, activity=dict(available=True, summary=dict(source_id="a"))),
+            b=dict(workers_enabled=True, activity=dict(available=True, summary=dict(source_id="b"))),
+            ci=dict(workers_enabled=False, activity=dict(available=False), status=dict(workers=[])),
+            down=dict(workers_enabled=False, activity=dict(available=False), status=dict(workers=[dict(id="w")])),
+        )
+
+        def prepared(target, payload, **kwargs):
+            return dict(values[target], machine_id=target + "-id")
+
+        with (
+            patch.object(remote, "inventory", return_value=entries),
+            patch.object(remote, "call", side_effect=prepared),
+            patch.object(activity, "combine_status", return_value=dict(available=False)) as combine,
+            patch("sys.stdout", io.StringIO()),
+        ):
+            main(["status", "--json"])
+        # The CI host is left out; a worker host without a summary stays a gap.
+        self.assertEqual(
+            [v.get("summary", {}).get("source_id") for v in combine.call_args.args[0]], ["a", "b", None]
+        )
+        self.assertFalse(cli.reports_activity(values["ci"]))
+        self.assertTrue(cli.reports_activity(dict(error="unreachable")))
+
+    def test_named_hosts_are_fetched_in_parallel_and_shown_side_by_side(self):
+        entries = {name: dict(machine_id=name + "-id", target=name, aliases=[name * 2]) for name in ("a", "b", "c")}
+        both_waiting = threading.Barrier(2, timeout=5)
+        workers = dict(a=["running", "idle"], b=["verifying"])
+
+        def prepared(target, payload, **kwargs):
+            both_waiting.wait()  # Each host's reply waits for the other's request.
+            if target == "b":
+                raise store.FleetError("offline")
+            states = workers[target]
+            return dict(machine_id=target + "-id", max_workers=len(states), activity=dict(available=False),
+                        status=dict(active_worker_limit=len(states), cpu_idle_fraction=0.5, error="controller failed",
+                                    workers=[dict(id=str(i), state=s, alive=True) for i, s in enumerate(states)]))
+
+        output = io.StringIO()
+        with (
+            patch.object(remote, "inventory", return_value=entries),
+            patch.object(remote, "call", side_effect=prepared),
+            patch("sys.stdout", output),
+        ):
+            self.assertEqual(main(["status", "a", "bb", "b"]), 1)  # bb is b's alias; b adds no column.
+        text = output.getvalue()
+        self.assertIn("Workers: 2 alive, 1 working, 1 idle or waiting; 1 of 2 hosts live", text)
+        self.assertRegex(text, r"\n +a +bb\nReport +live +unreachable\nWorkers alive +2 +—\n")
+        self.assertIn("bb: offline", text)
+        self.assertIn("a: controller failed", text)
+        self.assertIn("Fleet totals:", text)
+        self.assertNotIn("Worker rounds:", text)  # No full per-host sections.
+
+    def test_one_named_host_keeps_its_full_section(self):
+        entry = dict(machine_id="a-id", target="a")
+        value = dict(machine_id="a-id", activity=dict(available=False), status=dict(workers=[]))
+        output = io.StringIO()
+        with (
+            patch.object(remote, "inventory", return_value=dict(a=entry, b=dict(entry, machine_id="b-id"))),
+            patch.object(remote, "call", return_value=value) as call,
+            patch("sys.stdout", output),
+        ):
+            self.assertEqual(main(["status", "a"]), 0)
+        call.assert_called_once()
+        self.assertIn("a:\nWorker rounds:", output.getvalue())
+        self.assertNotIn("Fleet totals:", output.getvalue())
+        self.assertNotIn("hosts live", output.getvalue())
+
     def test_ssh_target_cannot_inject_shell_options_or_commands(self):
         for target in ["-oProxyCommand=bad", "host;bad", "host$(bad)", "user@host/path", "host\ncommand"]:
             with self.assertRaises(store.FleetError):
@@ -370,11 +922,13 @@ class Isolated(unittest.TestCase):
     def test_release_archive_contains_only_code_and_manifest(self):
         import zipfile
 
-        with zipfile.ZipFile(io.BytesIO(remote.archive())) as zipped:
+        revision = "a" * 40
+        with patch.object(remote, "source_revision", return_value=revision), \
+                zipfile.ZipFile(io.BytesIO(remote.archive())) as zipped:
             self.assertIn("release.json", zipped.namelist())
             self.assertTrue(all(n.startswith("tauceti_fleet/") or n == "release.json" for n in zipped.namelist()))
             manifest = json.loads(zipped.read("release.json"))
-            self.assertEqual(manifest, {"version": 1})
+            self.assertEqual(manifest, {"version": 1, "revision": revision})
 
     def test_duplicate_hosts_cannot_double_count_reports(self):
         pr = dict(

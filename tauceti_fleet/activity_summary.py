@@ -171,13 +171,18 @@ def display(value, default_kinds=(), *, storage=True, recovery=True, after_budge
         ]
         rounds.append(("  " + kind, counts))
     rounds.append(("    failed/timed out", [sum(r["failed"] for r in s["rounds"][w].values()) for w in report_windows]))
+    closed = [sum(r.get("closed", 0) for r in s["rounds"][w].values()) for w in report_windows]
+    if any(closed):
+        rounds.append(("    closed own PR", closed))
     unconfirmed = [sum(r.get("unknown", 0) for r in s["rounds"][w].values()) for w in report_windows]
     if any(unconfirmed):
         rounds.append(("    outcome unconfirmed", unconfirmed))
     prs = []
     for key, label in (
         ("authored", "PRs authored"),
+        ("authored_forgejo", "  on Forgejo"),
         ("landed", "Authored PRs landed"),
+        ("landed_forgejo", "  from Forgejo"),
         ("assisted", "PRs assisted"),
         ("reviews", "Reviews completed"),
     ):
@@ -545,8 +550,11 @@ def combine(values):
                 continue
             for kind, counts in types.items():
                 row = s["rounds"][w].setdefault(kind, dict(finished=0, failed=0, unknown=0))
-                for key in row:
+                for key in ("finished", "failed", "unknown"):
                     row[key] += counts.get(key, 0)
+                if counts.get("closed"):
+                    # Present only when nonzero, matching worker summaries.
+                    row["closed"] = row.get("closed", 0) + counts["closed"]
     cleanup = [v["storage_cleanup"] for v in known if v.get("storage_cleanup")]
     if cleanup:
         s["storage_cleanup"] = dict(
@@ -573,6 +581,10 @@ def combine(values):
     for w in report_windows:
         for key in ("authored", "landed", "reviews", "fixes"):
             s["pr_windows"][w][key] = sum(v["pr_windows"][w].get(key, 0) for v in known)
+        for key in ("authored_forgejo", "landed_forgejo"):
+            # Hosts whose collector predates the forge breakdown leave it unknown, not zero.
+            counts = [v["pr_windows"][w].get(key) for v in known]
+            s["pr_windows"][w][key] = None if None in counts else sum(counts)
         # Unique assisted PR counts are per-host; review events are additive.
         s["pr_windows"][w]["assisted"] = known[0]["pr_windows"][w].get("assisted") if len(known) == 1 else None
     for w in cost_windows:
@@ -625,6 +637,32 @@ def combine(values):
             row["attribution_backfilling"] = any(attribution_backfilling(r) for r in rows)
             for field in ("attribution_known_prs", "attribution_missing_prs"):
                 row[field] = sum(r[field] for r in rows) if compatible else None
+            # A host that counts no landed PRs cannot overlap another, whether
+            # or not its collector names PRs.
+            named = [
+                r
+                for r in rows
+                if any(numbers for repos in (r.get("attribution_prs") or {}).values() for numbers in repos.values())
+                or r.get("attribution_known_prs")
+                or r.get("attribution_missing_prs")
+            ]
+            if compatible and len(named) > 1 and any(r.get("attribution_prs") is None for r in named):
+                # Host counts overlap; without every host's PR identities their
+                # sum is not a count of distinct landed PRs.
+                row["attribution_known_prs"] = row["attribution_missing_prs"] = None
+            elif compatible and len(named) > 1:
+                # Hosts each count every landed PR they touched; count each PR
+                # once, with data only if every host that touched it has data.
+                touched, missing = set(), set()
+                for r in named:
+                    for state, repos in r["attribution_prs"].items():
+                        for repo, numbers in repos.items():
+                            keys = {(repo, number) for number in numbers}
+                            touched |= keys
+                            if state == "missing":
+                                missing |= keys
+                row["attribution_known_prs"] = len(touched - missing)
+                row["attribution_missing_prs"] = len(missing)
             row["attributed_loc"] = (
                 str(sum((Decimal(r.get("attributed_loc") or "0") for r in rows), Decimal(0))) if compatible else None
             )

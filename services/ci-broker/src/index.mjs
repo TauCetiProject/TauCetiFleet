@@ -2,7 +2,8 @@ import {suspendHost} from './suspension.mjs';
 import {telemetry} from './monitoring.mjs';
 import { DurableObject } from 'cloudflare:workers';
 import {GitHub, UpstreamError} from './github.mjs';
-import {MAX_JOBS,capacity,validKinds,slots,labels} from './capacity.mjs';
+import {logFailure,sanitized} from './failure.mjs';
+import {MAX_JOBS,SPECIAL_GROUPS,capacity,hostKinds,runnerKinds,groupFor,hostGroups,slots,labels} from './capacity.mjs';
 import {RegistrationRecovery,diagnosis,STUCK_AFTER} from './recovery.mjs';
 
 const HEADERS = {'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
@@ -65,8 +66,8 @@ export class FleetRegistry extends DurableObject {
     // Monitoring has no authority to mutate runner policy/ownership. A slow
     // downstream observer must not hold the global registration serial queue.
     if (['/v1/monitoring','/v1/monitoring-policy'].includes(new URL(req.url).pathname) && ['POST','GET'].includes(req.method))
-      return telemetry(req, this.env, this.ctx.storage);
-    return this.serialize(()=>this.handle(req));
+      return sanitized('registry_request_failed',req,()=>telemetry(req, this.env, this.ctx.storage));
+    return this.serialize(()=>sanitized('registry_request_failed',req,()=>this.handle(req)));
   }
   alarm() { return this.serialize(()=>this.recovery.run()); }
   async handle(req) {
@@ -144,7 +145,7 @@ export class FleetRegistry extends DurableObject {
         const prior=await this.ctx.storage.get(key);
         if (prior?.machine_id) return json({error:'cannot extend a redeemed invitation'},409);
         const kinds=input.kinds ?? prior?.kinds ?? ['staging'];
-        if (!validKinds(kinds)) return json({error:'invalid CI classes'},400);
+        if (!hostKinds(kinds)) return json({error:'invalid CI classes'},400);
         const expires=Date.now()+lifetime*1000;
         await this.ctx.storage.put(key,{name:input.name,expires,kinds});
         return json({expires_in:lifetime,expires_at:expires});
@@ -157,7 +158,8 @@ export class FleetRegistry extends DurableObject {
             registration_pending:!!s.pending,pending_since:s.pending?.at ?? null,
             registration_failure:s.pending?.failure ?? null,recovery_error:s.pending?.recovery_error ?? null,
             recovery_attempts:s.pending?.attempts ?? 0,last_recovery:s.last_recovery ?? null,
-            kinds:s.kinds || ['staging']})),created_at:h.created_at}))});
+            kinds:s.kinds || ['staging'],runner_group_id:s.pending?.group ?? groupFor(s.kinds || ['staging'])})),
+          created_at:h.created_at}))});
       }
       const suspension=url.pathname.match(/^\/admin\/hosts\/([a-f0-9]{32})\/(suspend|resume)$/);
       if (suspension && req.method==='POST') {
@@ -172,11 +174,13 @@ export class FleetRegistry extends DurableObject {
         const host=await this.ctx.storage.get('host:'+policy[1]);
         if (!host) return json({error:'not found'},404);
         const input=await req.json();
-        if (!validKinds(input.kinds)) return json({error:'invalid CI classes'},400);
+        if (!hostKinds(input.kinds)) return json({error:'invalid CI classes'},400);
         const previous=capacity(host).kinds;
-        const unchanged=input.kinds.length===previous.length && input.kinds.every(k=>previous.includes(k));
-        if (!unchanged && Object.values(slots(host)).some(s=>s.runner_id || s.pending))
-          return json({error:'retire all slots before changing classes'},409);
+        // Adding classes keeps every registered runner's classes authorized, so it
+        // applies live; removing one still requires retiring the slots first.
+        const widening=previous.every(k=>input.kinds.includes(k));
+        if (!widening && Object.values(slots(host)).some(s=>s.runner_id || s.pending))
+          return json({error:'retire all slots before removing classes'},409);
         host.kinds=input.kinds;
         delete host.max_jobs;
         await this.ctx.storage.put('host:'+host.machine_id,host);
@@ -258,10 +262,16 @@ export class FleetRegistry extends DurableObject {
       if (!this.admit(id,Math.max(1,Math.min(REQUEST_BURST,active)))) return json({error:'host request limit reached; retry after ten seconds'},429);
       delete host.max_jobs; // Discard obsolete enrollment ceilings on the next save.
       const save=()=>this.ctx.storage.put('host:'+id,host);
-      if (url.pathname==='/v1/policy' && req.method==='GET') return json({...await this.github.policy(),...capacity(host)});
+      // Hosts compare their local special-slot map with these broker-chosen groups.
+      if (url.pathname==='/v1/policy' && req.method==='GET')
+        return json({...await this.github.policy(),groups:SPECIAL_GROUPS,...capacity(host)});
+      // The same mapping without the group 3 check, so group 3 drift cannot stop
+      // special slots; registration still checks the target group freshly.
+      if (url.pathname==='/v1/groups' && req.method==='GET')
+        return json({groups:SPECIAL_GROUPS,kinds:capacity(host).kinds});
       if (url.pathname==='/v1/runners' && req.method==='GET') {
         const owned=Object.values(slots(host)).filter(s=>s.runner_id);
-        const found=owned.length?await this.github.runners():[];
+        const found=owned.length?await this.github.runners(hostGroups(host)):[];
         const runners=[];
         for (const slot of owned) {
           const runner=found.find(r=>r.id===slot.runner_id);
@@ -277,12 +287,14 @@ export class FleetRegistry extends DurableObject {
         const input=await req.json();
         if (!new RegExp('^fleet-'+id.slice(0,12)+'-[a-f0-9]{16}$').test(input.name || ''))
           return json({error:'invalid runner name'},400);
-        const index=input.slot ?? 0, kinds=input.kinds ?? ['staging'];
+        const index=input.slot ?? 0, kinds=input.kinds ?? ['staging'], priorityOnly=input.priority_only ?? false;
         const allowed=capacity(host);
         if (!Number.isInteger(index) || index<0 || index>=MAX_JOBS)
           return json({error:'slot must be an integer between 0 and '+(MAX_JOBS-1)},400);
-        if (!validKinds(kinds) || kinds.some(k=>!allowed.kinds.includes(k)))
+        if (!runnerKinds(kinds) || kinds.some(k=>!allowed.kinds.includes(k)))
           return json({error:'job class exceeds this machine policy'},403);
+        if (typeof priorityOnly!=='boolean' || priorityOnly && !kinds.includes('pr'))
+          return json({error:'only a PR runner can be priority-only'},400);
         const registrations=slots(host);
         const slot=registrations[String(index)] ||= {};
         if (Object.entries(registrations).some(([i,s])=>i!==String(index) &&
@@ -293,19 +305,22 @@ export class FleetRegistry extends DurableObject {
           return json({error:'registration recovery pending; retry automatically',code:'registration_recovery_pending'},409);
         }
         if (slot.runner_id) {
-          if (slot.runner_name===input.name && slot.jit && JSON.stringify(slot.kinds || ['staging'])===JSON.stringify(kinds))
+          if (slot.runner_name===input.name && slot.jit && JSON.stringify(slot.kinds || ['staging'])===JSON.stringify(kinds)
+              && !!slot.priority_only===priorityOnly)
             return json({runner_id:slot.runner_id,encoded_jit_config:slot.jit});
           return json({error:'host already has registered capacity'},409);
         }
-        await this.github.policy({fresh:true});
+        const group=groupFor(kinds);
+        await this.github.policy({group,fresh:true});
         // Reserve before the non-idempotent GitHub POST. An ambiguous result fails
-        // closed instead of silently creating extra runners on a retry.
-        slot.pending={name:input.name,at:Date.now()};
+        // closed instead of silently creating extra runners on a retry. Recovery
+        // rechecks the group recorded here.
+        slot.pending={name:input.name,at:Date.now(),group};
         await this.recovery.reserve(host);
         let value;
         try {
           value=await this.github.request(`orgs/${ORG}/actions/runners/generate-jitconfig`,{kind:'runners',method:'POST',
-            data:{name:input.name,runner_group_id:3,labels:labels(id,input.name,kinds,host.name),work_folder:'_work'}});
+            data:{name:input.name,runner_group_id:group,labels:labels(id,input.name,kinds,host.name,priorityOnly),work_folder:'_work'}});
         } catch (e) {
           if (e instanceof UpstreamError && [400,401,403,404,409,422,429].includes(e.status)) {
             // These are definite rejections, so no runner was created. Only
@@ -319,6 +334,7 @@ export class FleetRegistry extends DurableObject {
           throw e;
         }
         slot.runner_id=value.runner.id; slot.runner_name=input.name; slot.jit=value.encoded_jit_config; slot.kinds=kinds;
+        if (priorityOnly) slot.priority_only=true; else delete slot.priority_only;
         host.issued=[...host.issued,value.runner.id].slice(-4096);
         delete slot.pending;
         await save();
@@ -396,8 +412,10 @@ export default {
         req=new Request(req,{body});
       }
       return await env.REGISTRY.get(env.REGISTRY.idFromName('fleet')).fetch(req);
-    } catch {
-      // Never log callback URLs, setup codes, tokens, or upstream response bodies.
+    } catch (error) {
+      // Never log callback URLs, setup codes, tokens, or upstream response bodies; failure.mjs
+      // keeps only sanitized fields.
+      logFailure('request_failed',req,error);
       return json({error: 'request failed'}, 503);
     }
   }

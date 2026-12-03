@@ -124,7 +124,14 @@ def worker_memory():
 
 def memory_pressure(memory, caps, *, recovering=False, reserve=None):
     reasons = []
-    if caps["memory_available"] < (reserve if reserve is not None else max(4 * GIB, int(caps["memory_total"] * 0.1))):
+    floor = reserve if reserve is not None else max(4 * GIB, int(caps["memory_total"] * 0.1))
+    if recovering:
+        # Resuming admits every worker at once, and their surveys alone use
+        # gigabytes. Without a margin, availability hovering at the floor
+        # flaps admission: rounds start, survey, then stop before inference
+        # (tauchonki, 27 Nov 2026: about 100 such rounds per half hour).
+        floor += max(2 * GIB, int(caps["memory_total"] * 0.05))
+    if caps["memory_available"] < floor:
         reasons.append("host memory headroom low")
     if (memory.get("pinned", memory["working_set"]) + memory.get("swap", 0)) >= memory["maximum"] * (0.85 if recovering else 0.90):
         reasons.append("worker working set near hard memory limit")
@@ -213,6 +220,20 @@ print(json.dumps({n:(p/n).read_text().strip() for n in ('cpu.weight','memory.hig
     return values
 
 
+def worker_protocol(worker=None):
+    """The `_fleet-protocol` reply of a worker runtime, the installed one by default; {} when it is missing or speaks another version."""
+    worker = worker or executable("tauceti")
+    if worker:
+        try:
+            result = run([worker, "_fleet-protocol"], check=False)
+            protocol = json.loads(result.stdout) if result.returncode == 0 else {}
+            if isinstance(protocol, dict) and protocol.get("version") == 1:
+                return protocol
+        except (FleetError, ValueError, AttributeError):
+            pass
+    return {}
+
+
 def doctor(config=None, *, probe=True):
     config = config or host_config()
     checks = []
@@ -286,7 +307,7 @@ def doctor(config=None, *, probe=True):
         f"Effective allocation: {caps['cpus']:g} CPUs, {caps['memory_total'] / GIB:.1f} GiB RAM",
         "Effective ancestor cgroup limits must be readable",
     )
-    from . import native_runner
+    from . import capacity, native_runner
     from .capacity import disk_root, disk_startup_gib, guest_shape, jobs, kinds, memory_budget_gib
 
     count = jobs(config)
@@ -370,7 +391,10 @@ def doctor(config=None, *, probe=True):
                 "Verify unprivileged user namespaces, this account's subordinate UID/GID mappings, and vm.max_map_count >= 1048576; then retry enable --ci pr",
                 roles=("ci",))
     free = shutil.disk_usage(disk_root()).free
-    startup = count * disk_startup_gib(config) * GIB
+    # Resolve each slot, so a protected slot's own disk size (the nightly one's) counts.
+    slots = [capacity.for_slot(config, index) for index in range(count)]
+    startup = sum(disk_startup_gib(slot) for slot in slots) * GIB
+    virtual = sum(capacity.guest_disk_gib(slot) for slot in slots)
     if native_default:
         startup = max(startup, native_runner.DISK_START_GIB * GIB)
     add(
@@ -378,10 +402,21 @@ def doctor(config=None, *, probe=True):
         "ok" if free >= startup else "blocked",
         (f"{free / GIB:.1f} GiB free on the instance filesystem; {startup / GIB:g} GiB startup headroom. Disk-native starts require {native_runner.DISK_START_GIB} GiB free; allocated disk is monitored, not reserved or hard-quota limited"
          if native_default else
-         f"{free / GIB:.1f} GiB free on the guest overlay filesystem; {startup / GIB:g} GiB startup headroom for {count} jobs. QCOW2 disks grow on write; their {count * config['ci_disk_gib']} GiB virtual limit is not a reservation"),
+         f"{free / GIB:.1f} GiB free on the guest overlay filesystem; {startup / GIB:g} GiB startup headroom for {count} jobs. QCOW2 disks grow on write; their {virtual} GiB virtual limit is not a reservation"),
         "Free space on the instance filesystem; monitor actual allocated disk during builds",
         roles=("ci",),
     )
+    # Only slots that run PR builds in a VM: protected, staging-reserved and native slots size their own disks.
+    vm_pr = [s for s in slots if "pr" in capacity.kinds(s) and not native_runner.selected(s)]
+    if vm_pr and min(capacity.guest_disk_gib(s) for s in vm_pr) < capacity.PR_DISK_GIB:
+        add(
+            "guest-disk",
+            "warning",
+            f"PR guests get {config['ci_disk_gib']} GiB disks; PR builds outgrew 100 GiB in November 2026 and fail with 'No space left on device'",
+            f"Run tauceti-fleet enable local --ci {'both' if 'staging' in capacity.kinds(config) else 'pr'} --ci-disk-gib {capacity.PR_DISK_GIB}; "
+            "no drain is needed: each slot's next guest gets the larger disk",
+            roles=("ci",),
+        )
     worker = executable("tauceti")
     for name in ("gh", "git", "uvx", "jq", "lake", "claude"):
         path = executable(name)
@@ -392,18 +427,8 @@ def doctor(config=None, *, probe=True):
             "Install this tool in the account's PATH before enabling workers; lake is supplied by elan and claude by Claude Code",
             roles=("workers",),
         )
-    compatible = False
-    protocol = {}
-    if worker:
-        try:
-            result = run([worker, "_fleet-protocol"], check=False)
-            if result.returncode == 0:
-                protocol = json.loads(result.stdout)
-                compatible = isinstance(protocol, dict) and protocol.get("version") == 1
-            if not isinstance(protocol, dict):
-                protocol = {}
-        except (FleetError, ValueError, AttributeError):
-            pass
+    protocol = worker_protocol()
+    compatible = bool(protocol)
     add(
         "worker-runtime",
         "ok" if compatible else "blocked",
@@ -425,6 +450,20 @@ def doctor(config=None, *, probe=True):
             "roadmap-focus", "ok" if supported else "warning",
             "Worker supports live roadmap focus" if supported else "Installed worker ignores the configured roadmap focus",
             "Install a Worker release with roadmap_focus protocol support using a live update", roles=("workers",),
+        )
+    if config.get("roadmap_targets"):
+        from .targets import status as target_list
+
+        listed = target_list(config, [])
+        supported = protocol.get("roadmap_targets") == 1 and protocol.get("targets_inspect") == 1
+        # Either fault stops every worker: the manager loads no definitions with an unknown key, and
+        # a worker exits at startup when its list is missing or unmarked.
+        add(
+            "roadmap-targets", "ok" if supported and "error" not in listed else "blocked",
+            "Installed worker has no target-list support" if not supported
+            else listed.get("error") or f"{listed['items']} items in {len(listed['areas'])} areas at {listed['path']}",
+            "Install a Worker release with roadmap_targets protocol support, or replace the list with targets HOST --file or remove it with targets HOST --clear",
+            roles=("workers",),
         )
     image = data_dir() / "images/prepared.json"
     add(

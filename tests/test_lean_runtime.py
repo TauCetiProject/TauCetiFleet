@@ -6,6 +6,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
+
 from tauceti_fleet import host, lean_pressure, lean_runtime
 from tauceti_fleet.capabilities import GIB
 
@@ -138,8 +140,10 @@ class LeanRuntime(unittest.TestCase):
             ):
                 maximum = host.write_slices(dict(ci_allowed=True, ci_memory_gib=64), caps)
             self.assertGreater(maximum, 100 * GIB)
-            for name in ("tauceti-fleet", "tauceti-fleet-ci", "tauceti-fleet-workers"):
+            for name in ("tauceti", "tauceti-fleet-ci", "tauceti-fleet-workers"):
                 self.assertIn(f"MemoryMax={int(maximum)}\n", (root / (name + ".slice")).read_text())
+            # The ceiling is on the parent, shared with the repair slice beside this one.
+            self.assertNotIn("Memory", (root / "tauceti-fleet.slice").read_text())
             self.assertLess(maximum + GIB, caps["memory_total"])
             self.assertIn("CPUWeight=1000", (root / "tauceti-fleet-ci.slice").read_text())
             self.assertIn("CPUWeight=10", (root / "tauceti-fleet-workers.slice").read_text())
@@ -149,9 +153,11 @@ class LeanRuntime(unittest.TestCase):
             tempfile.TemporaryDirectory() as directory,
             patch.object(host, "units", return_value=Path(directory)),
             patch.object(host, "run"),
+            patch.dict(host.os.environ, PATH="/home/op/.local/bin:/usr/bin"),
         ):
             host.start_workers()
             text = (Path(directory) / "tauceti-fleet-workers.service").read_text()
+            self.assertIn('Environment="PATH=/home/op/.local/bin:/usr/bin"\n', text)
             # Only the supervisor is protected; run_workers keeps workers at 500.
             self.assertIn("OOMScoreAdjust=100", text)
             self.assertEqual(host.WORKER_OOM_SCORE_ADJ, 500)

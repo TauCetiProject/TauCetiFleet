@@ -36,7 +36,7 @@ def read(path, default=None):
         raise FleetError(f"Cannot read {path}: {type(exc).__name__}; preserve it and repair the file") from None
 
 
-def atomic(path, value):
+def atomic(path, value, *, mode=None):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, temporary = tempfile.mkstemp(prefix=".fleet-", dir=path.parent)
@@ -46,6 +46,8 @@ def atomic(path, value):
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
+            if mode is not None:
+                os.fchmod(stream.fileno(), mode)
         os.replace(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)
@@ -92,7 +94,7 @@ def host_config():
                 max_workers=8,
                 ci_vcpus=32,
                 ci_memory_gib=64,
-                ci_disk_gib=100,
+                ci_disk_gib=200,  # capacity.PR_DISK_GIB
                 readiness_ttl=300,
             )
             atomic(path, value)
@@ -107,6 +109,16 @@ def update_host(*, validate=None, **changes):
         value.update(changes)
         if validate is not None:
             validate(value)
+        atomic(path, value)
+        return value
+
+
+def change_host(change):
+    """Replace host.json with `change(current)`, computed and written under its lock."""
+    host_config()
+    path = config_dir() / "host.json"
+    with locked(path.with_suffix(".lock")):
+        value = change(read(path))
         atomic(path, value)
         return value
 

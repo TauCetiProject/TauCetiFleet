@@ -5,6 +5,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
+
 from tauceti_fleet import broker, capabilities, capacity, ci, github, host, store, vm
 
 
@@ -144,6 +146,24 @@ class Capacity(unittest.TestCase):
         self.assertEqual(retire.call_count, 1)
         self.assertEqual(retire.call_args.args[1]["slot"], 0)
 
+    def test_idle_guests_retire_when_their_slot_moves_between_pr_and_infra(self):
+        # Slot 0 became infra and slot 1 became PR; busy guests keep their job.
+        config = dict(store.host_config(), ci_enabled=True, ci_kinds=["pr"], ci_max_jobs=4,
+                      ci_protected_slots={"0": dict(kind="infra", runner_group_id=8)})
+        inventory = []
+        for slot, kinds in enumerate((["pr"], ["infra"], ["pr"], ["infra"])):
+            busy = slot >= 2
+            store.atomic(vm.slot_file({"ci_slot": slot}, "vm.json"),
+                         dict(slot=slot, unit=f"vm-{slot}", directory=str(self.root / str(slot)), runner_id=100 + slot,
+                              started_at=0, phase="ready", busy=busy, ci_kinds=kinds))
+            inventory.append(dict(id=100 + slot, status="online", busy=busy))
+        config["ci_protected_slots"]["3"] = dict(kind="infra", runner_group_id=8)
+        with patch.object(host, "ci_service_state", return_value=(True, "healthy")), \
+                patch.object(vm, "retire") as retire, patch.object(vm, "start", return_value={}):
+            results = [host.CISlot(i).step(config, inventory=inventory, refresh=True, cooling=False) for i in range(4)]
+        self.assertEqual(sorted(call.args[1]["slot"] for call in retire.call_args_list), [0, 1])
+        self.assertEqual([bool(r) for r in results], [False, False, True, True])
+
     def test_live_slot_increase_preserves_the_busy_guest_and_adds_the_second_slot(self):
         config = capacity.settings(store.host_config(), ci="both", maximum=1, vcpus=16, memory_gib=32)
         store.update_host(**dict(config, ci_enabled=True))
@@ -168,6 +188,110 @@ class Capacity(unittest.TestCase):
         self.assertEqual(start.call_count, 1)
         self.assertEqual(start.call_args.args[0]["ci_slot"], 1)
         self.assertEqual(start.call_args.args[0]["ci_memory_gib"], 32)
+
+    def test_live_guest_disk_resize_keeps_the_busy_guest_and_sizes_the_next_one(self):
+        config = capacity.settings(store.host_config(), ci="pr", maximum=2, vcpus=16, memory_gib=32, disk_gib=100)
+        store.update_host(**dict(config, ci_enabled=True))
+        store.atomic(store.data_dir() / "images/prepared.json", {"sha256": "a" * 64})
+        busy = dict(slot=0, unit="vm-0", directory=str(self.root / "guest"), runner_id=100,
+                    started_at=0, phase="ready", busy=True, run_id=42)
+        store.atomic(vm.slot_file(config, "vm.json"), busy)
+        with patch.object(host, "doctor", return_value=dict(readiness=dict(ci="ready"))), patch.object(github, "capacity_policy", return_value=dict(kinds=["pr"])), patch.object(host, "write_slices"), patch.object(host, "resources", return_value={}), patch.object(host, "worker_config"), patch.object(vm, "start", return_value={}) as start, patch.object(host, "install_service") as install, patch.object(vm, "retire") as retire, patch.object(host.native_runner, "prepare_for_ci", return_value=None):
+            result = host.enable(ci="pr", disk_gib=capacity.PR_DISK_GIB)
+            start.assert_not_called()
+            retire.assert_not_called()
+            install.assert_called_once_with(restart=False)
+        self.assertTrue(result["ci_enabled"])
+        self.assertEqual(store.host_config()["ci_disk_gib"], capacity.PR_DISK_GIB)
+        self.assertEqual(capacity.jobs(store.host_config()), 2)
+        self.assertEqual(store.read(vm.slot_file(config, "vm.json")), busy)
+        self.assertEqual(capacity.guest_disk_gib(capacity.for_slot(store.host_config(), 1)), capacity.PR_DISK_GIB)
+        # A different guest RAM shape still needs the drain.
+        with self.assertRaisesRegex(store.FleetError, "Drain"):
+            host.enable(ci="pr", memory_gib=64)
+
+    def test_new_hosts_get_pr_sized_guest_disks_and_doctor_flags_smaller_ones(self):
+        self.assertEqual(store.host_config()["ci_disk_gib"], capacity.PR_DISK_GIB)
+        gib = 1024**3
+
+        def checks(config):
+            with (
+                patch.object(capabilities, "resources", return_value=dict(cpus=88, memory_total=1024 * gib, memory_available=1024 * gib)),
+                patch.object(capabilities, "run", return_value=subprocess.CompletedProcess([], 0, stdout="0")),
+                patch.object(capabilities, "executable", return_value=None),
+                patch.object(capabilities.os, "open", side_effect=PermissionError),
+                patch("tauceti_fleet.native_runner.selected", return_value=False),
+            ):
+                return {c["name"]: c for c in capabilities.doctor(config, probe=False)["checks"]}
+
+        small = checks(capacity.settings(store.host_config(), ci="both", disk_gib=100))["guest-disk"]
+        self.assertEqual(small["status"], "warning")
+        self.assertIn("--ci both --ci-disk-gib 200", small["remedy"])
+        self.assertNotIn("guest-disk", checks(capacity.settings(store.host_config(), ci="pr")))
+        self.assertNotIn("guest-disk", checks(capacity.settings(store.host_config(), ci="staging", disk_gib=64)))
+        reserved = dict(capacity.settings(store.host_config(), ci="both", maximum=2, disk_gib=100), ci_staging_slots=2)
+        self.assertNotIn("guest-disk", checks(reserved))
+        protected = dict(capacity.settings(store.host_config(), ci="both", maximum=1, disk_gib=100),
+                         ci_protected_slots={"0": dict(kind="docs", runner_group_id=9)})
+        self.assertNotIn("guest-disk", checks(protected))
+
+    def test_dropping_pr_from_a_reserved_host_is_live_and_retires_pr_runners_as_they_finish(self):
+        config = capacity.settings(store.host_config(), ci="both", maximum=4, vcpus=16, memory_gib=32)
+        store.update_host(**dict(config, ci_enabled=True, ci_staging_slots=1,
+                                 ci_protected_slots={"3": {"kind": "queue-control", "runner_group_id": 6}}))
+        store.atomic(store.data_dir() / "images/prepared.json", {"sha256": "a" * 64})
+        for slot, busy in ((1, False), (2, True)):
+            store.atomic(vm.slot_file({"ci_slot": slot}, "vm.json"),
+                         dict(slot=slot, unit=f"vm-{slot}", directory=str(self.root / str(slot)), runner_id=100 + slot,
+                              started_at=0, phase="ready", busy=busy, **({"run_id": 7} if busy else {})))
+        with patch.object(host, "doctor", return_value=dict(readiness=dict(ci="ready"))), patch.object(github, "capacity_policy", return_value=dict(kinds=["pr", "staging", "queue-control"])), patch.object(host, "write_slices"), patch.object(host, "resources", return_value={}), patch.object(host, "worker_config"), patch.object(vm, "start", return_value={}) as start, patch.object(host, "install_service"):
+            host.enable(ci="staging")
+        start.assert_not_called()
+        saved = store.host_config()
+        self.assertEqual(saved["ci_kinds"], ["staging"])
+        self.assertEqual([capacity.unused(saved, i) for i in range(4)], [False, True, True, False])
+        inventory = [dict(id=101, status="online", busy=False), dict(id=102, status="online", busy=True)]
+        with patch.object(host, "ci_service_state", return_value=(True, "healthy")), patch.object(vm, "retire") as retire, patch.object(vm, "start", return_value={}) as start:
+            self.assertFalse(host.CISlot(1).step(saved, inventory=inventory, refresh=True, cooling=False))
+            self.assertTrue(host.CISlot(2).step(saved, inventory=inventory, refresh=True, cooling=False)["busy"])
+            host.CISlot(3).step(saved, inventory=inventory, refresh=True, cooling=False)
+        self.assertEqual([c.args[1]["slot"] for c in retire.call_args_list], [1])
+        self.assertEqual([c.args[0]["ci_kinds"] for c in start.call_args_list], [["queue-control"]])
+
+    def test_ci_is_prepared_and_enabled_live_on_a_host_running_workers(self):
+        store.update_host(workers_enabled=True, ci_broker_url=broker.DEFAULT_URL, runner_group_id=3)
+        store.atomic(store.data_dir() / "images/prepared.json", {"sha256": "a" * 64})
+        with patch("tauceti_fleet.update.latest_worker_revision", return_value="b" * 40), \
+                patch("tauceti_fleet.update.stage_worker", return_value=self.root / "venv"), \
+                patch("tauceti_fleet.update.symlink"), patch.object(vm, "prepare_image", return_value={"sha256": "a" * 64}), \
+                patch.object(host.native_runner, "prepare_for_ci", return_value=None), patch.object(vm, "smoke", return_value={}):
+            self.assertEqual(host.prepare()["worker_revision"], "b" * 40)
+        store.update_host(ci_max_jobs=1, ci_protected_slots={"0": dict(kind="docs", runner_group_id=9)})
+        policy = dict(kinds=["staging", "docs"], groups={"docs": 9})
+        with patch.object(host, "doctor", return_value=dict(readiness=dict(ci="ready", workers="ready"))), \
+                patch.object(github, "capacity_policy", return_value=policy), patch.object(host, "write_slices"), \
+                patch.object(host, "resources", return_value={}), patch.object(host, "worker_config"), \
+                patch.object(vm, "start", return_value={}) as start, patch.object(host, "install_service"):
+            result = host.enable(ci="staging", maximum=1)
+        self.assertTrue(result["ci_enabled"])
+        self.assertTrue(result["workers_enabled"])
+        self.assertEqual([c.args[0]["ci_slot"] for c in start.call_args_list], [0])
+        self.assertEqual(capacity.for_slot(store.host_config(), 0)["ci_kinds"], ["docs"])
+
+    def test_preparation_guests_wait_for_room_under_the_shared_ceiling(self):
+        with patch.object(vm, "start_memory_available", return_value=4 * 1024**3):
+            with self.assertRaisesRegex(store.FleetError, "Retry"):
+                vm.require_helper_memory()
+        for available in (None, 8 * 1024**3):
+            with patch.object(vm, "start_memory_available", return_value=available):
+                vm.require_helper_memory()
+
+    def test_changing_ci_classes_still_needs_a_drain_once_ci_runs(self):
+        store.update_host(workers_enabled=True, ci_enabled=True, ci_kinds=["staging"], ci_max_jobs=2)
+        with self.assertRaisesRegex(store.FleetError, "Drain"):
+            host.enable(ci="pr")
+        with self.assertRaisesRegex(store.FleetError, "Drain"):
+            host.prepare()
 
     def test_live_enable_keeps_the_existing_controller_running(self):
         with patch.object(host, "units", return_value=self.root), patch.object(host, "run") as run:
