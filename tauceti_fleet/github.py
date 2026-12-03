@@ -97,7 +97,7 @@ def runner_policy(config):
         token_file=config.get("ci_token_file") or config.get("github_token_file"),
     )
     if kinds := config.get("ci_kinds"):
-        if kinds in (["roadmap"], ["control"], ["queue-control"], ["pr-status"]):
+        if kinds in (["roadmap"], ["control"], ["queue-control"], ["pr-status"], ["docs"], ["nightly"]):
             return protected_policy(config, data)
     required = "TauCetiProject/TauCeti/.github/workflows/pr-build.yml@refs/heads/main"
     allowed = {required, "TauCetiProject/TauCeti/.github/workflows/nightly-verify.yml@refs/heads/main",
@@ -126,8 +126,8 @@ def trusted_entries(entries, workflows):
 def protected_policy(config, data):
     """Isolate disposable protected VMs from TauCeti without per-pin policy edits."""
     kind = config["ci_kinds"][0]
-    if kind == "infra":
-        raise FleetError("Infra runners register only through the CI broker")
+    if kind in ("infra", "docs", "nightly"):
+        raise FleetError(kind.capitalize() + " runners register only through the CI broker")
     expected = {"roadmap": "TauCetiRoadmap", "control": "TauCetiControl", "queue-control": "TauCetiQueueControl", "pr-status": "TauCetiPRStatus"}[kind]
     if data.get("name") != expected or data.get("visibility") != "selected":
         raise FleetError("Protected runners require a selected-repository " + expected + " group")
@@ -165,8 +165,10 @@ def jit_config(config, name):
 
             broker_slot_group(config.get("ci_slot", 0), dict(kind=config["ci_kinds"][0],
                               runner_group_id=config["ci_slot_runner_group_id"]), broker_request(config, "/v1/groups"))
-        value = broker_request(config, "/v1/runners", method="POST",
-                               data=dict(name=name, slot=config.get("ci_slot", 0), kinds=kinds(config)))
+        data = dict(name=name, slot=config.get("ci_slot", 0), kinds=kinds(config))
+        if config.get("ci_priority_only"):
+            data["priority_only"] = True
+        value = broker_request(config, "/v1/runners", method="POST", data=data)
         return value["runner_id"], value["encoded_jit_config"]
     group = runner_policy(config)
     data = request(
@@ -189,10 +191,14 @@ def runner_labels(config, name):
     labels = ["self-hosted", "linux", "x64", "fleet-" + config["machine_id"],
               "fleet-instance-" + name.rsplit("-", 1)[-1]]
     allowed = kinds(config)
+    # The broker's labels: every PR runner also offers the priority class, a priority-only
+    # runner nothing else (ci_pool.PRIORITY_CLASS).
+    if config.get("ci_priority_only"):
+        return labels + ["tauceti-fleet-pr-priority"]
     # Legacy staging workflows match this label. PR-only runners never carry it.
     if "staging" in allowed:
         labels.append("tauceti-fleet")
-    return labels + ["tauceti-fleet-" + kind for kind in allowed]
+    return labels + ["tauceti-fleet-" + kind for kind in allowed] + (["tauceti-fleet-pr-priority"] if "pr" in allowed else [])
 
 
 def capacity_policy(config):

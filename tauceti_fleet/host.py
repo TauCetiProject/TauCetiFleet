@@ -7,6 +7,7 @@ import re
 import signal
 import socket
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -18,7 +19,9 @@ from . import (
     ci_overview,
     ci_pool,
     ci_priority,
+    ci_tree,
     claude_credentials,
+    drive_io,
     focus,
     github,
     lean_pressure,
@@ -51,6 +54,12 @@ RUNNING_RELEASE = str(Path(__file__).resolve().parent.parent)
 # Lifetime of an admission decision. Workers reject a policy expiring more than 30 s ahead
 # (tauceti_worker/fleet_capacity.py), so this stays below that.
 ADMISSION_TTL = 25
+# A pass can outlast ADMISSION_TTL: on 28 Nov 2026 reading 60 MB worker status files made each pass
+# about 86 s, so workers waited on an expired heartbeat 70% of the time. A thread renews the standing
+# decision this often while a pass runs, for at most ADMISSION_HOLD seconds after the pass that made
+# it, so a stalled pass still withdraws admission.
+ADMISSION_RENEW_INTERVAL = 5
+ADMISSION_HOLD = 180
 
 
 def command():
@@ -109,6 +118,21 @@ def install_pressure_service():
     run(["systemctl", "--user", "try-restart", "tauceti-fleet-pressure.service"])
 
 
+# Host settings that only CI guests read. While CI is disabled and no guest or
+# registration is outstanding, changing them cannot affect running work.
+CI_SETTINGS = frozenset({"ci_allowed", "ci_broker_url", "runner_group_id", "ci_vcpus", "ci_memory_gib",
+                         "ci_disk_gib", "ci_max_jobs", "ci_kinds"})
+
+
+def ci_role_idle(config):
+    """CI is disabled and no CI guest or runner registration is outstanding.
+
+    Workers may be running. Enrolling, preparing the CI image and enabling CI on
+    such a host retire nothing, so they need no drain of the worker role.
+    """
+    return not config["ci_enabled"] and not vm.outstanding()
+
+
 def configure(payload):
     allowed = {
         "profile",
@@ -157,6 +181,10 @@ def configure(payload):
     worker_fields(dict(current, **updates))
     # Worker definition settings apply between rounds, like `workers`; the rest need a drain.
     live = {"max_open_prs", "author_model", "author_effort", "github_state_url"}
+    if ci_role_idle(current):
+        # No CI guest exists to retire, so CI enrollment and shape settings change
+        # live while workers run; worker settings still wait for a drain.
+        live |= CI_SETTINGS
     if current["ci_enabled"] or current["workers_enabled"] or vm.outstanding():
         if any(current.get(k) != v for k, v in updates.items() if k not in live):
             raise FleetError("Drain active roles before changing host profile or resource configuration")
@@ -193,10 +221,12 @@ def configure(payload):
         value = update_host(ci_enabled=False)
     if value["workers_enabled"]:
         worker_config(value)
-    # Inactive installation never adopts or starts the existing worker fleet.
+    # Inactive installation never adopts or starts the existing worker fleet. An
+    # active host keeps its controller: a restart would pause admissions, and the
+    # controller rereads host.json each loop. Releases change through `update`.
     service_error = None
     try:
-        install_service()
+        install_service(restart=not (value["workers_enabled"] or value["ci_enabled"]))
     except FleetError as exc:
         service_error = str(exc)
     return dict(
@@ -212,7 +242,9 @@ def configure(payload):
 
 def prepare(config=None):
     config = config or host_config()
-    if config["ci_enabled"] or config["workers_enabled"] or vm.outstanding():
+    # Running workers keep their runtime; the staged Worker applies at their next
+    # start, as in a live update. Only a CI guest has to be gone.
+    if not ci_role_idle(config):
         raise FleetError("Drain this host and wait for its CI guest to exit before preparing runtimes")
     from .update import latest_worker_revision, stage_worker, symlink
     with locked(state_dir() / "worker-runtime-upgrade.lock"):
@@ -443,7 +475,7 @@ def pace_curve(spec):
     return True
 
 
-def worker_fields(config):
+def worker_fields(config, shared_attempts=True):
     """Keys shared by every worker definition; unset profile keys give API-billed Claude workers.
 
     Rejects what the worker's own parser rejects: one invalid definition stops
@@ -479,12 +511,8 @@ def worker_fields(config):
     for key in ("author_model", "author_effort", "github_state_url", "github_state_token_file", "roadmap_targets", "sandbox", "pace"):
         if config.get(key):
             fields[key] = config[key]
-    if config.get("worker_env"):
-        fields["env"] = dict(sorted(config["worker_env"].items()))
-    if fleet_env := {**claude_credentials.worker_env(config), **attention.worker_env(config)}:
-        fields["env"] = dict(fields.get("env", {}), **fleet_env)
-        if sum(len(k) + len(v) + 2 for k, v in fields["env"].items()) > 16 * 1024:
-            raise FleetError("worker_env and the Claude credential paths Fleet adds to it exceed 16 KB; shorten worker_env")
+    if env := definition_env(config, shared_attempts):
+        fields["env"] = dict(sorted(env.items()))
     if config.get(claude_credentials.USAGE):
         # Nothing else on the host uses the stored usage login, so the workers may renew it.
         fields["auto_refresh"] = True
@@ -535,6 +563,47 @@ def worker_config(config):
         return _worker_config(config)
 
 
+SHARED_ATTEMPTS_ENV = "TAUCETI_SHARED_ATTEMPTS_DIR"
+
+
+def shared_attempts_ready(prior):
+    """Whether adding the shared attempt default to the definitions interrupts no round."""
+    import tomllib
+
+    try:
+        specs = tomllib.loads(prior.read_text(encoding="utf-8")).get("workers", [])
+    except FileNotFoundError:
+        specs = []
+    except (OSError, ValueError):
+        return False
+    if any(SHARED_ATTEMPTS_ENV in (s.get("env") or {}) for s in specs):
+        return True
+    # A manager without graceful restarts stops a worker's round as soon as its definition changes.
+    running = running_manager_supports("graceful_restart")
+    if running is not None:
+        return running
+    # Workers that outlived their manager meet the installed runtime's manager next.
+    if not any(w.get("alive") for w in worker_statuses()):
+        return True
+    try:
+        return installed_worker_supports("graceful_restart")
+    except (FleetError, OSError, ValueError, AttributeError):
+        return False
+
+
+def definition_env(config, shared_attempts=True):
+    """The env table of each worker definition: worker_env with the variables Fleet adds to it."""
+    env = dict(config.get("worker_env") or {})
+    if shared_attempts and SHARED_ATTEMPTS_ENV not in env:
+        env[SHARED_ATTEMPTS_ENV] = str(state_dir() / "worker-attempts")
+    env.update(claude_credentials.worker_env(config))
+    env.update(attention.worker_env(config))
+    # The worker refuses to load a definition whose env table is larger than this.
+    if sum(len(k) + len(v) + 2 for k, v in env.items()) > 16 * 1024:
+        raise FleetError("worker_env and the variables Fleet adds to it exceed 16 KB; shorten worker_env")
+    return env
+
+
 # TauCetiWorker's unrestricted stages, without roadmap authoring: `progress` stays, since its globally
 # paced TauCetiRoadmap reports are not new mathematics. The overlap stages are left out:
 # overlap-fix opens repair PRs, and either one keeps a round off the worker's both-forge discovery.
@@ -545,14 +614,20 @@ def _worker_config(config):
     if config.get("roadmap_targets"):
         targets.require_support()
     # Existing worker definitions and the operator's manager are never rewritten.
-    fields = worker_fields(config)
+    import tomllib
+
+    prior = config_dir() / "workers.toml"
+    # An install's workers act as one account, so they share one repair attempt budget per PR. It
+    # lives in each definition, not the manager's environment, so the changed spec replaces workers
+    # that outlive a manager restart. worker_env overrides it; an empty value turns sharing off.
+    shared = SHARED_ATTEMPTS_ENV not in (config.get("worker_env") or {}) and shared_attempts_ready(prior)
+    fields = worker_fields(config, shared)
+    if shared:
+        Path(fields["env"][SHARED_ATTEMPTS_ENV]).mkdir(parents=True, exist_ok=True, mode=0o700)
     lines = ["version = 1"]
     ids = []
     # Keep existing definitions when reducing admissions: removing a definition
     # makes the manager terminate its worker, including an admitted paid session.
-    import tomllib
-
-    prior = config_dir() / "workers.toml"
     preserve = config["workers_enabled"] or any(w.get("alive") for w in worker_statuses())
     old_count = len(tomllib.loads(prior.read_text(encoding="utf-8")).get("workers", [])) if preserve and prior.exists() else 0
     count = max(1, config["max_workers"], old_count)
@@ -795,10 +870,12 @@ def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None,
         # The controller reads the slot count every iteration and admits added
         # slots independently. Existing guests need neither retirement nor a
         # controller restart when their shape and labels remain unchanged.
+        # Each guest creates its own disk when it starts, so a new disk size
+        # reaches every slot as its current one-job guest retires.
         growing = (
             capacity.jobs(proposed) >= capacity.jobs(config)
             and capacity.kinds(proposed) == capacity.kinds(config)
-            and all(proposed.get(k) == config.get(k) for k in ("ci_vcpus", "ci_memory_gib", "ci_disk_gib"))
+            and all(proposed.get(k) == config.get(k) for k in ("ci_vcpus", "ci_memory_gib"))
         )
         # Dropping PR from a host with a staging reservation is live too: the
         # reserved and protected guests keep their shape and labels, and the
@@ -808,7 +885,9 @@ def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None,
             and capacity.staging_slots(config) > 0 and capacity.jobs(proposed) == capacity.jobs(config)
             and all(proposed.get(k) == config.get(k) for k in ("ci_vcpus", "ci_memory_gib", "ci_disk_gib"))
         )
-        if changed and not (growing or narrowing) and (config["ci_enabled"] or config["workers_enabled"] or vm.outstanding()):
+        # Running workers need no drain: write_slices refuses a CI budget that
+        # leaves them too little memory, and no CI guest exists to retire.
+        if changed and not (growing or narrowing) and not ci_role_idle(config):
             raise FleetError("Drain this host and wait for every CI slot to retire before changing its CI classes or capacity")
         config = proposed
     result = doctor(config)
@@ -955,14 +1034,25 @@ def set_worker_maximum(maximum, *, lease_seconds=None, validate=None):
     return dict(max_workers=maximum, detail="Admission ceiling; already admitted sessions finish")
 
 
-def require_worker_support(feature, description):
-    binary = executable("tauceti")
-    if not binary or json.loads(run([binary, "_fleet-protocol"]).stdout).get(feature) != 1:
-        raise FleetError(f"Install a Worker release supporting {description} before enabling it")
+def running_manager_supports(feature):
+    """True or False from the running worker manager's ping; None when no manager is running.
+    A manager that cannot be asked counts as unsupporting."""
     path = state_dir() / "worker-runtime/manager.sock"
     if not path.exists():
-        return  # A future manager will use the installed, supporting runtime.
-    if manager_ping().get(feature) == 1:
+        return None
+    return manager_ping().get(feature) == 1
+
+
+def installed_worker_supports(feature):
+    binary = executable("tauceti")
+    return bool(binary) and json.loads(run([binary, "_fleet-protocol"]).stdout).get(feature) == 1
+
+
+def require_worker_support(feature, description):
+    if not installed_worker_supports(feature):
+        raise FleetError(f"Install a Worker release supporting {description} before enabling it")
+    # With no manager running, a future manager will use the installed, supporting runtime.
+    if running_manager_supports(feature) is not False:
         return
     raise FleetError(f"The running worker manager does not support {description}; hand over the manager to the installed runtime without stopping worker scopes")
 
@@ -1121,6 +1211,7 @@ def set_worker_policy(payload):
         # the counts since. Recheck under the host.json lock, against this command's own changes.
         config = {**config, **changes}
         _preferences_within_maintenance(config)
+        worker_fields(config)
         if forgejo_checked and config.get("forgejo_workers", 0) > config["max_workers"]:
             raise FleetError("Forgejo worker count exceeds the worker maximum; lower --forgejo-workers with --max")
         if tending_checked:
@@ -1129,7 +1220,6 @@ def set_worker_policy(payload):
     # The maximum is written first, already checked against the policy changes that follow it.
     result = set_worker_maximum(maximum, validate=validate) if maximum is not None else {}
     if changes:
-        worker_fields(dict(host_config(), **changes))
         config = update_host(validate=validate, **changes)
         worker_config(config)
         result.update(changes, detail="Worker policy changes between rounds; active work continues")
@@ -1167,6 +1257,25 @@ def _both_forge_within_maximum(config):
 
 # Worker states that hold no work in progress.
 IDLE_STATES = {"idle", "waiting-capacity", "waiting-budget", "waiting-quota", "backoff", "stopped", "exited"}
+
+def ci_memory_relief(config):
+    """Whether ordinary CI compilers may use staging's one-file RAM margin on this host.
+
+    The pressure publisher applies it only to a guest whose compilers have waited for a
+    start continuously for a while, and suspends it while a worker compiler has waited
+    too long (lean_host.Publisher.step). It needs no worker pause: under nightly load
+    worker admission flaps between 0 and the ceiling every few minutes and about 20 rounds
+    stay in flight, so the earlier rule (paused for RAM and no round running) never held
+    (tauchonki, 2 Dec 2026: 35 nightly compilers waited against 12 running). Running
+    rounds lose nothing: their compilers wait at the two-file margin, a launched API
+    session continues whatever worker admission says, and if already running compilers
+    grow together past the shared ceiling the OOM killer takes CI first (native guests run
+    with OOMScoreAdjust=1000, workers with 100), the risk staging already takes. The
+    worker slice's memory.high already leaves CI one worst-case file
+    (worker_cache_headroom). Hosts without workers keep the normal margin.
+    """
+    return bool(config["workers_enabled"])
+
 
 def worker_statuses():
     values = []
@@ -1284,7 +1393,7 @@ def collect_ci_results(config):
                     continue
             started, completed = timestamp(job["started_at"]), timestamp(job["completed_at"])
             created = timestamp(job.get("created_at"))
-            kind = "pr" if value.get("ci_kinds") in (["roadmap"], ["control"], ["queue-control"], ["pr-status"]) else "staging"
+            kind = "pr" if value.get("ci_kinds") in (["roadmap"], ["control"], ["queue-control"], ["pr-status"], ["docs"], ["nightly"]) else "staging"
             if "pr" in value.get("ci_kinds", ["staging"]) and value.get("host_health") != "fault":
                 run = github.ci_read(config, f"repos/TauCetiProject/TauCeti/actions/runs/{value['run_id']}")
                 # The immutable receipt supplies the run ID, GitHub supplies its
@@ -1343,29 +1452,64 @@ def collect_ci_results(config):
     atomic(path, remaining)
 
 
+# After a memory pause, admission returns in RAMP_STEPS increments RAMP_INTERVAL seconds apart.
+# Restoring every worker at once started dozens of rounds whose surveys alone took the
+# headroom back below the reserve; they then stopped before inference and admission
+# paused again (tauchonki, 27 Nov 2026: 60 workers cycling every two to three minutes).
+RAMP_STEPS = 6
+RAMP_INTERVAL = 30
+
+
 class Scaler:
-    def __init__(self):
+    def __init__(self, previous=None):
         self.target = 0
         self.decision = {}
+        self.next_increase_at = None
+        # A restart or live handover resumes a memory recovery the previous controller left.
+        # Its last decision is the only record; a paused one with a memory reason, or a ramp.
+        decision = (previous or {}).get("worker_admission") or {}
+        self.ramping = decision.get("state") == "ramping" or (
+            decision.get("state") == "paused" and bool((previous or {}).get("memory_pressure"))
+        )
 
-    def _result(self, state, reason):
+    def _result(self, state, reason, next_increase_at=None, next_worker_limit=None):
         self.decision = dict(
             state=state,
             reason=reason,
             policy="opportunistic",
             cpu_idle_required=0,
-            next_increase_at=None,
-            next_worker_limit=None,
+            next_increase_at=next_increase_at,
+            next_worker_limit=next_worker_limit,
         )
         return self.target, reason
 
-    def step(self, *, now, enabled, ci_busy, available, reserve, idle, maximum, pause_reason=None):
+    def step(self, *, now, enabled, ci_busy, available, reserve, idle, maximum, pause_reason=None, memory_pause=False):
         if not enabled or available < reserve:
             self.target = 0
+            if memory_pause or (enabled and available < reserve):
+                self.ramping = True
             reason = pause_reason or (
                 "workers disabled or host draining" if not enabled else "host memory headroom below reserve"
             )
             return self._result("paused", reason)
+        if self.ramping and not maximum:
+            # Another policy closed admission; keep the pending memory recovery.
+            self.target = 0
+            return self._result("paused", pause_reason or "configured worker ceiling is zero")
+        if self.ramping:
+            increment = max(1, -(-maximum // RAMP_STEPS))
+            if self.target == 0 or now >= self.next_increase_at:
+                self.target = min(maximum, self.target + increment)
+                self.next_increase_at = now + RAMP_INTERVAL
+            self.target = min(self.target, maximum)
+            if self.target < maximum:
+                return self._result(
+                    "ramping",
+                    f"resuming after a memory pause: {self.target} of {maximum} workers allowed",
+                    self.next_increase_at,
+                    min(maximum, self.target + increment),
+                )
+        self.ramping = False
         # CPU scheduling gives CI first claim on contested resources. Idle CPU
         # and reclaim waits must not cap mostly network-bound inference sessions.
         self.target = maximum
@@ -1377,6 +1521,90 @@ class Scaler:
         )
 
 
+# How long the controller keeps AI workers admitted while the CI runner list is unavailable.
+# On 3 Dec 2026 the CI broker returned HTTP 503 in three bursts of one to two minutes, and every
+# pass that failed to fetch the list paused all AI workers on tauchonki and chungus5. The host
+# configuration key ci_inventory_grace_seconds overrides it; 0 restores failing closed at once.
+INVENTORY_GRACE_SECONDS = 900
+# Retry an unavailable runner list after this long, not on every pass: the broker limits each
+# host to about one request per ten seconds per active slot.
+INVENTORY_RETRY_SECONDS = 10
+
+
+class InventoryGrace:
+    """Keeps the last good AI worker admission while only the CI runner list is unavailable.
+
+    The runner list feeds CI slot planning, never AI worker capacity: worker admission reads local
+    memory, cgroup and schedule state on every pass. While the list is stale the controller starts
+    no CI guest and retires none on inventory evidence, counts every live CI guest as busy (the
+    larger memory reserve and lower worker memory.high), and admits at most the workers the last
+    pass with a fresh list admitted. Past the grace, or with no earlier good pass, the failure stops
+    the pass as before: workers pause with "controller error; run doctor".
+    """
+
+    def __init__(self):
+        self.failing_since = None
+        self.error = None
+        # Whether the runner list has been fetched since CI last needed none, and the workers the
+        # last published pass with that fresh list admitted. Grace needs both.
+        self.good = False
+        self.held = None
+
+    @staticmethod
+    def seconds(config):
+        value = config.get("ci_inventory_grace_seconds", INVENTORY_GRACE_SECONDS)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+            return INVENTORY_GRACE_SECONDS
+        return value
+
+    @property
+    def stale(self):
+        return self.failing_since is not None
+
+    def deadline(self, config):
+        """Wall-clock end of the grace while the list is stale, else None."""
+        return self.failing_since + self.seconds(config) if self.stale else None
+
+    def failed(self, config, exc, now):
+        """Record a failed fetch; raise once workers can no longer be held."""
+        if self.failing_since is None:
+            self.failing_since = now
+            event("ci_inventory_unavailable", reason=str(exc)[:200], held_workers=self.held,
+                  grace_seconds=self.seconds(config))
+        self.error = str(exc)[:200]
+        self.check(config, now)
+
+    def check(self, config, now):
+        """While stale, raise the last failure once the grace has ended or if nothing is held."""
+        if self.stale and (not self.good or self.held is None or now >= self.deadline(config)):
+            raise FleetError(self.error)
+
+    def recovered(self, now):
+        if self.failing_since is not None:
+            event("ci_inventory_recovered", unavailable_seconds=round(now - self.failing_since))
+        self.failing_since = self.error = None
+        self.good = True
+
+    def unneeded(self):
+        """CI needs no runner list: forget the failure, and what a list once showed."""
+        self.failing_since = self.error = self.held = None
+        self.good = False
+
+    def limit(self, target):
+        return min(target, self.held) if self.stale else target
+
+    def settle(self, target):
+        """Remember a published admission; only a pass with a fresh runner list sets what is held."""
+        if self.good and not self.stale:
+            self.held = target
+
+    def status(self, config):
+        if not self.stale:
+            return None
+        return dict(error=self.error, failing_since=self.failing_since,
+                    grace_until=self.deadline(config), held_workers=self.held)
+
+
 class CISlot:
     """Independent guest lifecycle; all slots share the machine's admission limit."""
 
@@ -1386,6 +1614,7 @@ class CISlot:
         self.buffer = b""
         self.next_vm = 0
         self.next_cleanup = 0
+        self.priority_retired_at = 0
 
     def close(self):
         if self.client:
@@ -1393,7 +1622,8 @@ class CISlot:
         self.client = None
         self.buffer = b""
 
-    def step(self, config, *, inventory, refresh, cooling, admitted=None, reservations=None, recovery=None, priority=False):
+    def step(self, config, *, inventory, refresh, cooling, admitted=None, reservations=None, recovery=None, priority=False,
+             priority_only=False):
         config = dict(capacity.for_slot(config, self.index),
                       # An unused slot still recreates a retired identity a queued job targets.
                       ci_enabled=config["ci_enabled"] and (recovery is not None or not capacity.unused(config, self.index))
@@ -1479,17 +1709,25 @@ class CISlot:
             if (value and value.get("phase") != "cleanup" and not value.get("busy")
                     and (not config["ci_enabled"] or cooling or value.get("withdrawing_at")
                          or native_runner.idle_expired(value, own)
+                         or ci_pool.priority_surplus(value, own, time.time())
                          # infra-slots --pr-slots moves slots between PR and infra.
                          or (value.get("ci_kinds") == ["infra"]) != (config["ci_kinds"] == ["infra"])
                          or (not value.get("ci_bootstrap_waiting")
                              and time.time() - max(value["started_at"], value.get("ci_bootstrap_ready_at", 0)) > 180
                              and own.get("status") != "online"))
                     and (config.get("ci_idle_pool") or time.time() - value["started_at"] >= 60)):
-                if config.get("ci_idle_pool"):
+                surplus = ci_pool.priority_surplus(value, own, time.time())
+                if surplus:
+                    # Native retirement may finish its cleanup later; the slot's next guest
+                    # is ordinary either way.
+                    self.priority_retired_at = time.time()
+                    value["routing_labels"] = ci_pool.labels(value, own)
+                    retired = vm.retire_idle(config, value)
+                elif config.get("ci_idle_pool"):
                     value["routing_labels"] = ci_pool.labels(value, own)
                     retired = (ci_pool.idle_ready(value, own, reservations)
                                and vm.retire_idle(config, value))
-                elif native_runner.is_native(value):
+                elif native_runner.is_native(value) or value.get("ci_priority_only"):
                     # GitHub rejects deregistration if a job won the idle race.
                     value["routing_labels"] = ci_pool.labels(value, own)
                     retired = vm.retire_idle(config, value)
@@ -1501,6 +1739,8 @@ class CISlot:
                     self.close()
                     self.next_vm = time.time() + 5
         if config["ci_enabled"] and not cooling and not value and time.time() >= self.next_vm:
+            if not recovery and priority_only and time.time() - self.priority_retired_at >= ci_pool.PRIORITY_RETRY_SECONDS:
+                config = dict(config, ci_priority_only=True)
             value = vm.start(dict(config, ci_recover_instance=recovery["instance"],
                                   ci_kinds=recovery["ci_kinds"]) if recovery else config)
             self.next_vm = time.time() + (60 if value else 5)
@@ -1518,16 +1758,17 @@ def admission_lock():
     return locked(state_dir() / "admission.lock")
 
 
-def renew_admission(published):
-    """Extend the previous pass's admission decision while it still stands.
+def renew_admission(published, *, hold_until=None, until=None):
+    """Extend the previous pass's admission decision while it still stands; return the renewal.
 
-    One pass (GitHub inventory, CI slots, cgroup reads) can outlast the sleep on a loaded host, so
-    renewing before the pass makes the TTL bound one pass rather than pass plus sleep. A newer write
-    (drain, pause, error) or a withdrawal the configuration, lease or schedule already shows keeps
-    the decision from renewing; the pass itself recomputes everything else.
+    A newer write (drain, pause, error, the next pass) or a withdrawal the configuration, lease or
+    schedule already shows keeps the decision from renewing; the pass itself recomputes everything
+    else. Every write of admission.json holds admission_lock, so a renewal never lands on top of one.
+    `hold_until` is a time.monotonic() deadline, checked last, after any wait for the lock. `until`
+    is a wall-clock deadline the renewed decision may not outlive (InventoryGrace.deadline).
     """
     if not published or not published["workers"]:
-        return
+        return None
     path = state_dir() / "admission.json"
     try:
         with admission_lock():
@@ -1535,19 +1776,83 @@ def renew_admission(published):
             if (
                 not config.get("workers_enabled")
                 or len(published["workers"]) > (config.get("max_workers") or 0)
-                or read(path) != published
+                or not same_decision(read(path), published)
             ):
                 return
             lease = read(state_dir() / "worker-admission-lease.json")
             if lease is not None and time.time() >= lease.get("expires_at", 0):
-                return
+                return None
             from . import schedule
 
             if schedule.state(config).get("reason"):
-                return
-            atomic(path, dict(published, expires_at=time.time() + ADMISSION_TTL))
+                return None
+            if hold_until is not None and time.monotonic() > hold_until:
+                return None
+            if until is not None and time.time() >= until:
+                return None
+            renewed = dict(published, expires_at=min(time.time() + ADMISSION_TTL, until or float("inf")))
+            atomic(path, renewed)
+            return renewed
     except (FleetError, OSError, ValueError, KeyError, TypeError):
-        return  # The pass that follows reports the same failure and publishes its own policy.
+        return None  # The pass that follows reports the same failure and publishes its own policy.
+
+
+def same_decision(current, published):
+    """Whether admission.json still holds `published`, unexpired, whoever last renewed its expiry.
+
+    A live update's handover (update.extend_admission) renews the expiry of the standing decision
+    too; that must not stop this controller's own heartbeat. Any other change is a newer decision.
+    """
+    if not isinstance(current, dict) or current.get("expires_at", 0) <= time.time():
+        return False
+    return {k: v for k, v in current.items() if k != "expires_at"} == {
+        k: v for k, v in published.items() if k != "expires_at"
+    }
+
+
+class AdmissionHeartbeat:
+    """Renews the last published admission decision every ADMISSION_RENEW_INTERVAL seconds."""
+
+    def __init__(self):
+        self.guard = threading.Lock()
+        self.value = None
+        self.decided = 0
+        self.until = None
+        self.stopping = threading.Event()
+        self.thread = None
+
+    def publish(self, value, *, until=None):
+        with self.guard:
+            self.value, self.decided, self.until = value, time.monotonic(), until
+
+    def withdraw(self):
+        with self.guard:
+            self.value = None
+
+    def beat(self):
+        with self.guard:
+            value, decided, until = self.value, self.decided, self.until
+        if value is None:
+            return
+        renewed = renew_admission(value, hold_until=decided + ADMISSION_HOLD, until=until)
+        if renewed is not None:
+            with self.guard:
+                if self.value is value:
+                    self.value = renewed
+
+    def start(self):
+        def run():
+            while not self.stopping.wait(ADMISSION_RENEW_INTERVAL):
+                self.beat()
+
+        self.thread = threading.Thread(target=run, name="admission-heartbeat", daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.withdraw()
+        self.stopping.set()
+        if self.thread is not None:
+            self.thread.join()
 
 
 def daemon():
@@ -1570,12 +1875,14 @@ def daemon():
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
         signal.signal(signal.SIGHUP, reload_release)
-        scaler = Scaler()
+        scaler = Scaler(read(state_dir() / "status.json", {}))
         previous = cpu_sample()
         slots = {}
         last_github = 0
         inventory = []
+        grace = InventoryGrace()
         reservations = None
+        priority_reservations = None
         pool_error = None
         error = None
         ids = []
@@ -1584,12 +1891,15 @@ def daemon():
         last_attention = 0
         memory_paused = False
         export = StatusExport()
+        drives = drive_io.DriveIO()
+        last_tree = 0
+        tree_state = None
         previous_tasks = None
-        published = None
+        heartbeat = AdmissionHeartbeat()
+        heartbeat.start()
         while not stopping:
-            renew_admission(published)
+            heartbeat.beat()
             config = host_config()
-            published = None
             try:
                 capacity.controller_config(config)
                 caps = resources()
@@ -1599,14 +1909,36 @@ def daemon():
                 if time.time() - last_attention >= 60:
                     attention.prepare(config)
                     last_attention = time.time()
+                if time.time() - last_tree >= 60:
+                    last_tree = time.time()
+                    try:
+                        # The shared tree is an optimisation: its faults never stop the loop.
+                        reason = ci_tree.tick(config)
+                        tree_state = dict(ci_tree.status(), enabled=ci_tree.enabled(config), slots=ci_tree.slots(config),
+                                          waiting=reason)
+                    except Exception as exc:
+                        tree_state = dict(enabled=ci_tree.enabled(config), error=f"{type(exc).__name__}: {exc}"[:200])
                 current = cpu_sample()
                 idle = (current[1] - previous[1]) / max(1, current[0] - previous[0])
                 previous = current
                 indexes = sorted(set(range(capacity.jobs(config))) | set(vm.slots_in_use()))
-                refresh = (config["ci_enabled"] or vm.outstanding()) and time.time() - last_github >= 30
+                needed = config["ci_enabled"] or vm.outstanding()
+                refresh = needed and time.time() - last_github >= 30
+                if not needed:
+                    grace.unneeded()
                 if refresh:
-                    inventory = github.runners(config)
-                    last_github = time.time()
+                    try:
+                        inventory = github.runners(config)
+                    except (FleetError, OSError, ValueError, KeyError) as exc:
+                        # Raises past the grace; otherwise the pass goes on with the old list, as stale.
+                        grace.failed(config, exc, time.time())
+                        last_github = time.time() - 30 + INVENTORY_RETRY_SECONDS
+                    else:
+                        grace.recovered(time.time())
+                        last_github = time.time()
+                else:
+                    grace.check(config, time.time())
+                if refresh and not grace.stale:
                     if config.get("ci_idle_pool"):
                         try:
                             reservations = ci_pool.reservations(config)
@@ -1615,19 +1947,38 @@ def daemon():
                             reservations = None
                             pool_error = str(exc)[:200]
                             event("ci_pool_observation_unavailable", reason=str(exc)[:200])
+                        priority_reservations = reservations
+                    else:
+                        # Waiting priority PR builds, so a freed general PR slot can register a
+                        # runner only they can take. Unknown means ordinary registrations.
+                        try:
+                            priority_reservations = ci_pool.priority_observation(config)
+                        except Exception as exc:
+                            priority_reservations = None
+                            event("ci_priority_observation_unavailable", reason=str(exc)[:200])
                 existing = [read(vm.slot_file({"ci_slot": index}, "vm.json"), {}) for index in indexes]
                 recovery_records = ci_pool.recoveries(existing, reservations) if config.get("ci_idle_pool") else []
                 recovery_slots = ci_pool.recovery_slots(config, existing, inventory, reservations, recovery_records)
                 admitted = ci_pool.plan(config, existing, inventory, reservations, recovery_slots, bool(recovery_records))
+                priority_wanted = ci_pool.priority_wanted(existing, priority_reservations)
+                live_instances = {value.get("instance") for value in existing if value}
                 circuit = read(state_dir() / "ci-backoff.json", {})
                 cooling = circuit.get("until", 0) > time.time()
+                stale = grace.stale
                 values = []
                 slot_errors = {"pool": pool_error} if pool_error else {}
+                if stale:
+                    slot_errors["inventory"] = "CI runner list unavailable; no CI guest starts: " + grace.error
                 for index in indexes:
                     slot = slots.setdefault(index, CISlot(index))
                     try:
-                        value = slot.step(config, inventory=inventory, refresh=refresh, cooling=cooling,
-                                          admitted=index in admitted, reservations=reservations, recovery=recovery_slots.get(index), priority=True)
+                        # A stale list neither starts guests (cooling) nor retires them on its evidence.
+                        value = slot.step(config, inventory=inventory, refresh=refresh and not stale,
+                                          cooling=cooling or stale,
+                                          admitted=index in admitted, reservations=reservations, recovery=recovery_slots.get(index), priority=True,
+                                          priority_only=priority_wanted > 0 and ci_pool.priority_slot(config, index))
+                        if value.get("ci_priority_only") and value.get("instance") not in live_instances:
+                            priority_wanted -= 1
                     except (FleetError, OSError, ValueError, KeyError) as exc:
                         slot_errors[str(index)] = str(exc)
                         slot.next_vm = max(slot.next_vm, time.time() + 60)
@@ -1636,7 +1987,8 @@ def daemon():
                         values.append(value)
                         if value.get("ci_priority_error"):
                             slot_errors[str(index)] = value["ci_priority_error"]
-                busy = any(v.get("busy") for v in values)
+                # Without a fresh list an idle guest may have taken a job unobserved: count it busy.
+                busy = any(v.get("busy") for v in values) or (stale and bool(values))
                 if config["workers_enabled"]:
                     listed = config.get("roadmap_targets")
                     if not ids or len(ids) < config["max_workers"] or listed != applied_targets:
@@ -1682,16 +2034,27 @@ def daemon():
                     idle=idle,
                     maximum=maximum,
                     pause_reason=pause_reason,
+                    memory_pause=bool(pressure),
                 )
+                # Capped after the scaler, so a memory ramp it is part way through keeps its pace.
+                if grace.limit(target) < target:
+                    target = grace.limit(target)
+                    reason = f"CI runner list unavailable; holding admission at {target} workers"
                 roadmap_focus = focus.policy(config, ids[:target])
+                deadline = grace.deadline(config)
                 published = dict(
                     version=1,
-                    expires_at=time.time() + ADMISSION_TTL,
+                    # A decision held on a stale runner list never outlives the grace.
+                    expires_at=min(time.time() + ADMISSION_TTL, deadline or float("inf")),
                     workers=ids[:target],
                     reason=reason,
                     roadmap_focus=roadmap_focus,
                 )
-                atomic(state_dir() / "admission.json", published)
+                with admission_lock():
+                    atomic(state_dir() / "admission.json", published)
+                grace.settle(target)
+                heartbeat.publish(published, until=deadline)
+                statuses = worker_statuses()  # Parsed after publication: on a loaded host it is slow.
                 atomic(
                     state_dir() / "status.json",
                     dict(
@@ -1708,16 +2071,19 @@ def daemon():
                         active_worker_limit=target,
                         roadmap_focus=roadmap_focus,
                         roadmap_focus_error=roadmap_focus.get("error"),
-                        roadmap_targets=targets.status(config, worker_statuses()),
+                        roadmap_targets=targets.status(config, statuses),
                         scaling_reason=reason,
                         worker_admission=scaler.decision,
                         worker_schedule=window,
                         worker_memory=memory,
                         repair_memory=repair_memory,
                         memory_pressure=pressure,
+                        ci_starved_memory_relief=ci_memory_relief(config),
                         resources=caps,
+                        drive_io=drives.poll(),
+                        ci_shared_tree=tree_state,
                         cpu_idle_fraction=idle,
-                        workers=worker_view.rows(worker_statuses()),
+                        workers=worker_view.rows(statuses),
                         worker_events=worker_view.events(state_dir() / "worker-events.jsonl"),
                         worker_isolation=worker_isolation(),
                         error=None,
@@ -1731,19 +2097,21 @@ def daemon():
                         ci_staging_memory_gib=config.get("ci_staging_memory_gib"),
                         ci_staging_reservation_error=capacity.reservation(config)[1],
                         ci_errors=slot_errors,
+                        ci_inventory_grace=grace.status(config),
                     ),
                 )
                 error = None
             except (FleetError, OSError, ValueError, KeyError) as exc:
-                published = None
+                heartbeat.withdraw()
                 message = str(exc)
                 if message != error:
                     print("tauceti-fleet: " + message, file=sys.stderr, flush=True)
                     error = message
-                atomic(
-                    state_dir() / "admission.json",
-                    dict(version=1, expires_at=time.time() + 15, workers=[], reason="controller error; run doctor"),
-                )
+                with admission_lock():
+                    atomic(
+                        state_dir() / "admission.json",
+                        dict(version=1, expires_at=time.time() + 15, workers=[], reason="controller error; run doctor"),
+                    )
                 atomic(
                     state_dir() / "status.json",
                     dict(machine_id=config["machine_id"], observed_at=time.time(), error=message,
@@ -1756,11 +2124,13 @@ def daemon():
                 if stopping:
                     break
                 time.sleep(0.5)
+        heartbeat.stop()
         if not handover:
-            atomic(
-                state_dir() / "admission.json",
-                dict(version=1, expires_at=time.time() + 15, workers=[], reason="controller stopped"),
-            )
+            with admission_lock():
+                atomic(
+                    state_dir() / "admission.json",
+                    dict(version=1, expires_at=time.time() + 15, workers=[], reason="controller stopped"),
+                )
         for slot in slots.values():
             slot.close()
         if handover:
@@ -1874,6 +2244,17 @@ def rpc(payload):
         if payload.get("prepare"):
             return native_runner.prepare()
         return native_runner.status()
+    if action == "ci-tree":
+        changes = {}
+        if payload.get("setting") is not None:
+            changes[ci_tree.SETTING] = payload["setting"]
+        if payload.get("slots") is not None:
+            changes[ci_tree.SLOTS_SETTING] = payload["slots"]
+        if changes:
+            update_host(validate=ci_tree.validate, **changes)
+            event("ci_shared_tree_setting", value=payload.get("setting"), slots=payload.get("slots"))
+        config = host_config()
+        return dict(ci_tree.status(), enabled=ci_tree.enabled(config), slots=ci_tree.slots(config))
     if action == "configure":
         return configure(payload)
     if action == "enroll":

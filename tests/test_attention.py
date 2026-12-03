@@ -1,3 +1,4 @@
+import fleet_test_home  # noqa: F401  isort: skip
 import fcntl
 import http.client
 import io
@@ -86,7 +87,8 @@ class Attention(unittest.TestCase):
         self.record("declined", "fix", 7, summary="left alone")
         host.worker_config(store.host_config())
         before = (store.config_dir() / "workers.toml").read_text()
-        self.assertNotIn("env", before)
+        self.assertNotIn("TAUCETI_INCIDENTS_DIR", before)
+        self.assertNotIn("TAUCETI_HOLD_DECLINED", before)
         value = self.listed()
         self.assertEqual((value["incidents"], value["items"]), (False, []))
         with patch.object(host.ci_overview, "cached", return_value={}):
@@ -105,8 +107,9 @@ class Attention(unittest.TestCase):
             store.update_host(max_workers=2)
             host.worker_config(store.host_config())
             workers = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
+            shared = {host.SHARED_ATTEMPTS_ENV: str(self.root / "state/worker-attempts")}
             self.assertEqual([w["env"] for w in workers], [
-                {"TAUCETI_INCIDENTS_DIR": str(self.root / "state/incidents"), "TAUCETI_HOLD_DECLINED": "1"}] * 2)
+                {"TAUCETI_INCIDENTS_DIR": str(self.root / "state/incidents"), "TAUCETI_HOLD_DECLINED": "1", **shared}] * 2)
             store.update_host(forgejo_workers=1)
             host.worker_config(store.host_config())
             workers = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
@@ -116,13 +119,13 @@ class Attention(unittest.TestCase):
             store.update_host(worker_env={"EXTRA": "1", "TAUCETI_INCIDENTS_DIR": "/elsewhere"})
             host.worker_config(store.host_config())
             workers = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
-            self.assertEqual(workers[0]["env"], {"EXTRA": "1", "TAUCETI_HOLD_DECLINED": "1",
+            self.assertEqual(workers[0]["env"], {"EXTRA": "1", "TAUCETI_HOLD_DECLINED": "1", **shared,
                                                  "TAUCETI_INCIDENTS_DIR": str(self.root / "state/incidents")})
             store.update_host(worker_env={})
             host.configure(dict(hold_declined=False))
             host.worker_config(store.host_config())
             workers = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
-            self.assertEqual(workers[0]["env"], {"TAUCETI_INCIDENTS_DIR": str(self.root / "state/incidents")})
+            self.assertEqual(workers[0]["env"], {"TAUCETI_INCIDENTS_DIR": str(self.root / "state/incidents"), **shared})
             with self.assertRaisesRegex(store.FleetError, "incidents must be true or false"):
                 host.configure(dict(incidents="yes"))
             store.update_host(workers_enabled=True)
@@ -134,6 +137,29 @@ class Attention(unittest.TestCase):
             run.return_value.returncode = 1
             sent = remote.profile("p")
         self.assertEqual((sent["incidents"], sent["hold_declined"]), (True, False))
+
+    def test_the_worker_env_limit_counts_the_incident_variables(self):
+        def sized(total):
+            # Four variables A0..A3 whose name=value entries take `total` bytes in all.
+            values = [(total - 16) // 4 + (n < (total - 16) % 4) for n in range(4)]
+            return {f"A{n}": "x" * v for n, v in enumerate(values)}
+
+        added = attention.worker_env(dict(incidents=True))
+        added[host.SHARED_ATTEMPTS_ENV] = str(store.state_dir() / "worker-attempts")
+        room = 16 * 1024 - sum(len(k) + len(v) + 2 for k, v in added.items())
+        with patch.object(host, "install_service"), patch.object(host, "shared_attempts_ready", return_value=True):
+            host.set_worker_policy(dict(worker_env=sized(room + 1)))
+            with self.assertRaisesRegex(store.FleetError, "variables Fleet adds to it exceed 16 KB"):
+                host.configure(dict(incidents=True))
+            self.assertIsNot(store.host_config().get("incidents"), True)
+            store.update_host(incidents=True)
+            with self.assertRaisesRegex(store.FleetError, "exceed 16 KB"):
+                host.worker_config(store.host_config())
+            with self.assertRaisesRegex(store.FleetError, "exceed 16 KB"):
+                host.set_worker_policy(dict(worker_env={"B": "x"}))
+            host.set_worker_policy(dict(worker_env=sized(room)))
+            env = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"][0]["env"]
+            self.assertEqual(sum(len(k) + len(v) + 2 for k, v in env.items()), 16 * 1024)
 
     def test_list_shows_live_records_oldest_first_with_the_agents_words(self):
         self.on()
@@ -1176,7 +1202,22 @@ class Attention(unittest.TestCase):
                                 credentials=dict(claude_token_file="sk-ant-oat01-token")))
             host.set_worker_policy(dict(worker_env={"A": "1"}))
             worker = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"][0]
-            self.assertEqual(sorted(worker["env"]), ["A", "CLAUDE_CONFIG_DIR", "TAUCETI_HOLD_DECLINED", "TAUCETI_INCIDENTS_DIR"])
+            self.assertEqual(sorted(worker["env"]), ["A", "CLAUDE_CONFIG_DIR", "TAUCETI_HOLD_DECLINED", "TAUCETI_INCIDENTS_DIR",
+                                                     host.SHARED_ATTEMPTS_ENV])
+            # One limit covers worker_env, the credential paths, the incident variables and the shared attempts path.
+            room = 16 * 1024 - sum(len(k) + len(v) + 2 for k, v in worker["env"].items() if k != "A")
+
+            def sized(total):
+                # Variables A, B, C, D whose name=value entries take `total` bytes in all.
+                values = [(total - 12) // 4 + (n < (total - 12) % 4) for n in range(4)]
+                return {name: "x" * v for name, v in zip("ABCD", values)}
+
+            with self.assertRaisesRegex(store.FleetError, "variables Fleet adds to it exceed 16 KB"):
+                host.set_worker_policy(dict(worker_env=sized(room + 1)))
+            host.set_worker_policy(dict(worker_env=sized(room)))
+            env = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"][0]["env"]
+            self.assertEqual(sum(len(k) + len(v) + 2 for k, v in env.items()), 16 * 1024)
+
 
 if __name__ == "__main__":
     unittest.main()

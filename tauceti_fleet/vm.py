@@ -11,7 +11,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from . import github, lean_pressure, lean_runtime
+from . import ci_tree, github, lean_pressure, lean_runtime
 from .process import executable, run
 from .store import FleetError, atomic, data_dir, event, host_config, locked, read, state_dir, try_lock
 
@@ -211,6 +211,7 @@ def prepare_image(config=None):
         ]
         seed = cloud_seed(staging, commands, name="fleet-prepare-" + secrets.token_hex(6))
         unit = "tauceti-fleet-image-" + secrets.token_hex(4)
+        require_helper_memory()
         try:
             result = run(
                 scope_args(unit, qemu_args(config, staging, disk, seed, small=True), small=True),
@@ -370,6 +371,20 @@ def start_memory_available():
         return None
 
 
+# Image preparation and smoke guests run in 3 GiB scopes inside the CI slice, which
+# shares its parent ceiling with running workers. Booting one with less than this
+# free there could make a worker the victim of the parent's OOM kill.
+HELPER_START_MEMORY_BYTES = 6 * 1024**3
+
+
+def require_helper_memory():
+    """Refuse a preparation or smoke guest that the shared ceiling cannot hold."""
+    available = start_memory_available()
+    if available is not None and available < HELPER_START_MEMORY_BYTES:
+        raise FleetError(f"Only {available / 1024**3:.1f} GiB is free under the shared CI and worker ceiling; "
+                         f"a preparation guest needs {HELPER_START_MEMORY_BYTES // 1024**3} GiB. Retry when running work frees memory")
+
+
 def start_memory_ok(config=None):
     """Unmeasurable memory does not block CI; a measured shortfall defers the start."""
     global _start_memory_deferred
@@ -457,7 +472,7 @@ def _cancel_registration(config):
 
 def _start(config):
     from . import native_runner
-    from .capacity import INFRA_CPU_WEIGHT, disk_root, disk_startup_gib, guest_shape
+    from .capacity import INFRA_CPU_WEIGHT, disk_root, disk_startup_gib, guest_disk_gib, guest_shape
 
     root = data_dir() / "images"
     if not (root / "prepared.json").exists():
@@ -489,10 +504,15 @@ def _start(config):
     instance = intent.get("instance") or config.get("ci_recover_instance") or secrets.token_hex(8)
     if not re.fullmatch(r"[a-f0-9]{16}", instance):
         raise FleetError("Invalid CI instance identity")
+    # A runner only priority PR builds can take (ci_pool.PRIORITY_CLASS). A pending
+    # registration keeps the choice it was requested with, so the broker can replay it.
+    priority_only = (bool(intent.get("priority_only")) if intent else bool(config.get("ci_priority_only"))) and (
+        "pr" in config["ci_kinds"] and config.get("ci_slot_runner_group_id") is None)
+    config = dict(config, ci_priority_only=priority_only)
     if config.get("ci_broker_url"):
         # Keep the request identity across lost replies and controller restarts.
         # The broker can replay the existing JIT config without registering twice.
-        atomic(registration, dict(instance=instance, ci_kinds=config["ci_kinds"]))
+        atomic(registration, dict(instance=instance, ci_kinds=config["ci_kinds"], **({"priority_only": True} if priority_only else {})))
     name = "fleet-" + config["machine_id"][:12] + "-" + instance
     runner_id, jit = github.jit_config(config, name)
     directory = state_dir() / "vms" / instance
@@ -503,7 +523,15 @@ def _start(config):
         native = config.get("_ci_backend") == native_runner.RUNTIME
         runtime_fields = {}
         if native:
-            runtime_fields = native_runner.stage(directory, jit, infra=config.get("ci_kinds") == ["infra"])
+            infra = config.get("ci_kinds") == ["infra"]
+            shared_tree = None
+            if not infra and ci_tree.offered(config):
+                try:
+                    shared_tree = ci_tree.lease(instance)
+                except (FleetError, OSError) as exc:
+                    # The shared tree is an optimisation: a job without one takes today's path.
+                    event("ci_shared_tree_unavailable", reason=str(exc)[:200])
+            runtime_fields = native_runner.stage(directory, jit, infra=infra, shared_tree=shared_tree)
         else:
             run(
                 [
@@ -516,7 +544,7 @@ def _start(config):
                     "-b",
                     root / "prepared.qcow2",
                     disk,
-                    str(config["ci_disk_gib"]) + "G",
+                    str(guest_disk_gib(config)) + "G",
                 ]
             )
             # Actions runs .sh hooks with bash, regardless of their shebang.
@@ -545,6 +573,7 @@ def _start(config):
         value = dict(
             slot=config.get("ci_slot", 0),
             ci_kinds=config.get("ci_kinds", ["staging"]),
+            **({"ci_priority_only": True} if priority_only else {}),
             repository="TauCetiProject/TauCetiRoadmap" if config.get("ci_kinds") in (["roadmap"], ["control"]) else "TauCetiProject/TauCeti",
             instance=instance,
             unit=unit + ".service",
@@ -556,7 +585,7 @@ def _start(config):
             phase="starting",
             pressure_protocol=2,
             lean_statistics_protocol=1,
-            **(runtime_fields if native else guest_shape(config)),
+            **(runtime_fields if native else dict(guest_shape(config), disk_gib=guest_disk_gib(config))),
         )
         # Record the prospective unit before launch: a controller/process crash
         # can then recover either the existing guest or the unused registration.
@@ -573,8 +602,12 @@ def _start(config):
                 "-p",
                 "CPUWeight=" + ("10000" if config.get("ci_kinds") in (["staging"], ["queue-control"], ["pr-status"])
                                 else str(INFRA_CPU_WEIGHT) if config.get("ci_kinds") == ["infra"] else "100"),
-                "-p",
-                "ManagedOOMPreference=avoid",
+                # If the shared ceiling is reached, the docs guest goes first: its
+                # QEMU is one large process at the highest OOM score, so the kernel
+                # picks it before staging and control guests or single build
+                # processes. Its next run resumes from the last saved docs state.
+                *(["-p", "OOMScoreAdjust=1000"] if config.get("ci_kinds") == ["docs"]
+                  else ["-p", "ManagedOOMPreference=avoid"]),
                 "-p",
                 "MemorySwapMax=0",
                 "-p",
@@ -601,6 +634,9 @@ def _start(config):
         if config.get("_ci_backend") == native_runner.RUNTIME and (directory / "rootfs").exists():
             native_runner.cleanup(dict(directory=str(directory), unit=unit + ".service"))
         shutil.rmtree(directory, ignore_errors=True)
+        if (config.get("_ci_backend") == native_runner.RUNTIME
+                and run(["systemctl", "--user", "is-active", unit + ".service"], check=False).returncode in (3, 4)):
+            ci_tree.release(instance)
         if read(slot_file(config, "vm.json"), {}).get("instance") == instance:
             slot_file(config, "vm.json").unlink(missing_ok=True)
         raise
@@ -711,6 +747,7 @@ print('FLEET_SANDBOX_OK')
         commands += [f"echo FLEET_SMOKE_{number}_OK; sync; poweroff"]
         seed = cloud_seed(directory, commands, name="fleet-smoke-" + secrets.token_hex(6))
         unit = "tauceti-fleet-smoke-" + secrets.token_hex(4)
+        require_helper_memory()
         try:
             result = run(
                 scope_args(unit, qemu_args(config, directory, disk, seed, small=True), small=True),
