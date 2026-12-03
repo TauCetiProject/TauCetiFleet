@@ -173,7 +173,14 @@ def configure(payload):
     current = host_config()
     updates.update(claude_credentials.selected(dict(payload, credentials=credentials)))
     capacity.staging_slots(dict(current, **updates))
-    worker_fields(dict(current, **updates))
+    fields = worker_fields(dict(current, **updates))
+    if pinned := claude_source_pinned(fields):
+        raise FleetError(
+            "Worker slots " + ", ".join(pinned) + " have run with a different Claude credential directory and keep the "
+            "first one they ran with. With the workers role stopped, remove .credentials.json and .tauceti-creds-source "
+            "from each slot's isolated Claude config directory and the slot's status file under "
+            f"{state_dir() / 'workers'}, then repeat add (README: Profiles)"
+        )
     # Worker definition settings apply between rounds, like `workers`; the rest need a drain.
     live = {"max_open_prs", "author_model", "author_effort", "github_state_url"}
     if ci_role_idle(current):
@@ -516,6 +523,24 @@ def worker_fields(config):
         # Nothing else on the host uses the stored usage login, so the workers may renew it.
         fields["auto_refresh"] = True
     return fields
+
+
+def claude_source_pinned(fields):
+    """Slots that have run with a Claude credential directory other than the one `fields` names.
+
+    The worker seeds a slot's isolated config from the directory it first runs with and keeps
+    that source for the slot id, so a slot that has run never reads a newly named one.
+    """
+    source = fields.get("env", {}).get("CLAUDE_CONFIG_DIR")
+    prior = config_dir() / "workers.toml"
+    if not source or not prior.exists():
+        return []
+    import tomllib
+
+    return [
+        w["id"] for w in tomllib.loads(prior.read_text(encoding="utf-8")).get("workers", [])
+        if (w.get("env") or {}).get("CLAUDE_CONFIG_DIR") != source and (state_dir() / "workers" / f"{w['id']}.json").exists()
+    ]
 
 
 def workers_swap_bytes(config):
