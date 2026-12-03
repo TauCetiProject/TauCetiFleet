@@ -12,7 +12,10 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
+
 from tauceti_fleet import activity, capabilities, host, pool_activity, remote, report, store, vm
+from tauceti_fleet import cli
 from tauceti_fleet.cli import main
 
 
@@ -429,13 +432,14 @@ class Isolated(unittest.TestCase):
         host.worker_config(original)
         specs = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
         self.assertEqual(len(specs), 3)
-        self.assertTrue(all(s["env"] == {"OTHER": 'a "b"', "TAUCETI_ROUND_WORKTREES": "1"} for s in specs))
+        shared = {"TAUCETI_SHARED_ATTEMPTS_DIR": str(store.state_dir() / "worker-attempts")}
+        self.assertTrue(all(s["env"] == {"OTHER": 'a "b"', "TAUCETI_ROUND_WORKTREES": "1", **shared} for s in specs))
         host.set_worker_policy(dict(worker_env={"OTHER": None}))
         specs = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
-        self.assertTrue(all(s["env"] == {"TAUCETI_ROUND_WORKTREES": "1"} for s in specs))
+        self.assertTrue(all(s["env"] == {"TAUCETI_ROUND_WORKTREES": "1", **shared} for s in specs))
         host.set_worker_policy(dict(worker_env={"TAUCETI_ROUND_WORKTREES": None}))
         specs = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
-        self.assertFalse(any("env" in s for s in specs))
+        self.assertTrue(all(s["env"] == shared for s in specs))
 
     def test_worker_env_rejects_unsafe_names_and_values(self):
         original = store.update_host(max_workers=2, workers_enabled=True)
@@ -571,7 +575,7 @@ class Isolated(unittest.TestCase):
             (store.config_dir() / "workers.toml").read_text(),
             f'version = 1\n\n[[workers]]\nid = "{wid}"\nagent = "claude"\nmax_open_prs = 8\nclaude_billing = "api"\n'
             f'budget = true\ngithub_account = "operator"\nanthropic_api_key_file = "{store.config_dir() / "secrets/anthropic_api_key_file"}"\n'
-            'author_model = "model"\n',
+            f'author_model = "model"\nenv = {{ "{host.SHARED_ATTEMPTS_ENV}" = "{store.state_dir() / "worker-attempts"}" }}\n',
         )
 
     def test_subscription_profile_transfers_no_api_key_and_writes_no_budget(self):
@@ -737,22 +741,60 @@ class Isolated(unittest.TestCase):
             with self.assertRaises(store.FleetError):
                 host.workers_swap_bytes(dict(workers_swap_gib=value))
 
-    def test_low_memory_or_disable_blocks_new_work_and_recovers_immediately(self):
+    def test_low_memory_or_disable_blocks_new_work_and_recovers(self):
         scaler = host.Scaler()
         args = dict(enabled=True, available=20, reserve=10, idle=0, maximum=12, ci_busy=True)
         self.assertEqual(scaler.step(now=100, **args)[0], 12)
         self.assertEqual(scaler.step(now=101, **{**args, "available": 1})[0], 0)
         self.assertEqual(scaler.decision["state"], "paused")
         self.assertIn("host memory", scaler.decision["reason"])
-        self.assertEqual(scaler.step(now=102, **args)[0], 12)
+        self.assertEqual(scaler.step(now=102, **args)[0], 2)
+        self.assertEqual(scaler.decision["state"], "ramping")
+        for step in range(1, 6):
+            limit = scaler.step(now=102 + step * host.RAMP_INTERVAL, **args)[0]
+        self.assertEqual(limit, 12)
         reason = "worker working set near hard memory limit"
-        self.assertEqual(scaler.step(now=103, **{**args, "enabled": False, "pause_reason": reason})[0], 0)
+        self.assertEqual(scaler.step(now=300, **{**args, "enabled": False, "pause_reason": reason})[0], 0)
         self.assertEqual(scaler.decision["reason"], reason)
-        self.assertEqual(scaler.step(now=104, **args)[0], 12)
+        # Other pauses (disable, drain, schedule, lease) restore every worker at once.
+        self.assertEqual(scaler.step(now=301, **args)[0], 12)
         self.assertEqual(scaler.step(now=105, **{**args, "maximum": 0})[0], 0)
         self.assertIn("ceiling is zero", scaler.decision["reason"])
         scaler.step(now=106, **{**args, "maximum": 0, "pause_reason": "worker admission lease expired"})
         self.assertEqual(scaler.decision["reason"], "worker admission lease expired")
+
+    def test_memory_pause_restores_admission_in_steps(self):
+        scaler = host.Scaler()
+        args = dict(enabled=True, available=30, reserve=10, idle=0, maximum=60, ci_busy=True)
+        self.assertEqual(scaler.step(now=0, **args)[0], 60)
+        pause = dict(args, enabled=False, pause_reason="host memory headroom low", memory_pause=True)
+        self.assertEqual(scaler.step(now=1, **pause)[0], 0)
+        limits = [scaler.step(now=t, **args)[0] for t in (2, 10, 32, 33, 62, 92, 122, 152, 182)]
+        self.assertEqual(limits, [10, 10, 20, 20, 30, 40, 50, 60, 60])
+        self.assertEqual(scaler.decision["state"], "at_ceiling")
+        # A pause during the ramp starts it again from the first step.
+        scaler.step(now=200, **pause)
+        self.assertEqual(scaler.step(now=201, **args)[0], 10)
+        self.assertEqual(scaler.decision["next_worker_limit"], 20)
+        self.assertEqual(scaler.decision["next_increase_at"], 201 + host.RAMP_INTERVAL)
+        # A lower ceiling during the ramp caps it.
+        self.assertEqual(scaler.step(now=240, **{**args, "maximum": 8})[0], 8)
+        self.assertEqual(scaler.decision["state"], "at_ceiling")
+
+    def test_memory_recovery_survives_a_zero_ceiling_and_a_controller_restart(self):
+        args = dict(enabled=True, available=30, reserve=10, idle=0, maximum=60, ci_busy=True)
+        scaler = host.Scaler()
+        scaler.step(now=0, **dict(args, enabled=False, pause_reason="host memory headroom low", memory_pause=True))
+        self.assertEqual(scaler.step(now=1, **{**args, "maximum": 0})[0], 0)
+        self.assertEqual(scaler.step(now=2, **args)[0], 10)
+        for previous in (
+            dict(worker_admission=dict(state="ramping"), memory_pressure=[]),
+            dict(worker_admission=dict(state="paused"), memory_pressure=["host memory headroom low"]),
+        ):
+            self.assertEqual(host.Scaler(previous).step(now=3, **args)[0], 10)
+        for previous in (None, {}, dict(worker_admission=dict(state="paused"), memory_pressure=[]),
+                         dict(error="controller error")):
+            self.assertEqual(host.Scaler(previous).step(now=3, **args)[0], 60)
 
     def test_drain_changes_admission_not_desired_worker_configuration(self):
         store.host_config()
@@ -794,6 +836,94 @@ class Isolated(unittest.TestCase):
             self.assertEqual(os.environ["TAUCETI_WORKER_OOM_SCORE_ADJ"], "500")
             self.assertEqual(os.environ["TAUCETI_GITHUB_STATE_URL"], "https://state.example")
             self.assertEqual(os.environ["TAUCETI_GITHUB_STATE_TOKEN_FILE"], str(self.root / "state-client-token"))
+
+    def test_worker_definitions_carry_the_shared_attempt_budget_and_its_overrides(self):
+        import tomllib
+
+        def generated():
+            return tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
+
+        name = "TAUCETI_SHARED_ATTEMPTS_DIR"
+        attempts = store.state_dir() / "worker-attempts"
+        store.update_host(max_workers=2, workers_enabled=True, worker_env={"OTHER": "1"})
+        # The Worker manager replaces a surviving worker only when its definition changes, so the
+        # default must change the definitions written before it, which held only worker_env.
+        with patch.object(host, "worker_statuses", return_value=[]):
+            host.set_worker_policy(dict(worker_env={name: ""}))
+            self.assertEqual([s["env"] for s in generated()], [{name: "", "OTHER": "1"}] * 2)
+            self.assertFalse(attempts.exists())
+            host.set_worker_policy(dict(worker_env={name: "/elsewhere"}))
+            self.assertEqual([s["env"][name] for s in generated()], ["/elsewhere"] * 2)
+            self.assertFalse(attempts.exists())
+            host.set_worker_policy(dict(worker_env={name: None}))
+            specs = generated()
+        self.assertEqual([s["env"] for s in specs], [{name: str(attempts), "OTHER": "1"}] * 2)
+        self.assertEqual(attempts.stat().st_mode & 0o777, 0o700)
+
+    def test_shared_attempt_default_waits_for_a_manager_with_graceful_restarts(self):
+        import socket
+        import threading
+        import time
+        from types import SimpleNamespace
+
+        name = "TAUCETI_SHARED_ATTEMPTS_DIR"
+        definitions = store.config_dir() / "workers.toml"
+        path = store.state_dir() / "worker-runtime/manager.sock"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        config = store.update_host(max_workers=2, workers_enabled=True)
+
+        def generate(reply):
+            # None: a socket file nobody answers on. "silent": a manager that never replies.
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+                server.bind(str(path))
+                thread = None
+                if reply is not None:
+                    server.listen(1)
+                if isinstance(reply, dict):
+
+                    def serve():
+                        connection, _ = server.accept()
+                        with connection:
+                            connection.recv(4096)
+                            connection.sendall(json.dumps(reply).encode() + b"\n")
+
+                    thread = threading.Thread(target=serve, daemon=True)
+                    thread.start()
+                with patch.object(host, "worker_statuses", return_value=[dict(alive=True)]):
+                    host.worker_config(config)
+                if thread:
+                    thread.join(5)
+            path.unlink()
+            return definitions.read_text()
+
+        # Definitions written before the default, which an older manager is running.
+        definitions.parent.mkdir(parents=True, exist_ok=True)
+        definitions.write_text('version = 1\n\n[[workers]]\nid = "fleet-legacy-1"\nagent = "claude"\n')
+        for reply in (dict(ok=True), None):
+            generated = generate(reply)
+            self.assertNotIn("env", generated)
+            self.assertEqual(generate(reply), generated)
+            self.assertFalse((store.state_dir() / "worker-attempts").exists())
+        self.assertIn(name, generate(dict(ok=True, graceful_restart=1)))
+        # Once written, the default stays without asking the manager again.
+        started = time.monotonic()
+        self.assertIn(name, generate("silent"))
+        self.assertLess(time.monotonic() - started, 4)
+        # With no manager running, the installed runtime's manager meets any surviving worker.
+        legacy = 'version = 1\n\n[[workers]]\nid = "fleet-legacy-1"\nagent = "claude"\n'
+        for alive, protocol, written in (
+            ([], "{}", True),
+            ([dict(alive=True)], "{}", False),
+            ([dict(alive=True)], '{"graceful_restart":1}', True),
+        ):
+            definitions.write_text(legacy)
+            with (
+                patch.object(host, "worker_statuses", return_value=alive),
+                patch.object(host, "executable", return_value="tauceti"),
+                patch.object(host, "run", return_value=SimpleNamespace(stdout=protocol)),
+            ):
+                host.worker_config(config)
+            self.assertEqual(name in definitions.read_text(), written)
 
     def test_status_with_unreachable_uncached_host_does_not_invent_totals(self):
         entry = dict(machine_id="a", target="unreachable", profile="test")
@@ -853,6 +983,32 @@ class Isolated(unittest.TestCase):
         summaries = combine.call_args.args[0]
         self.assertEqual([v["summary"]["source_id"] for v in summaries], ["one", "two"])
         self.assertIn("_fleet", json.loads(output.getvalue()))
+
+    def test_fleet_totals_skip_hosts_that_run_no_workers(self):
+        entries = {name: dict(machine_id=name + "-id", target=name) for name in ("a", "b", "ci", "down")}
+        values = dict(
+            a=dict(workers_enabled=True, activity=dict(available=True, summary=dict(source_id="a"))),
+            b=dict(workers_enabled=True, activity=dict(available=True, summary=dict(source_id="b"))),
+            ci=dict(workers_enabled=False, activity=dict(available=False), status=dict(workers=[])),
+            down=dict(workers_enabled=False, activity=dict(available=False), status=dict(workers=[dict(id="w")])),
+        )
+
+        def prepared(target, payload, **kwargs):
+            return dict(values[target], machine_id=target + "-id")
+
+        with (
+            patch.object(remote, "inventory", return_value=entries),
+            patch.object(remote, "call", side_effect=prepared),
+            patch.object(activity, "combine_status", return_value=dict(available=False)) as combine,
+            patch("sys.stdout", io.StringIO()),
+        ):
+            main(["status", "--json"])
+        # The CI host is left out; a worker host without a summary stays a gap.
+        self.assertEqual(
+            [v.get("summary", {}).get("source_id") for v in combine.call_args.args[0]], ["a", "b", None]
+        )
+        self.assertFalse(cli.reports_activity(values["ci"]))
+        self.assertTrue(cli.reports_activity(dict(error="unreachable")))
 
     def test_named_hosts_are_fetched_in_parallel_and_shown_side_by_side(self):
         entries = {name: dict(machine_id=name + "-id", target=name, aliases=[name * 2]) for name in ("a", "b", "c")}

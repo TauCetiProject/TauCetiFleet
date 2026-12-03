@@ -125,7 +125,14 @@ def worker_memory():
 
 def memory_pressure(memory, caps, *, recovering=False, reserve=None):
     reasons = []
-    if caps["memory_available"] < (reserve if reserve is not None else max(4 * GIB, int(caps["memory_total"] * 0.1))):
+    floor = reserve if reserve is not None else max(4 * GIB, int(caps["memory_total"] * 0.1))
+    if recovering:
+        # Resuming admits every worker at once, and their surveys alone use
+        # gigabytes. Without a margin, availability hovering at the floor
+        # flaps admission: rounds start, survey, then stop before inference
+        # (tauchonki, 27 Nov 2026: about 100 such rounds per half hour).
+        floor += max(2 * GIB, int(caps["memory_total"] * 0.05))
+    if caps["memory_available"] < floor:
         reasons.append("host memory headroom low")
     if (memory.get("pinned", memory["working_set"]) + memory.get("swap", 0)) >= memory["maximum"] * (0.85 if recovering else 0.90):
         reasons.append("worker working set near hard memory limit")
@@ -301,7 +308,7 @@ def doctor(config=None, *, probe=True):
         f"Effective allocation: {caps['cpus']:g} CPUs, {caps['memory_total'] / GIB:.1f} GiB RAM",
         "Effective ancestor cgroup limits must be readable",
     )
-    from . import native_runner
+    from . import capacity, native_runner
     from .capacity import disk_root, disk_startup_gib, guest_shape, jobs, kinds, memory_budget_gib
 
     count = jobs(config)
@@ -385,7 +392,10 @@ def doctor(config=None, *, probe=True):
                 "Verify unprivileged user namespaces, this account's subordinate UID/GID mappings, and vm.max_map_count >= 1048576; then retry enable --ci pr",
                 roles=("ci",))
     free = shutil.disk_usage(disk_root()).free
-    startup = count * disk_startup_gib(config) * GIB
+    # Resolve each slot, so a protected slot's own disk size (the nightly one's) counts.
+    slots = [capacity.for_slot(config, index) for index in range(count)]
+    startup = sum(disk_startup_gib(slot) for slot in slots) * GIB
+    virtual = sum(capacity.guest_disk_gib(slot) for slot in slots)
     if native_default:
         startup = max(startup, native_runner.DISK_START_GIB * GIB)
     add(
@@ -393,10 +403,21 @@ def doctor(config=None, *, probe=True):
         "ok" if free >= startup else "blocked",
         (f"{free / GIB:.1f} GiB free on the instance filesystem; {startup / GIB:g} GiB startup headroom. Disk-native starts require {native_runner.DISK_START_GIB} GiB free; allocated disk is monitored, not reserved or hard-quota limited"
          if native_default else
-         f"{free / GIB:.1f} GiB free on the guest overlay filesystem; {startup / GIB:g} GiB startup headroom for {count} jobs. QCOW2 disks grow on write; their {count * config['ci_disk_gib']} GiB virtual limit is not a reservation"),
+         f"{free / GIB:.1f} GiB free on the guest overlay filesystem; {startup / GIB:g} GiB startup headroom for {count} jobs. QCOW2 disks grow on write; their {virtual} GiB virtual limit is not a reservation"),
         "Free space on the instance filesystem; monitor actual allocated disk during builds",
         roles=("ci",),
     )
+    # Only slots that run PR builds in a VM: protected, staging-reserved and native slots size their own disks.
+    vm_pr = [s for s in slots if "pr" in capacity.kinds(s) and not native_runner.selected(s)]
+    if vm_pr and min(capacity.guest_disk_gib(s) for s in vm_pr) < capacity.PR_DISK_GIB:
+        add(
+            "guest-disk",
+            "warning",
+            f"PR guests get {config['ci_disk_gib']} GiB disks; PR builds outgrew 100 GiB in November 2026 and fail with 'No space left on device'",
+            f"Run tauceti-fleet enable local --ci {'both' if 'staging' in capacity.kinds(config) else 'pr'} --ci-disk-gib {capacity.PR_DISK_GIB}; "
+            "no drain is needed: each slot's next guest gets the larger disk",
+            roles=("ci",),
+        )
     worker = executable("tauceti")
     agent = config.get("agent") or "claude"
     tools = ["gh", "git", "uvx", "jq", "lake"] + [name for name in ("claude", "codex") if agent in (name, "auto")]
