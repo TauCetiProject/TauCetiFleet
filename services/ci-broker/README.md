@@ -145,7 +145,14 @@ The `hosts` command includes pending timestamps, a sanitized original failure,
 recovery attempts, the latest recovery error and the last successful recovery.
 Logs retain only structured recovery events, GitHub HTTP status and request IDs;
 they exclude tokens, callback URLs, exception messages and upstream bodies.
-Invocation logs stay disabled to avoid recording enrollment URLs.
+Invocation logs stay disabled to avoid recording enrollment URLs. Every request
+that fails with an exception (HTTP 503 `request failed`) logs `request_failed`
+from the Worker and, if the Durable Object's code threw, `registry_request_failed`
+from the object: method, route with identifiers masked, error class, GitHub
+status and request ID, and the platform's `retryable`/`overloaded` flags. Only a
+Durable Object platform error keeps its message (overload, reset, lost
+connection). Workers Logs keeps these for the plan's retention, 7 days on
+Workers Paid; query them in the dashboard under Workers, tauceti-ci-broker, Logs.
 
 `/healthz` returns HTTP 503 if the App is unconfigured or a registration remains
 pending for ten minutes. It exposes only aggregate counts and adopts existing
