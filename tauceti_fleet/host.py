@@ -1290,6 +1290,73 @@ class Scaler:
         )
 
 
+# How long the controller keeps AI workers admitted while the CI runner list is unavailable.
+# On 3 Dec 2026 the CI broker returned HTTP 503 in three bursts of one to two minutes, and every
+# pass that failed to fetch the list paused all AI workers on tauchonki and chungus5. The host
+# configuration key ci_inventory_grace_seconds overrides it; 0 restores failing closed at once.
+INVENTORY_GRACE_SECONDS = 900
+# Retry an unavailable runner list after this long, not on every pass: the broker limits each
+# host to about one request per ten seconds per active slot.
+INVENTORY_RETRY_SECONDS = 10
+
+
+class InventoryGrace:
+    """Keeps the last good AI worker admission while only the CI runner list is unavailable.
+
+    The runner list feeds CI slot planning, never AI worker capacity: worker admission reads local
+    memory, cgroup and schedule state on every pass. While the list is stale the controller starts
+    no CI guest and retires none on inventory evidence, counts every live CI guest as busy (the
+    larger memory reserve and lower worker memory.high), and admits at most the workers the last
+    pass with a fresh list admitted. Past the grace, or with no earlier good pass, the failure stops
+    the pass as before: workers pause with "controller error; run doctor".
+    """
+
+    def __init__(self):
+        self.failing_since = None
+        self.error = None
+        self.held = None  # Workers the last pass with a fresh runner list admitted.
+
+    @staticmethod
+    def seconds(config):
+        value = config.get("ci_inventory_grace_seconds", INVENTORY_GRACE_SECONDS)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+            return INVENTORY_GRACE_SECONDS
+        return value
+
+    @property
+    def stale(self):
+        return self.failing_since is not None
+
+    def failed(self, config, exc, now):
+        """Record a failed fetch; re-raise it once workers can no longer be held."""
+        if self.failing_since is None:
+            self.failing_since = now
+            event("ci_inventory_unavailable", reason=str(exc)[:200], held_workers=self.held,
+                  grace_seconds=self.seconds(config))
+        self.error = str(exc)[:200]
+        if self.held is None or now - self.failing_since >= self.seconds(config):
+            raise exc
+
+    def recovered(self, now):
+        if self.failing_since is not None:
+            event("ci_inventory_recovered", unavailable_seconds=round(now - self.failing_since))
+        self.failing_since = self.error = None
+
+    def limit(self, target):
+        return min(target, self.held) if self.stale else target
+
+    def settle(self, target):
+        """Remember a pass's admission; only a pass with a fresh runner list sets what is held."""
+        if not self.stale:
+            self.held = target
+
+    def status(self, config):
+        if not self.stale:
+            return None
+        return dict(error=self.error, failing_since=self.failing_since,
+                    grace_until=self.failing_since + self.seconds(config), held_workers=self.held)
+
+
 class CISlot:
     """Independent guest lifecycle; all slots share the machine's admission limit."""
 
@@ -1561,6 +1628,7 @@ def daemon():
         slots = {}
         last_github = 0
         inventory = []
+        grace = InventoryGrace()
         reservations = None
         priority_reservations = None
         pool_error = None
@@ -1600,8 +1668,16 @@ def daemon():
                 indexes = sorted(set(range(capacity.jobs(config))) | set(vm.slots_in_use()))
                 refresh = (config["ci_enabled"] or vm.outstanding()) and time.time() - last_github >= 30
                 if refresh:
-                    inventory = github.runners(config)
-                    last_github = time.time()
+                    try:
+                        inventory = github.runners(config)
+                    except (FleetError, OSError, ValueError, KeyError) as exc:
+                        # Raises past the grace; otherwise the pass goes on with the old list, as stale.
+                        grace.failed(config, exc, time.time())
+                        last_github = time.time() - 30 + INVENTORY_RETRY_SECONDS
+                    else:
+                        grace.recovered(time.time())
+                        last_github = time.time()
+                if refresh and not grace.stale:
                     if config.get("ci_idle_pool"):
                         try:
                             reservations = ci_pool.reservations(config)
@@ -1627,12 +1703,17 @@ def daemon():
                 live_instances = {value.get("instance") for value in existing if value}
                 circuit = read(state_dir() / "ci-backoff.json", {})
                 cooling = circuit.get("until", 0) > time.time()
+                stale = grace.stale
                 values = []
                 slot_errors = {"pool": pool_error} if pool_error else {}
+                if stale:
+                    slot_errors["inventory"] = "CI runner list unavailable; no CI guest starts: " + grace.error
                 for index in indexes:
                     slot = slots.setdefault(index, CISlot(index))
                     try:
-                        value = slot.step(config, inventory=inventory, refresh=refresh, cooling=cooling,
+                        # A stale list neither starts guests (cooling) nor retires them on its evidence.
+                        value = slot.step(config, inventory=inventory, refresh=refresh and not stale,
+                                          cooling=cooling or stale,
                                           admitted=index in admitted, reservations=reservations, recovery=recovery_slots.get(index), priority=True,
                                           priority_only=priority_wanted > 0 and ci_pool.priority_slot(config, index))
                         if value.get("ci_priority_only") and value.get("instance") not in live_instances:
@@ -1645,7 +1726,8 @@ def daemon():
                         values.append(value)
                         if value.get("ci_priority_error"):
                             slot_errors[str(index)] = value["ci_priority_error"]
-                busy = any(v.get("busy") for v in values)
+                # Without a fresh list an idle guest may have taken a job unobserved: count it busy.
+                busy = any(v.get("busy") for v in values) or (stale and bool(values))
                 if config["workers_enabled"]:
                     listed = config.get("roadmap_targets")
                     if not ids or len(ids) < config["max_workers"] or listed != applied_targets:
@@ -1693,6 +1775,11 @@ def daemon():
                     pause_reason=pause_reason,
                     memory_pause=bool(pressure),
                 )
+                # Capped after the scaler, so a memory ramp it is part way through keeps its pace.
+                if grace.limit(target) < target:
+                    target = grace.limit(target)
+                    reason = f"CI runner list unavailable; holding admission at {target} workers"
+                grace.settle(target)
                 roadmap_focus = focus.policy(config, ids[:target])
                 published = dict(
                     version=1,
@@ -1747,6 +1834,7 @@ def daemon():
                         ci_staging_memory_gib=config.get("ci_staging_memory_gib"),
                         ci_staging_reservation_error=capacity.reservation(config)[1],
                         ci_errors=slot_errors,
+                        ci_inventory_grace=grace.status(config),
                     ),
                 )
                 error = None
