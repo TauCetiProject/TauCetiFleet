@@ -1230,13 +1230,23 @@ tauceti-fleet attention server1 --ack all
 tauceti-fleet attention --json
 ```
 
-The list is built from sources ([`attention.py`](tauceti_fleet/attention.py)).
-The one source so far is the worker's incident records: a `rebase`, `fix` or
-`fix-ci` round that ended with nothing on the forge (`declined`, with the agent's
-final message, the pull requests it named and the transcript path), and a stage
-that has used its attempts on a pull request head (`budget-spent`). The format
-is TauCetiWorker's `docs/incidents.md`. A worker release without incident
-records ignores the setting, and the list stays empty.
+The list is built from two sources
+([`attention.py`](tauceti_fleet/attention.py)):
+
+- Halted workers: each worker reporting `halted`, with the forge and the reason
+  it names (`github:invalid-credentials`, `forgejo:identity-mismatch` and so on;
+  an unqualified reason from an older worker release is GitHub's), what to put
+  right on that forge, and the `clear-halt` command. A Forgejo token is replaced
+  in the file the worker's `TAUCETI_FORGEJO_TOKEN_FILE` names on the host.
+- The worker's incident records: a `rebase`, `fix` or `fix-ci` round that ended
+  with nothing on the forge (`declined`, with the agent's final message, the pull
+  requests it named and the transcript path), and a stage that has used its
+  attempts on a pull request head (`budget-spent`). The format is
+  TauCetiWorker's `docs/incidents.md`. A worker release without incident
+  records ignores the setting, and this source stays empty.
+
+Halted workers need no setting and leave the list by themselves once the halt
+is cleared; `--ack` applies to incident records only.
 
 A record names its pull request's forge, GitHub or a Forgejo instance. A Forgejo
 item, whose origin is the one the worker writes (HTTPS, or HTTP on a loopback
@@ -1301,17 +1311,27 @@ in later calls, and a pull request its forge will not show (HTTP 404, or 403 on
 Forgejo) is reported and asked again in turn without stopping the rest of that
 forge. The answers are kept in `~/.local/state/tauceti-fleet/attention/`, where
 overlapping lookups keep, per pull request, the answer whose request started
-last; the worker's record files are never rewritten. Nothing else in `attention`
+last; the worker's live record files are never rewritten. Nothing else in `attention`
 or `status` contacts a forge. `--ack all` also archives the records the list had
 already dropped.
 
-While records are on, the controller counts the listed items once a minute and
-`status` shows the count above the host's worker lines, with the command:
+Once a minute the host controller moves the records whose pull request has
+merged into `incidents/acked/`, each with an `overtaken` field giving the time
+and `merged`; a record a person acknowledged has no such field. A record dropped
+because its pull request closed or moved to a new head stays live, since the
+pull request can come back to that head, and `--lookup` asks about it again.
+The controller makes no forge request for this: a record judged from a
+`--lookup` answer is moved on the next pass.
+
+In the same pass the controller counts the listed items, and `status` shows the
+count above the host's worker lines, with the command:
 
 ```text
-Needs you: 3 items (1 budget-spent, 2 declined)
+Needs you: 4 items (1 budget-spent, 2 declined, 1 halted)
   tauceti-fleet attention server1
 ```
+
+A host with `incidents` unset shows the block only while a worker is halted.
 
 An incident directory Fleet cannot list is an error in `attention` and a
 `Needs you: unavailable` line in `status`, never an empty list.

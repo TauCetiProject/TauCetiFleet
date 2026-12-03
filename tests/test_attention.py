@@ -423,6 +423,20 @@ class Attention(unittest.TestCase):
                          ["budget-spent-fix-7.json", "declined-fix-7.json", "declined-rebase-8.json", "declined-rebase-9.json"])
         self.assertEqual(list(attention.incidents_dir().glob("*.json")), [])
 
+    def test_the_sweep_waits_for_an_acknowledgement_holding_the_records_lock(self):
+        config = self.on()
+        path = self.record("declined", "fix", 1, summary="no")
+        self.observe(1, "MERGED", "a" * 40, attention.epoch("2026-01-15T09:30:00Z") + 60)
+        with attention.records_lock():
+            sweeping = threading.Thread(target=attention.prepare, args=(config,))
+            sweeping.start()
+            sweeping.join(0.5)
+            self.assertTrue(sweeping.is_alive())
+            self.assertTrue(path.exists())
+        sweeping.join(10)
+        self.assertFalse(path.exists())
+        self.assertEqual(json.loads((attention.incidents_dir() / "acked" / path.name).read_text())["overtaken"]["by"], "merged")
+
     def test_the_records_lock_nests_in_one_thread_and_excludes_others(self):
         self.on()
         attention.incidents_dir().mkdir(parents=True, exist_ok=True)
@@ -599,6 +613,7 @@ class Attention(unittest.TestCase):
     def test_an_unreadable_incident_directory_is_reported_and_not_counted_as_empty(self):
         config = self.on()
         self.record("declined", "fix", 7, summary="no")
+        self.observe(7, "MERGED", "a" * 40, attention.epoch("2026-01-15T09:30:00Z") + 60)
         attention.incidents_dir().chmod(0o300)
         self.addCleanup(lambda: attention.incidents_dir().exists() and attention.incidents_dir().chmod(0o700))
         if os.access(attention.incidents_dir(), os.R_OK):
@@ -608,6 +623,7 @@ class Attention(unittest.TestCase):
         attention.prepare(config)
         self.assertIn("could not be listed", attention.prepared()["error"])
         attention.incidents_dir().chmod(0o700)
+        self.assertTrue((attention.incidents_dir() / "declined-fix-7.json").exists())
         attention.incidents_dir().rename(self.root / "elsewhere")
         self.assertEqual(self.listed()["items"], [])
 
@@ -679,6 +695,28 @@ class Attention(unittest.TestCase):
         acked = attention.incidents_dir() / "acked"
         self.assertEqual((acked / f"{path.name}.1").read_text(), text)
         self.assertEqual(json.loads((acked / path.name).read_text())["summary"], "again")
+
+    def test_the_sweep_archives_a_forgejo_record_merged_on_its_own_forge_and_not_its_github_namesake(self):
+        config = self.on()
+        origin = "https://forge.example"
+        github_record = self.record("declined", "fix", 412, summary="github")
+        on_forgejo = self.record("declined", "fix", 412, forge=dict(kind="forgejo", url=origin), repository_id=1,
+                                 suffix=".0123456789ab", summary="forgejo")
+        self.record("declined", "fix", 412, forge=dict(kind="forgejo", url=origin), repository_id=1,
+                    suffix=".0123456789ab", acked=True, summary="earlier")
+        self.observe(412, "OPEN", "a" * 40, attention.epoch("2026-01-15T09:30:00Z") + 60)
+        self.forgejo.side_effect = lambda at, path: dict(state="closed", merged=True, merged_at="2026-01-16T00:00:00Z",
+                                                         head=dict(sha="a" * 40))
+        self.github.side_effect = lambda path, **_: dict(state="open", merged_at=None, head=dict(sha="a" * 40))
+        self.listed(lookup=True)
+        attention.prepare(config)
+        acked = attention.incidents_dir() / "acked"
+        self.assertTrue(github_record.exists())
+        self.assertFalse(on_forgejo.exists())
+        swept = json.loads((acked / on_forgejo.name).read_text())
+        self.assertEqual((swept["summary"], swept["overtaken"]["by"]), ("forgejo", "merged"))
+        self.assertEqual(json.loads((acked / f"{on_forgejo.name}.1").read_text())["summary"], "earlier")
+        self.assertFalse((acked / github_record.name).exists())
 
     def test_a_failing_forge_leaves_the_other_forges_lookups_to_go_ahead(self):
         self.on()
@@ -941,7 +979,7 @@ class Attention(unittest.TestCase):
             attention.prepare(config)
         self.assertEqual(attention.prepared()["error"], "OSError: unreadable")
 
-    def controller_pass(self):
+    def controller_pass(self, workers=()):
         published, handlers = {}, {}
 
         def publish(path, value):
@@ -959,7 +997,7 @@ class Attention(unittest.TestCase):
                 collect_ci_results=Mock(),
                 worker_config=Mock(return_value=["w1"]),
                 start_workers=Mock(),
-                worker_statuses=Mock(return_value=[]),
+                worker_statuses=Mock(return_value=list(workers)),
                 worker_memory=Mock(return_value=None),
                 atomic=publish,
             ),
@@ -983,6 +1021,136 @@ class Attention(unittest.TestCase):
             status = self.controller_pass()
         self.assertEqual((status["error"], status["active_worker_limit"]), (None, 1))
         self.assertIn("unreadable", attention.prepared()["error"])
+
+    def test_a_halt_shows_the_remedy_and_forge_name_host_defines(self):
+        store.update_host(workers_enabled=True, max_workers=1)
+        store.atomic(store.state_dir() / "workers/w1.json", dict(
+            id="w1", state="halted", alive=False, halt_reason="forgejo:account-halt", failure_reason="HTTP 403"))
+        remedies = dict(host.HALT_REMEDY, **{"account-halt": dict(forgejo="Ask the instance")})
+        with patch.object(host, "HALT_REMEDY", remedies), patch.object(host, "FORGE_NAMES", dict(forgejo="The forge")):
+            text = self.listed()["items"][0]["text"]
+        self.assertEqual(text, "The forge account-halt: HTTP 403\nAsk the instance, then clear the halt; "
+                               "the worker stays stopped until then.")
+
+    def test_a_forgejo_halt_is_listed_with_its_forge_and_the_forgejo_remedy(self):
+        store.update_host(workers_enabled=True, max_workers=1)
+        store.atomic(store.state_dir() / "workers/w1.json", dict(
+            id="w1", state="halted", alive=False, halt_reason="forgejo:invalid-credentials",
+            failure_reason="Forgejo https://forge.example rejected the credential for user 3 (HTTP 401); issue a new token"))
+        self.assertEqual([(i["id"], i["forge"]) for i in self.listed()["items"]], [("w1", "forgejo")])
+        code, text = self.cli("attention", "box")
+        self.assertIn("== w1  (halted)\n   Forgejo invalid-credentials: Forgejo https://forge.example rejected", text)
+        self.assertIn("   Issue a new Forgejo token for the worker's user and write it to the file "
+                      "TAUCETI_FORGEJO_TOKEN_FILE names on the host, then clear the halt", text)
+        self.assertIn("   Next step: tauceti-fleet clear-halt box w1\n", text)
+        self.assertNotIn("gh auth", text)
+
+    def test_a_halted_worker_is_listed_with_its_reason_and_command_on_a_host_with_nothing_set(self):
+        store.update_host(workers_enabled=True, max_workers=2)
+        halted = dict(id="w2", state="halted", alive=False, detail="rc=84", halt_reason="account-halt",
+                      failure_reason="GitHub reports the account suspended\x1b[2J")
+        for row in (dict(id="w1", state="running", alive=True), halted):
+            store.atomic(store.state_dir() / "workers" / f"{row['id']}.json", row)
+        self.record("declined", "fix", 7, at="2026-01-15T09:30:00Z", summary="no")
+        value = self.listed()
+        self.assertEqual([(i["source"], i["id"], i["kind"], i["command"]) for i in value["items"]],
+                         [("halt", "w2", "halted", ["clear-halt", "w2"])])
+        code, text = self.cli("attention", "box")
+        self.assertIn("== w2  (halted)\n   GitHub account-halt: GitHub reports the account suspended [2J\n"
+                      "   Have GitHub lift the suspension or lock on the worker's account, then clear the halt", text)
+        self.assertIn("   Next step: tauceti-fleet clear-halt box w2\n", text)
+        self.assertNotIn("Acknowledge with", text)
+        self.assertEqual(self.listed(ack="all")["acknowledged"], [])
+        self.on()
+        self.assertEqual([i["id"] for i in self.listed()["items"]], ["w2", "7"])
+        self.assertIn("Acknowledge with", self.cli("attention", "box")[1])
+        store.update_host(incidents=None)
+
+        self.controller_pass(host.worker_statuses())
+        with patch.object(host.ci_overview, "cached", return_value={}):
+            self.assertEqual(host.rpc(dict(action="status"))["attention"], dict(at=ANY, count=1, kinds={"halted": 1}))
+            self.controller_pass()
+            self.assertNotIn("attention", host.rpc(dict(action="status")))
+        self.assertFalse(attention.summary_path().exists())
+
+    def test_controller_archives_overtaken_records_as_overtaken_without_asking_github(self):
+        config = self.on(workers_enabled=True, max_workers=1)
+        at = attention.epoch("2026-01-15T09:30:00Z")
+        for pr in (1, 2, 3, 4, 5):
+            self.record("declined", "fix", pr, summary="no")
+        text = (attention.incidents_dir() / "declined-fix-1.json").read_text()
+        self.observe(1, "MERGED", "a" * 40, at + 60)
+        self.observe(2, "CLOSED", "a" * 40, at + 60)
+        self.observe(3, "OPEN", "b" * 40, at + 60)
+        self.observe(4, "OPEN", "a" * 40, at + 60)
+        store.atomic(attention.notes_path("declined-fix-1.json"), dict(version=1, prs={}))
+        self.listed(ack="5")
+        self.controller_pass()
+        acked = attention.incidents_dir() / "acked"
+        self.assertEqual(sorted(p.name for p in attention.incidents_dir().glob("*.json")),
+                         ["declined-fix-2.json", "declined-fix-3.json", "declined-fix-4.json"])
+        self.assertEqual({p.name: json.loads(p.read_text()).get("overtaken", {}).get("by") for p in acked.iterdir()},
+                         {"declined-fix-1.json": "merged", "declined-fix-5.json": None})
+        swept = json.loads((acked / "declined-fix-1.json").read_text())
+        self.assertEqual(dict(swept, overtaken=None), dict(json.loads(text), overtaken=None))
+        self.assertIsNotNone(attention.epoch(swept["overtaken"]["at"]))
+        self.assertFalse(attention.notes_path("declined-fix-1.json").exists())
+        self.assertEqual((attention.prepared().get("error"), attention.prepared()["count"]), (None, 1))
+        self.assertEqual(sorted(c["cleared"] for c in self.listed()["cleared"]), ["closed", "new head"])
+
+        self.observe(4, "MERGED", "a" * 40, at + 120)
+        judged = [i for i in attention.incident_items(config) if i.get("cleared")]
+        later = self.record("declined", "fix", 4, at="2026-01-15T12:00:00Z", summary="again")
+        attention.incident_sweep(config, judged)
+        self.assertEqual(json.loads(later.read_text())["summary"], "again")
+        self.assertFalse((acked / "declined-fix-4.json").exists())
+        self.assertEqual(self.github.call_count, 0)
+
+    def test_sweep_keeps_a_record_the_worker_rewrites_while_the_old_one_is_archived(self):
+        config = self.on()
+        at = attention.epoch("2026-01-15T09:30:00Z")
+        self.record("declined", "fix", 1, summary="old")
+        self.record("declined", "fix", 1, acked=True, summary="earlier")
+        self.observe(1, "MERGED", "a" * 40, at + 60)
+        judged = [i for i in attention.incident_items(config) if i.get("cleared")]
+        write = store.atomic
+
+        def worker_writes_first(path, value):
+            self.record("declined", "fix", 1, head="b" * 40, at="2026-01-15T09:32:00Z", summary="new")
+            write(path, value)
+
+        with patch.object(attention, "atomic", worker_writes_first):
+            attention.incident_sweep(config, judged)
+        acked = attention.incidents_dir() / "acked"
+        live = json.loads((attention.incidents_dir() / "declined-fix-1.json").read_text())
+        self.assertEqual((live["summary"], live["head"]), ("new", "b" * 40))
+        self.assertEqual(json.loads((acked / "declined-fix-1.json").read_text())["overtaken"]["by"], "merged")
+        self.assertEqual(json.loads((acked / "declined-fix-1.json.1").read_text())["summary"], "earlier")
+
+    def test_a_closed_record_stays_live_through_the_sweep_and_is_listed_when_it_reopens(self):
+        config = self.on()
+        self.record("declined", "fix", 7, summary="no")
+        state = dict(value="closed")
+        self.github.side_effect = lambda path, **_: dict(state=state["value"], merged_at=None, head=dict(sha="a" * 40))
+        self.assertEqual(self.listed(lookup=True)["items"], [])
+        attention.prepare(config)
+        self.assertTrue((attention.incidents_dir() / "declined-fix-7.json").exists())
+        state["value"] = "open"
+        self.assertEqual([i["id"] for i in self.listed(lookup=True)["items"]], ["7"])
+
+    def test_sweep_puts_back_a_record_rewritten_before_it_moved_and_restores_the_earlier_one(self):
+        config = self.on()
+        at = attention.epoch("2026-01-15T09:30:00Z")
+        self.record("declined", "fix", 1, summary="old")
+        self.record("declined", "fix", 1, acked=True, summary="earlier")
+        self.observe(1, "MERGED", "a" * 40, at + 60)
+        judged = [i for i in attention.incident_items(config) if i.get("cleared")]
+        self.record("declined", "fix", 1, head="b" * 40, at="2026-01-15T09:32:00Z", summary="new")
+        attention.incident_sweep(config, judged)
+        acked = attention.incidents_dir() / "acked"
+        self.assertEqual(json.loads((attention.incidents_dir() / "declined-fix-1.json").read_text())["summary"], "new")
+        self.assertEqual(sorted(p.name for p in acked.iterdir()), ["declined-fix-1.json"])
+        self.assertEqual(json.loads((acked / "declined-fix-1.json").read_text())["summary"], "earlier")
 
 
 if __name__ == "__main__":

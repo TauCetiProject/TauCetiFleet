@@ -1,7 +1,8 @@
 """What on a host is waiting for a person, gathered from a small set of sources.
 
-A source lists items and may acknowledge one. The first source is the worker's incident
-records (its docs/incidents.md): Fleet names the directory, the workers write into it.
+A source lists items and may acknowledge one. The incident source reads the worker's incident
+records (its docs/incidents.md): Fleet names the directory, the workers write into it. The halt
+source reads what the host already reports: workers stopped by an identity halt.
 """
 
 import fcntl
@@ -249,29 +250,100 @@ def records_lock():
         os.close(fd)
 
 
-def incident_ack(config, item):
-    """Move the live record to `acked/<name>`, the one name the worker's hold reads there. An earlier
-    record of that name stays as `acked/<name>.<n>`, which the worker does not read."""
-    source, acked = incidents_dir() / item["record"], incidents_dir() / "acked"
-    target = acked / item["record"]
+def archive(name):
+    """Move the live record to `acked/<name>`, the one name the worker's hold reads there, and return
+    where an earlier record of that name was kept, as `acked/<name>.<n>`, which the worker does not read.
+    The caller holds `records_lock()`."""
+    source, acked = incidents_dir() / name, incidents_dir() / "acked"
+    target = acked / name
     acked.mkdir(mode=0o700, exist_ok=True)
+    aside = None
+    if target.exists() and source.exists():
+        n = 1
+        while True:
+            try:
+                os.link(target, acked / f"{name}.{n}")
+                aside = acked / f"{name}.{n}"
+                break
+            except FileExistsError:
+                n += 1
+    try:
+        os.replace(source, target)
+    except OSError:
+        if aside is not None:
+            aside.unlink(missing_ok=True)
+        raise
+    return aside
+
+
+def incident_ack(config, item):
     with records_lock():
-        aside = None
-        if target.exists() and source.exists():
-            n = 1
-            while True:
-                try:
-                    os.link(target, acked / f"{item['record']}.{n}")
-                    aside = acked / f"{item['record']}.{n}"
-                    break
-                except FileExistsError:
-                    n += 1
+        archive(item["record"])
+
+
+def incident_sweep(config, items):
+    """Archive the records whose pull request has merged, marked as overtaken. A closed pull request
+    can reopen and a moved one can return to the record's head, so those stay live for `--lookup`."""
+    for item in items:
+        if item.get("cleared") != "merged":
+            continue
+        # The lock covers the put-back too: it restores the archived name an acknowledgement would set aside.
+        with records_lock():
+            sweep_one(item)
+
+
+def sweep_one(item):
+    source, target = incidents_dir() / item["record"], incidents_dir() / "acked" / item["record"]
+    try:
+        aside = archive(item["record"])
+    except OSError:
+        return
+    try:
+        record = json.loads(target.read_text())
+        unchanged = (printable(record.get("last_at"), 20), printable(record.get("head"), 64)) == (item["at"], item["head"])
+    except (OSError, ValueError):
+        record, unchanged = None, False
+    if unchanged:
+        record["overtaken"] = dict(at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), by=item["cleared"])
         try:
-            os.replace(source, target)
-        except OSError:
-            if aside is not None:
-                aside.unlink(missing_ok=True)
-            raise
+            atomic(target, record)
+        except (OSError, ValueError):
+            pass
+        notes_path(item["record"]).unlink(missing_ok=True)
+        return
+    # The worker rewrote the record for a later round since it was judged: put it back unless an
+    # even later write has taken the live name, which supersedes it as the worker's own replace would.
+    try:
+        try:
+            os.link(target, source)
+        except FileExistsError:
+            pass
+        if aside is not None:
+            os.replace(aside, target)
+        else:
+            target.unlink()
+    except OSError:
+        return
+
+
+def halt_items(config):
+    from . import host  # host imports this module
+
+    items = []
+    for worker in host.worker_statuses():
+        if worker.get("state") == "halted":
+            wid = printable(worker["id"], 100)
+            reason = worker.get("halt_reason")
+            forge, verdict = host.halt_forge(reason)
+            remedy = host.HALT_REMEDY.get(verdict, {}).get(forge) if reason else None
+            head = f"{host.FORGE_NAMES.get(forge, forge)} {verdict}" if reason else ""
+            text = ": ".join(str(v) for v in (head, worker.get("failure_reason")) if v) or "reason not recorded"
+            items.append(dict(
+                source="halt", id=wid, kind="halted", forge=forge if reason else None, command=["clear-halt", wid],
+                text=printable(text, 1000) + "\n" + (f"{remedy}, then clear the halt; the worker stays stopped until then."
+                                                     if remedy else "The worker stays stopped; clear the halt once the account is in order."),
+            ))
+    return items
 
 
 def ask(config, repository, number, *, named, forge="github", origin=GITHUB):
@@ -411,11 +483,14 @@ def merge_notes(record, values):
         os.close(fd)
 
 
-# name -> how to list its items, and optionally how to acknowledge one and how to ask the forges about them.
+# name -> how to list its items, and optionally how to acknowledge one, how to ask the forges about
+# them, and how the controller puts away the ones that have cleared.
 # An item is a dict with `source`, `id` (what --ack takes), `kind` and `text`; `cleared` names what
-# overtook it. A source whose items only clear by themselves has no `ack`.
+# overtook it. `command` is the tauceti-fleet subcommand that settles it and the arguments that
+# follow the host. A source whose items only clear by themselves has no `ack`.
 SOURCES = {
-    "incident": dict(items=incident_items, ack=incident_ack, lookup=incident_lookup),
+    "halt": dict(items=halt_items),
+    "incident": dict(items=incident_items, ack=incident_ack, lookup=incident_lookup, sweep=incident_sweep),
 }
 
 
@@ -458,16 +533,30 @@ def summarize(value):
     return dict(at=time.time(), count=len(value["items"]), kinds=kinds)
 
 
-def prepare(config):
-    """Write the count `status` shows. A failure is reported there and never reaches the controller."""
+def publish(config, value):
+    """Keep the summary only where there is something to show, so `status` on other hosts is unchanged."""
     try:
+        if enabled(config) or value.get("count") or "error" in value:
+            atomic(summary_path(), value)
+        else:
+            summary_path().unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def prepare(config):
+    """The controller's minute: put away what has cleared, then write the count `status` shows.
+
+    Makes no GitHub request. A failure is reported in `status` and never reaches the controller.
+    """
+    try:
+        for source in SOURCES.values():
+            if source.get("sweep"):
+                source["sweep"](config, [i for i in source["items"](config) if i.get("cleared")])
         value = summarize(listing(config))
     except Exception as exc:
         value = dict(at=time.time(), error=f"{type(exc).__name__}: {exc}"[:200])
-    try:
-        atomic(summary_path(), value)
-    except OSError:
-        pass
+    publish(config, value)
 
 
 def prepared():
@@ -493,10 +582,7 @@ def host_action(payload):
                 looked = dict(asked=looked["asked"] + answer["asked"], error=looked["error"] or answer["error"])
         result["lookup"] = looked
     value = listing(config)
-    try:
-        atomic(summary_path(), summarize(value))
-    except OSError:
-        pass
+    publish(config, summarize(value))
     return dict(value, **result)
 
 
@@ -553,6 +639,9 @@ def display(name, value):
                   + ("" if item["forge"] == "github" else "; --lookup reads Forgejo anonymously"))
         if item.get("transcript"):
             print("   transcript: " + item["transcript"])
+        command = item.get("command")
+        if command:
+            print("   Next step: " + " ".join(["tauceti-fleet", command[0], name, *command[1:]]))
         print()
     if not value["items"]:
         print("Nothing needs you.")
@@ -562,7 +651,7 @@ def display(name, value):
     unseen = sum("pr" in item and item.get("observed_at") is None for item in value["items"])
     if unseen and not looked:
         print(f"This host has no pull request state newer than the record for {unseen} of these; --lookup asks its forge.")
-    if value["items"]:
+    if any(SOURCES.get(item["source"], {}).get("ack") for item in value["items"]):
         print(f"Acknowledge with: tauceti-fleet attention {name} --ack <PR number> | <ack id> | all")
     if not value.get("incidents"):
         print('Incident records are off for this host; the profile key "incidents" turns them on.')
