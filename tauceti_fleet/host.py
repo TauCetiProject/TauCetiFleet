@@ -306,11 +306,14 @@ def refresh_worker_memory(config, caps, memory, *, ci_busy=False, share=1):
     memory["high"] = int((cg / "memory.high").read_text())
 
 
-def host_share(config, heartbeat, *, ci_busy):
-    """This install's part of a machine that other accounts' installs also use; None without shared_host_dir."""
+def host_share(config, claims, slots, *, stale=False):
+    """This install's part of a machine that other accounts' installs also use; None without shared_host_dir.
+
+    `claims` is the shared_host.Heartbeat that renews this install's claim between cycles.
+    """
     directory = config.get("shared_host_dir")
     if not directory:
-        heartbeat.clear()
+        claims.clear()
         return None
     from . import schedule
 
@@ -318,15 +321,20 @@ def host_share(config, heartbeat, *, ci_busy):
     admitting = config["workers_enabled"] and not schedule.state(config).get("reason")
     workers = max(config["max_workers"] if admitting else 0,
                   sum(bool(w.get("alive")) for w in worker_statuses()))
-    return heartbeat.step(directory, config["machine_id"], workers=workers, ci_busy=ci_busy)
+    return claims.step(directory, config["machine_id"], workers=workers,
+                       ci_busy=observed_ci_busy(slots, config, stale=stale))
 
 
-def observed_ci_busy(slots, config):
-    """Whether a CI job runs in this install, from this machine's records and announcements alone."""
+def observed_ci_busy(slots, config, *, stale=False):
+    """Whether a CI job runs in this install, from this machine's records and announcements alone.
+
+    While the runner list is stale every live guest counts as busy, as it does for this install's own reserve.
+    """
     busy = []
     for index in vm.slots_in_use():
         try:
-            busy.append(bool(slots.setdefault(index, CISlot(index)).observe(config).get("busy")))
+            value = slots.setdefault(index, CISlot(index)).observe(config)
+            busy.append(bool(value.get("busy")) or (stale and bool(value)))
         except (FleetError, OSError, ValueError, KeyError):
             # An unreadable record may still belong to a running job.
             busy.append(True)
@@ -1763,7 +1771,7 @@ def daemon():
         applied_targets = None
         last_results = 0
         memory_paused = False
-        heartbeat = shared_host.Heartbeat(announced_ci_busy)
+        claims = shared_host.Heartbeat(announced_ci_busy)
         export = StatusExport()
         drives = drive_io.DriveIO()
         last_tree = 0
@@ -1776,7 +1784,7 @@ def daemon():
             config = host_config()
             try:
                 capacity.controller_config(config)
-                shared = host_share(config, heartbeat, ci_busy=observed_ci_busy(slots, config))
+                shared = host_share(config, claims, slots, stale=grace.stale)
                 caps = resources()
                 if time.time() - last_results >= 60:
                     collect_ci_results(config)
@@ -2000,6 +2008,7 @@ def daemon():
                     break
                 time.sleep(0.5)
         heartbeat.stop()
+        claims.stop()
         if not handover:
             with admission_lock():
                 atomic(

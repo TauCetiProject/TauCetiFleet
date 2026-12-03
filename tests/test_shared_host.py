@@ -11,6 +11,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
+
 from tauceti_fleet import capabilities, cli, host, native_runner, remote, schedule, shared_host, store
 from tauceti_fleet.capabilities import GIB
 
@@ -104,7 +106,7 @@ class SharedHost(unittest.TestCase):
             self.assertEqual((value["error"], value["share"], value["peers"]),
                              (f"this account cannot reach {parent / 'shared'}: PermissionError", 1, 0))
 
-    def run_controller_once(self, available, cgroup):
+    def run_controller_once(self, available, cgroup, *, slots=()):
         handlers = {}
         # Unlike a cgroup file, a regular file keeps the tail of a longer previous value.
         (cgroup / "memory.high").write_text("0")
@@ -116,7 +118,7 @@ class SharedHost(unittest.TestCase):
             patch.object(host, "collect_ci_results"),
             patch.object(host, "start_workers"),
             patch.object(host, "worker_memory", return_value=memory),
-            patch.object(host.vm, "slots_in_use", return_value=[]),
+            patch.object(host.vm, "slots_in_use", return_value=list(slots)),
             patch.object(host.vm, "outstanding", return_value=False),
             patch.object(host.CISlot, "step", return_value={}),
             patch.object(host.signal, "signal", side_effect=handlers.__setitem__),
@@ -263,6 +265,43 @@ class SharedHost(unittest.TestCase):
 
         self.run_controller_offline(clock, runners, stop=1070)
         self.assertEqual(seen, [False, (dict(version=1, expires_at=1075, workers=8, ci_busy=True), True)])
+
+    def test_without_the_setting_the_controller_never_enters_the_sharing_code(self):
+        cgroup = self.root / "cgroup"
+        cgroup.mkdir()
+        store.update_host(workers_enabled=True, max_workers=8)
+        store.atomic(store.state_dir() / "vm.json", dict(busy=True, run_id=7, directory=str(self.root / "guest")))
+        unreachable = AssertionError("sharing code reached without shared_host_dir")
+        publish = host.AdmissionHeartbeat.publish
+        published = []
+        with (
+            patch.object(host.CISlot, "observe", side_effect=unreachable),
+            patch.object(shared_host, "step", side_effect=unreachable),
+            patch.object(shared_host.Heartbeat, "step", side_effect=unreachable),
+            patch.object(host.AdmissionHeartbeat, "publish", autospec=True,
+                         side_effect=lambda beat, value, **kw: (published.append(value), publish(beat, value, **kw))),
+        ):
+            status, _ = self.run_controller_once(70 * GIB, cgroup, slots=[0])
+        self.assertIsNone(status["error"])
+        self.assertNotIn("shared_host", status)
+        self.assertEqual(len(published[-1]["workers"]), 8)
+        self.assertEqual(store.read(store.state_dir() / "admission.json")["reason"], "controller stopped")
+
+    def test_a_live_guest_counts_as_busy_in_the_claim_while_the_runner_list_is_stale(self):
+        store.update_host(workers_enabled=True, max_workers=8, shared_host_dir=str(self.directory))
+        store.atomic(store.state_dir() / "vm.json", dict(busy=False, directory=str(self.root / "guest")))
+        claims = shared_host.Heartbeat()
+        self.addCleanup(claims.stop)
+        config = store.host_config()
+        with patch.object(host.vm, "slots_in_use", return_value=[0]):
+            fresh = host.host_share(config, claims, {}, stale=False)
+            self.assertFalse(self.own_claim()["ci_busy"])
+            held = host.host_share(config, claims, {}, stale=True)
+            self.assertTrue(self.own_claim()["ci_busy"])
+        with patch.object(host.vm, "slots_in_use", return_value=[]):
+            host.host_share(config, claims, {}, stale=True)
+            self.assertFalse(self.own_claim()["ci_busy"])
+        self.assertEqual((fresh["workers"], held["workers"]), (8, 8))
 
     def test_doctor_reports_the_directory_only_when_the_setting_is_present(self):
         def check(config):

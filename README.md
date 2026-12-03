@@ -686,7 +686,8 @@ Each cycle the controller writes `<machine_id>.json` there, mode 0644:
 
 `workers` is the install's worker ceiling while workers are enabled and inside
 any weekly schedule, or the number of its workers still alive if that is larger. `ci_busy` reports a CI job
-running in that install. A claim expires after 15 seconds, so an install whose
+running in that install, or, while its runner list is unavailable, any live CI
+guest, which that install already counts as busy for its own reserve. A claim expires after 15 seconds, so an install whose
 controller has stopped drops out. Each cycle starts by publishing the claim from
 the install's own job records and the job starts its guests have announced,
 before any request to GitHub, and a background thread renews it every five
