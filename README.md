@@ -670,6 +670,18 @@ inventory reads do not authorize cleanup. Job timeouts remain the workflow's
 responsibility. Orphan retirements appear as `ci_orphan_retired` in local events.
 An offline runner that remains registered waits for GitHub's ephemeral-runner
 cleanup; the controller does not infer job completion from lost connectivity.
+
+When the runner inventory fetch fails (a CI broker 503, for instance), the
+controller keeps AI workers admitted for a grace period, 15 minutes by default,
+set by `ci_inventory_grace_seconds` in `host.json` (0 disables it). During the
+grace it starts no CI guest and retires none on inventory evidence, counts every
+live guest as busy for the worker memory reserve, and admits at most the workers
+the last pass with a fresh inventory admitted; memory, schedule, lease and
+manual pauses still apply. It retries the fetch every 10 seconds. Status shows
+the failure under `ci_errors.inventory` and `ci_inventory_grace`, and local
+events record `ci_inventory_unavailable` and `ci_inventory_recovered`. Past the
+grace, or after a controller restart with no good inventory yet, workers pause
+with `controller error; run doctor` until the inventory returns.
 For broker-enrolled hosts, deploy the accompanying broker change before updating
 hosts: inventory observations must retain ownership until explicit retirement,
 so a runner omitted once can appear again on the next observation.
