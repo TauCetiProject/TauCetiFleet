@@ -96,6 +96,11 @@ class MacOS(unittest.TestCase):
             if isinstance(node, ast.FunctionDef):
                 self.assertEqual([a.arg for a in node.args.args + node.args.kwonlyargs],
                                  list(inspect.signature(namesake).parameters), f"{module}.{node.name}")
+            else:
+                # The daemon constructs a marked class, so its constructor must match too.
+                init = next(n for n in node.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
+                self.assertEqual([a.arg for a in init.args.args[1:] + init.args.kwonlyargs],
+                                 list(inspect.signature(namesake).parameters), f"{module}.{node.name}")
 
     def test_the_mark_keeps_the_systemd_body_on_linux(self):
         systemd = subprocess.CompletedProcess([], 0, stdout="MainPID=7\nRestart=on-failure\n")
