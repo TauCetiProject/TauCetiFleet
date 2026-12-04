@@ -16,7 +16,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import capabilities, capacity, lean_guest, lean_pressure, lean_runtime, lean_statistics, native_inside
+from . import capabilities, capacity, ci_tree, ci_tree_guest, lean_guest, lean_pressure, lean_runtime, lean_statistics, native_inside
 from .process import executable, run
 from .store import FleetError, atomic, data_dir, host_config, locked, read, state_dir
 
@@ -260,7 +260,7 @@ def remove_root(root):
         raise FleetError("Native filesystem cleanup is incomplete; retain instance ownership")
 
 
-def stage(directory, jit, *, infra=False):
+def stage(directory, jit, *, infra=False, shared_tree=None):
     """Stage a small durable launch intent; allocate OS/workspace inside its unit.
 
     `infra=True` uses the infra image and omits the Lean pressure gate's job
@@ -272,7 +272,7 @@ def stage(directory, jit, *, infra=False):
     (directory / "control/jit").write_text(jit)
     (directory / "control/jit").chmod(0o600)
     atomic(directory / "native.json", dict(image=value, disk_budget_gib=native_inside.DISK_BUDGET_GIB, memory_gib=MEMORY_GIB,
-                                           lean_runtime=not infra))
+                                           lean_runtime=not infra, **({"shared_tree": shared_tree} if shared_tree else {})))
     return dict(runtime=RUNTIME, native_image_sha256=value["sha256"], workspace_storage="disk",
                 disk_budget_gib=native_inside.DISK_BUDGET_GIB, memory_max_gib=MEMORY_GIB,
                 vcpus=os.cpu_count(), memory_gib=MEMORY_GIB, memory_is_limit=True)
@@ -286,7 +286,8 @@ def materialize(directory):
     root = directory / "rootfs"
     run(["unshare", "--user", "--map-auto", "--map-root-user", "cp", "-a", "--reflink=auto", source, root], timeout=120)
     for name, module in (("tauceti_lean_guest.py", lean_guest), ("tauceti_lean_statistics.py", lean_statistics),
-                         ("tauceti-lean", lean_pressure), ("tauceti_native_inside.py", native_inside)):
+                         ("tauceti-lean", lean_pressure), ("tauceti_native_inside.py", native_inside),
+                         ("tauceti_ci_tree.py", ci_tree_guest)):
         target = root / "usr/local/bin" / name
         target.write_text(Path(module.__file__).read_text())
         target.chmod(0o755)
@@ -324,6 +325,8 @@ def cleanup(value, *, asynchronous=False):
         result = run(["systemctl", "--user", "is-active", value["unit"]], check=False)
         if result.returncode not in (3, 4):
             raise FleetError("Native unit has not stopped; retain instance ownership")
+    # The unit (KillMode=control-group) and so every process that could use the entry is gone.
+    ci_tree.release(directory.name)
     if not directory.exists():
         return True
     evidence = state_dir() / "native-results" / directory.name
@@ -337,7 +340,9 @@ def cleanup(value, *, asynchronous=False):
         (evidence / "telemetry").mkdir(exist_ok=True)
         telemetry = directory / "control/telemetry"
         if not telemetry.is_symlink():
-            for name in ("phases.tsv", "lake-build.log", "ci-host-resources.json", "runner-diagnostic.log", "artifact-mappings.json"):
+            for name in ("phases.tsv", "lake-build.log", "ci-host-resources.json", "runner-diagnostic.log", "artifact-mappings.json",
+                         # The Tools consumer's trusted record: shared-tree hit or miss, upper-layer size, verdict.
+                         "shared-tree.json"):
                 copy_diagnostic(telemetry / name, evidence / "telemetry" / name)
         atomic(evidence / "archived.json", dict(at=time.time()))
         # Bounded small evidence; live roots and their ownership are separate.
@@ -553,6 +558,25 @@ def inside(directory):
     view.mkdir(parents=True, exist_ok=True)
     run([mount, "--bind", directory / "memory-view", view])
     run([mount, "-o", "remount,bind,ro", view])
+    native = read(directory / "native.json", {})
+    shared = ci_tree.guest_bind(native.get("shared_tree"))
+    if shared is not None:
+        # One leased entry, never the whole pool: an entry published later cannot be used
+        # unpinned. Read-only, no set-ID or devices; the lease outlives every process here.
+        target = root / ci_tree.GUEST_PATH.lstrip("/")
+        target.mkdir(parents=True, exist_ok=True)
+        run([mount, "--bind", shared, target])
+        run([mount, "-o", "remount,bind,ro,nosuid,nodev", target])
+    tree = ci_tree.builder_tree(native.get("ci_tree_builder"))
+    if tree is not None:
+        # The builder writes its .lake straight to the pool's staging tree, so removing the
+        # guest's rootfs leaves it in place and publication is a rename.
+        workspace = root / ci_tree.WORKSPACE.lstrip("/")
+        for path in (workspace.parent.parent, workspace.parent, workspace, workspace / "pr", workspace / "pr/.lake"):
+            path.mkdir(exist_ok=True)
+            os.chown(path, 1000, 1000)
+        run([mount, "--bind", tree, workspace / "pr/.lake"])
+        os.chown(tree, 1000, 1000)
     run([mount, "-t", "tmpfs", "-o", "mode=755,size=16M", "tmpfs", root / "dev"])
     for name in ("null", "zero", "full", "random", "urandom", "tty"):
         (root / "dev" / name).touch()
@@ -580,6 +604,53 @@ def inside(directory):
     os.execve("/usr/bin/python3", ["python3", "/usr/local/bin/tauceti_native_inside.py"],
               dict(PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", HOME="/root", LANG="C.UTF-8",
                    TAUCETI_NATIVE_PRESSURE_FD=os.environ["TAUCETI_NATIVE_PRESSURE_FD"]))
+
+
+IO_COUNTERS = ("rbytes", "wbytes", "rios", "wios", "dbytes", "dios")
+
+
+def job_io(group, directory):
+    """The job unit's cumulative block I/O on the instance filesystem's device.
+
+    The unit's `io.stat` lists the filesystem device (an md array, say) and the member
+    drives under it, so summing every row would count writes twice. Report the
+    filesystem's own row and keep the rest for the record. Writeback the kernel
+    attributes to the unit is included; XFS log writes and unlinks done by the
+    asynchronous cleanup unit are not.
+    """
+    if group is None:
+        return None
+    try:
+        devices = {}
+        for line in (group / "io.stat").read_text().splitlines():
+            name, *fields = line.split()
+            # Only the standard counters; optional fields such as `depth=max` are not numbers.
+            values = dict(field.split("=", 1) for field in fields if "=" in field)
+            devices[name] = {key: int(values[key]) for key in IO_COUNTERS if values.get(key, "").isdigit()}
+        device = os.stat(directory).st_dev
+        name = f"{os.major(device)}:{os.minor(device)}"
+        own = devices.get(name)
+        if own is None:
+            # A partition's writes are accounted to its whole disk.
+            parent = Path(f"/sys/dev/block/{name}/..").resolve() / "dev"
+            if parent.is_file():
+                own = devices.get(parent.read_text().strip())
+        return dict(device=name, at=time.time(), filesystem=own, devices=devices)
+    except (OSError, ValueError):
+        return None
+
+
+def count_files(root, timeout=60):
+    """Inodes in the instance root at job end: what cleanup is about to unlink."""
+    started = time.monotonic()
+    try:
+        output = run(["unshare", "--user", "--map-auto", "--map-root-user", "du", "-sx", "--inodes", root],
+                     timeout=timeout, check=False)
+        # du exits 1 after unreadable or vanished entries but still prints its total.
+        total = int(output.stdout.split()[0]) if output.returncode in (0, 1) and output.stdout.strip() else None
+        return dict(inodes=total, partial=output.returncode == 1, seconds=round(time.monotonic() - started, 1))
+    except (FleetError, ValueError, IndexError):
+        return dict(inodes=None, partial=False, seconds=round(time.monotonic() - started, 1))
 
 
 def serve(directory, *, offline=False):
@@ -692,6 +763,7 @@ def serve(directory, *, offline=False):
         if not offline and not requested_stop and not failed and code == 0 and not any(
                 str(json.loads(line).get("run_id", "")).isdigit() for line in history):
             failed = dict(reason="native runner exited without a job")
+        group = None
         try:
             relative = next(line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines() if line.startswith("0::"))
             group = Path("/sys/fs/cgroup") / relative.lstrip("/")
@@ -699,12 +771,23 @@ def serve(directory, *, offline=False):
             memory_events = (group / "memory.events").read_text()
         except (OSError, ValueError, StopIteration):
             peak, memory_events = None, None
-        atomic(directory / "native-result.json", dict(started_at=started, ended_at=time.time(), exit_code=code,
-                                                     infrastructure_error=failed, requested_stop=requested_stop,
-                                                     memory_peak_bytes=peak, memory_events=memory_events))
+        result = dict(started_at=started, ended_at=time.time(), exit_code=code,
+                      infrastructure_error=failed, requested_stop=requested_stop,
+                      memory_peak_bytes=peak, memory_events=memory_events,
+                      io=job_io(group, directory))
+        # The terminal result is durable before any optional measurement.
+        atomic(directory / "native-result.json", result)
+        # A requested stop has only TimeoutStopSec to exit: measure nothing then.
         if (directory / "rootfs").exists() and not requested_stop:
+            result["files"] = count_files(directory / "rootfs")
+            result["io_before_removal"] = job_io(group, directory)
+            atomic(directory / "native-result.json", result)
+            removal = time.monotonic()
             try:
                 remove_root(directory / "rootfs")
+                result["removal_seconds"] = round(time.monotonic() - removal, 1)
+                result["io_after_removal"] = job_io(group, directory)
+                atomic(directory / "native-result.json", result)
             except FleetError:
                 pass  # Ordinary recovery retains ownership and retries cleanup.
         for client in clients:

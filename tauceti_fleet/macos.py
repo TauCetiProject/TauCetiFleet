@@ -249,7 +249,7 @@ class Scaler:
     free memory holds another; workers with a live round in progress cost nothing.
     """
 
-    def __init__(self):
+    def __init__(self, previous=None):
         self.target = 0
         self.decision = {}
 

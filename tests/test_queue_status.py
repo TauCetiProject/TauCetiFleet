@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
+
 from tauceti_fleet import ci_overview, cli, github, hostos, pool_activity, remote, store
 from tauceti_fleet import queue_status as queue
 

@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
+
 from tauceti_fleet import capacity, host, hostos, lean_guest, lean_host, lean_pressure, lean_runtime, store, vm
 
 hostos.MACOS = False
@@ -162,7 +164,7 @@ class HostPressure(unittest.TestCase):
     def test_shared_host_start_permissions_are_bounded_and_demand_driven(self):
         with patch.dict(os.environ, TAUCETI_FLEET_STATE=str(self.root)):
             peers = []
-            for n in range(8):
+            for n in range(20):
                 directory = store.state_dir() / f"vms/guest-{n}"
                 directory.mkdir(parents=True)
                 listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -186,8 +188,10 @@ class HostPressure(unittest.TestCase):
                 publisher.step()
                 frames = [json.loads(c.recv(4096)) for c in clients]
                 admitted = sum(v['permit'] == 1 for v in frames)
-                self.assertGreater(admitted, 0)
-                self.assertLess(admitted, 8)
+                # 50 GiB free: 31 GiB above the two-file margin at 2 GiB per typical
+                # start, a worst file among them still leaves the one-file margin, and
+                # ordinary CI leaves the window's last start to staging (16).
+                self.assertEqual(admitted, 15)
                 publisher.step()
                 frames = [json.loads(c.recv(4096)) for c in clients]
                 self.assertEqual(sum(bool(v['permit']) for v in frames), 0)
@@ -231,7 +235,8 @@ class HostPressure(unittest.TestCase):
             b.settimeout(.1)
             broker.clients.append(a)
             peers.append(b)
-        broker.grant(dict(self.value, permit=broker.request, starts=4))
+        with patch.object(lean_guest, "batch_limit", return_value=256):
+            broker.grant(dict(self.value, permit=broker.request, starts=4))
         self.assertEqual([p.recv(1) for p in peers], [b'1'] * 4)
         self.assertFalse(broker.clients)
 

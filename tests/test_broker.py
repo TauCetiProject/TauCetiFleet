@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
+
 from tauceti_fleet import broker, cli, github, host, hostos, remote, store, vm
 
 hostos.MACOS = False
@@ -157,6 +159,39 @@ class Enrollment(unittest.TestCase):
             with self.assertRaisesRegex(store.FleetError, "Drain"):
                 broker.enroll()
 
+    def test_a_host_running_workers_enrolls_for_ci_without_a_drain(self):
+        prior = store.update_host(profile="science", workers_enabled=True, max_workers=40, ci_allowed=False)
+        with patch.object(broker, "request", return_value=dict(machine_id=prior["machine_id"], runner_group_id=3)), \
+                patch.object(host, "install_service") as install, patch.object(host, "doctor", return_value={}), \
+                patch.object(host, "worker_config"):
+            broker.enroll(code="i" * 64)
+        # A restart would publish empty admissions until the new controller starts.
+        self.assertEqual(install.call_args.kwargs, dict(restart=False))
+        config = store.host_config()
+        self.assertTrue(config["workers_enabled"])
+        self.assertFalse(config["ci_enabled"])
+        self.assertTrue(config["ci_allowed"])
+        self.assertEqual(config["ci_broker_url"], broker.DEFAULT_URL)
+        self.assertEqual((config["profile"], config["max_workers"]), ("science", 40))
+
+    def test_worker_settings_still_need_a_drain_while_workers_run(self):
+        store.update_host(workers_enabled=True, max_workers=40)
+        with self.assertRaisesRegex(store.FleetError, "Drain"):
+            host.configure(dict(max_workers=20))
+        with self.assertRaisesRegex(store.FleetError, "Drain"):
+            host.configure(dict(profile="other"))
+        host.configure(dict(ci_memory_gib=24, ci_vcpus=32))
+        self.assertEqual(store.host_config()["ci_memory_gib"], 24)
+
+    def test_ci_settings_need_a_drain_once_ci_runs(self):
+        store.update_host(workers_enabled=True, ci_enabled=True)
+        with self.assertRaisesRegex(store.FleetError, "Drain"):
+            host.configure(dict(ci_memory_gib=24))
+        store.update_host(ci_enabled=False)
+        store.atomic(store.state_dir() / "vm.json", {"instance": "a" * 16})
+        with self.assertRaisesRegex(store.FleetError, "Drain"):
+            host.configure(dict(ci_memory_gib=24))
+
     def test_draining_guests_and_pending_registrations_must_retire_before_enrollment(self):
         for filename in ("vm.json", "ci-registration.json"):
             with self.subTest(filename=filename):
@@ -249,6 +284,34 @@ class Enrollment(unittest.TestCase):
         self.assertEqual(names[0], names[1])
         self.assertEqual(value["runner_name"], names[0])
         self.assertFalse((store.state_dir() / "ci-registration.json").exists())
+
+    def test_priority_only_registration_keeps_its_choice_across_a_lost_reply(self):
+        config = dict(store.host_config(), ci_broker_url=broker.DEFAULT_URL, ci_kinds=["pr"])
+        store.atomic(store.data_dir() / "images/prepared.json", {"sha256": "a" * 64})
+        requests = []
+
+        def register(config, name):
+            requests.append((name, config.get("ci_priority_only")))
+            if len(requests) == 1:
+                raise store.FleetError("response lost after remote registration")
+            return 7, "single-job-config"
+
+        from tauceti_fleet import native_runner
+
+        with patch.object(native_runner, "choose", return_value=False), patch.object(vm.time, "monotonic", return_value=100) as clock, patch.object(github, "jit_config", side_effect=register), patch.object(vm, "run", return_value=subprocess.CompletedProcess([], 0)), patch.object(vm, "executable", side_effect=lambda name: name), patch.object(vm, "cloud_seed", return_value=self.root / "seed.iso"):
+            with self.assertRaisesRegex(store.FleetError, "response lost"):
+                vm.start(dict(config, ci_priority_only=True))
+            clock.return_value = 160
+            # The priority builds have gone meanwhile; the pending registration is still replayed.
+            value = vm.start(config)
+        self.assertEqual(requests[0], requests[1])
+        self.assertTrue(requests[1][1])
+        self.assertTrue(value["ci_priority_only"])
+        with patch.object(broker, "request", return_value={"runner_id": 7, "encoded_jit_config": "jit"}) as call:
+            github.jit_config(dict(config, ci_priority_only=True), "name")
+            self.assertTrue(call.call_args.kwargs["data"]["priority_only"])
+            github.jit_config(config, "name")
+            self.assertNotIn("priority_only", call.call_args.kwargs["data"])
 
     def test_failed_broker_retirement_preserves_local_ownership_for_retry(self):
         config = dict(store.host_config(), ci_broker_url=broker.DEFAULT_URL)

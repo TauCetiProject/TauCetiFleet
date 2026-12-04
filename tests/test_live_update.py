@@ -10,9 +10,15 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
+
 from tauceti_fleet import cli, host, hostos, remote, store, update
 
 hostos.MACOS = False
+
+# Workers wait rather than start work on a decision expiring further ahead than this
+# (tauceti_worker/fleet_capacity.py, admission_reason).
+WORKER_ADMISSION_AHEAD = 30
 
 
 class LiveUpdate(unittest.TestCase):
@@ -50,7 +56,7 @@ class LiveUpdate(unittest.TestCase):
         self.binary.parent.mkdir(parents=True)
         self.binary.write_text("old launcher")
         self.binary.chmod(0o755)
-        store.atomic(store.state_dir() / "admission.json", dict(workers=["paid-session"], expires_at=time.time() + 15))
+        store.atomic(store.state_dir() / "admission.json", dict(version=1, workers=["paid-session"], expires_at=time.time() + 15))
         store.atomic(store.state_dir() / "ci/slot-0/vm.json", dict(unit="running-guest", runner_id=123))
         self.protected = {path: path.read_bytes() for path in (
             store.config_dir() / "host.json", store.state_dir() / "admission.json",
@@ -445,7 +451,49 @@ class LiveUpdate(unittest.TestCase):
                 update.handover(self.release)
             admission = store.read(store.state_dir() / "admission.json")
             self.assertEqual(admission["workers"], ["paid-session"])
-            self.assertGreater(admission["expires_at"], time.time() + 100)
+            self.assertGreater(admission["expires_at"], time.time() + 15)
+            self.assertLessEqual(admission["expires_at"], time.time() + WORKER_ADMISSION_AHEAD)
+
+    def test_handover_renews_admission_through_a_step_that_blocks_past_its_lifetime(self):
+        path = store.state_dir() / "admission.json"
+        store.atomic(path, dict(version=1, workers=["paid-session"], expires_at=time.time() + 0.3))
+        with update.extending_admission(interval=0.05):
+            time.sleep(0.6)  # a legacy slot lock or a slow systemctl call
+            self.assertGreater(store.read(path)["expires_at"], time.time() + 15)
+        store.atomic(path, dict(version=1, workers=["paid-session"], expires_at=time.time() + 0.3))
+        with update.extending_admission(interval=0.05, limit=0):
+            time.sleep(0.6)
+        self.assertLess(store.read(path)["expires_at"], time.time(), "a stuck handover lets admission expire")
+
+    def test_controller_heartbeat_keeps_renewing_a_decision_the_handover_extended(self):
+        store.update_host(max_workers=2)
+        path = store.state_dir() / "admission.json"
+        published = dict(version=1, workers=["paid-session"], expires_at=time.time() + 5, reason="allowed")
+        store.atomic(path, published)
+        update.extend_admission()
+        self.assertNotEqual(store.read(path), published)
+        renewed = host.renew_admission(published)
+        self.assertIsNotNone(renewed, "the handover's extension is not a newer decision")
+        self.assertEqual(store.read(path), renewed)
+        store.atomic(path, dict(published, workers=[], reason="new worker work paused"))
+        self.assertIsNone(host.renew_admission(published), "a newer denial still wins")
+        store.atomic(path, dict(published, expires_at=time.time() - 1))
+        self.assertIsNone(host.renew_admission(published), "an expired decision is not revived")
+
+    def test_handover_extension_is_one_workers_accept_and_never_revives_expiry(self):
+        path = store.state_dir() / "admission.json"
+        self.assertLess(host.ADMISSION_TTL, WORKER_ADMISSION_AHEAD)
+        store.atomic(path, dict(version=1, workers=["paid-session"], expires_at=time.time() + 5))
+        update.extend_admission()
+        admission = store.read(path)
+        now = time.time()
+        # tauceti_worker.fleet_capacity.admission_reason: expired at or before now, or more
+        # than 30 s ahead, and the worker waits instead of starting work.
+        self.assertTrue(now < admission["expires_at"] <= now + WORKER_ADMISSION_AHEAD, admission)
+        self.assertGreater(admission["expires_at"], now + host.ADMISSION_TTL - 5)
+        store.atomic(path, dict(admission, expires_at=time.time() - 1))
+        update.extend_admission()
+        self.assertLess(store.read(path)["expires_at"], time.time())
 
     def test_hup_during_startup_recovers_an_inactive_controller(self):
         store.atomic(store.state_dir() / "status.json", dict(live_update_protocol=1, controller_pid=42))
