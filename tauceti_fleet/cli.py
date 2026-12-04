@@ -64,6 +64,14 @@ def parser():
     native.add_argument("host")
     native.add_argument("--prepare", action="store_true")
     native.add_argument("--json", action="store_true")
+    tree = sub.add_parser("ci-tree", help="inspect or switch the host's shared read-only CI build tree")
+    tree.add_argument("host")
+    switch = tree.add_mutually_exclusive_group()
+    switch.add_argument("--on", dest="setting", action="store_const", const="on")
+    switch.add_argument("--off", dest="setting", action="store_const", const="off")
+    tree.add_argument("--slots", choices=("all", "even", "odd"),
+                      help="offer entries to all PR slots, or only even- or odd-numbered ones (a same-host control group)")
+    tree.add_argument("--json", action="store_true")
     infra = sub.add_parser("infra-slots", help="run infrastructure-repository CI in slots above the PR slots")
     infra.add_argument("host")
     infra.add_argument("--slots", dest="count", type=int, required=True)
@@ -147,6 +155,16 @@ def parser():
     install_alert = sub.add_parser("install-fleet-alert",
                                    help="check worker progress every minute from this account's systemd timer")
     install_alert.add_argument("--zulip-config", help="mode-0600 Zulip bot configuration; omit to log only")
+    sub.add_parser("spend-alert", add_help=False,
+                   help="check yesterday's Cloudflare usage once and alert when it is unusually expensive")
+    install_spend = sub.add_parser("install-spend-alert",
+                                   help="check yesterday's Cloudflare usage from this account's hourly systemd timer")
+    install_spend.add_argument("--zulip-config", help="mode-0600 Zulip bot configuration; omit to log only")
+    install_spend.add_argument("--token-file", help="mode-0600 Cloudflare API token; omit to use wrangler's login")
+    install_spend.add_argument("--rows-written-threshold", type=int,
+                               help="Durable Object rows written per day (default 30 million)")
+    install_spend.add_argument("--class-a-threshold", type=int,
+                               help="R2 Class A operations per day (default 3 million)")
     for name in ("_host", "_watch-status", "host-daemon", "run-workers", "collect-status"):
         sub.add_parser(name, help=argparse.SUPPRESS)
     return p
@@ -273,6 +291,17 @@ def print_hosts(results):
                 print(f"{name}: {error}")
 
 
+def reports_activity(value):
+    """Whether a host belongs in the fleet activity totals.
+
+    A host with workers disabled and none listed (a CI or queue host) has no
+    activity to prepare; its missing summary must not blank the fleet totals.
+    """
+    if (value.get("activity") or {}).get("available"):
+        return True
+    return value.get("workers_enabled", True) or bool((value.get("status") or {}).get("workers"))
+
+
 def main(argv=None, *, _status_results=None, _standalone=False):
     raw = list(sys.argv[1:] if argv is None else argv)
     if raw[:1] == ["monitoring"]:
@@ -297,6 +326,15 @@ def main(argv=None, *, _status_results=None, _standalone=False):
         from .fleet_alert import install as install_alert
         args = parser().parse_args(raw)
         print(json.dumps(install_alert(args.zulip_config)))
+        return 0
+    if raw[:1] == ["spend-alert"]:
+        from .spend_alert import main as spend_main
+        return spend_main(raw[1:])
+    if raw[:1] == ["install-spend-alert"]:
+        from .spend_alert import install as install_spend
+        args = parser().parse_args(raw)
+        print(json.dumps(install_spend(args.zulip_config, args.token_file, args.rows_written_threshold,
+                                       args.class_a_threshold)))
         return 0
     if raw[:1] == ["install-monitoring"]:
         from .monitoring import install_local
@@ -437,6 +475,8 @@ def main(argv=None, *, _status_results=None, _standalone=False):
                     for variable in args.unset_env or []:
                         changes[variable] = None
                     payload["worker_env"] = changes
+            if args.command == "ci-tree":
+                payload.update(setting=args.setting, slots=args.slots)
             if args.command == "infra-slots":
                 payload.update(count=args.count)
                 if args.pr_slots is not None:
@@ -480,6 +520,18 @@ def main(argv=None, *, _status_results=None, _standalone=False):
                 results[name] = remote.deploy(entry["target"], **options)
                 continue
             try:
+                if action == "ci-tree" and args.slots is not None:
+                    # A host revision without the split ignores `slots` and would then offer the
+                    # tree to every slot. Set the split alone first and require the host to echo
+                    # it before any switch is applied.
+                    split = remote.call(entry["target"], dict(action=action, setting=None, slots=args.slots),
+                                        timeout=90, expected_machine_id=entry["machine_id"])
+                    if split.get("slots") != args.slots:
+                        raise FleetError("this host's revision does not support --slots; update it first")
+                    if args.setting is None:
+                        results[name] = split
+                        continue
+                    payload = dict(payload, slots=None)
                 results[name] = remote.call(
                     entry["target"],
                     payload,
@@ -494,7 +546,9 @@ def main(argv=None, *, _status_results=None, _standalone=False):
             for name, value in results.items():
                 distinct.setdefault(value.get("machine_id", selected[name]["machine_id"]), value)
             if len(distinct) > 1:
-                fleet = activity.combine_status([v.get("activity", {}) for v in distinct.values()])
+                fleet = activity.combine_status(
+                    [v.get("activity", {}) for v in distinct.values() if reports_activity(v)]
+                )
         if args.command == "status":
             from . import ci_overview
 
@@ -573,6 +627,12 @@ def main(argv=None, *, _status_results=None, _standalone=False):
                         if priority:
                             print(f"Staging priority: CPU sleeps off; {priority['headroom_gib']:.1f} GiB RAM headroom "
                                   f"vs {priority['normal_headroom_gib']:.1f} GiB for other CI; first compiler permits")
+                        relief = pressure.get("ci_memory_relief") or {}
+                        if relief.get("guests"):
+                            print(f"CI memory relief: {relief['guests']} CI guests short of compiler starts for "
+                                  "2+ minutes use the staging RAM headroom while no staging guest waits")
+                        elif relief.get("held_for_workers"):
+                            print("CI memory relief: held off while a worker compiler has waited 3+ minutes")
                     if value.get('lean_statistics'):
                         from .lean_statistics import display as show_lean_statistics
 
