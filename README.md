@@ -163,12 +163,50 @@ Claude or Codex subscriptions; each applies to every worker slot:
 | `agent` | `claude`, `codex`, or `auto` (the worker chooses per round); `codex` and `auto` require `subscription`, and `auto` excludes `author_model` and `author_effort` | `claude` |
 | `sandbox` | `host` or `bubble`. The worker runs only review rounds in Bubble and refuses work rounds there, so a `bubble` profile authors nothing. Bubble containers run under the Incus daemon, outside the worker slice, so its memory ceiling and CPU weight do not apply to them and host headroom at admission is their only bound; `doctor` warns | `host` |
 | `pace` | Subscription pacing curve as `time%:budget%` points | the worker's curve |
+| `forges` | The [forges](#forgejo) every worker slot discovers PRs on: `["github"]`, `["forgejo"]` or both | GitHub only |
+| `new_pr_forge` | `github` or `forgejo`, one of `forges`: where new PRs are authored | `github` |
 
 A subscription profile carries no model credential. Sign in to `claude` or
 `codex` as the host account before enabling workers; each worker copies that
 login into its own home once and keeps following that location. Unlike a model change, changing any of these keys on an
 active host requires a drain before repeating `add`. A key removed from the
 profile returns to its default.
+
+### Forgejo
+
+`workers HOST --forgejo-workers N` moves the highest-numbered slots to Forgejo
+alone, and `--maintenance-workers` and `--both-forge-workers` put the lowest on
+both forges with new PRs on Forgejo (see below). `forges` and `new_pr_forge`
+instead select the same forges for every slot, including GitHub or Forgejo
+alone and both with new PRs on GitHub, which the counts cannot express; they
+become the worker's `github`, `forgejo` and `new_pr_forge` keys. A host uses one
+or the other: a nonzero count refuses a profile with either key, and such a
+profile refuses a nonzero count. A profile on both forges that keeps authoring on
+GitHub:
+
+```json
+{
+  "both": {
+    "github_account": "operator",
+    "forges": ["github", "forgejo"]
+  }
+}
+```
+
+Workers read the same Forgejo credential as routed slots,
+`~/.config/tauceti-forgejo/worker-token` on the host, unless the worker
+environment (`workers HOST --env`) sets `TAUCETI_FORGEJO_TOKEN_FILE`. The worker
+knows the canonical TauCeti repository's Forgejo server and native repository
+ID; for another repository set `TAUCETI_FORGEJO_ORIGIN`, `TAUCETI_FORGEJO_REPO`,
+`TAUCETI_FORGEJO_REPOSITORY_ID` and `TAUCETI_FORGEJO_TOKEN_FILE` there. `add`
+and `--env` refuse a combination the worker would refuse: a missing origin,
+repository ID or token outside the canonical repository, and `TAUCETI_PR` with
+both forges. Workers on Forgejo still use their GitHub login for author claims,
+the review archive and the roadmap, review, data and claims repositories, so the
+profile's GitHub credential stays required. `doctor` blocks enabling workers
+until the installed worker reports source selection and the credential is
+present and private; `status` prints the selected forges. Changing either key
+takes a drain before repeating `add`.
 
 ## Protected roadmap capacity
 

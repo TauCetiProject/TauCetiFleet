@@ -260,7 +260,7 @@ def profile(name):
     allowed = {"github_account", "max_open_prs", "runner_group_id", "github_state_url"}
     result = {k: v for k, v in value.items() if k in allowed}
     # Always sent, so removing one of these keys from a profile returns the host to its default.
-    for key in ("author_model", "author_effort", "agent", "claude_billing", "sandbox", "pace"):
+    for key in ("author_model", "author_effort", "agent", "claude_billing", "sandbox", "pace", "forges", "new_pr_forge"):
         result[key] = value.get(key)
     credentials = {}
     for name in ("anthropic_api_key_file", "github_token_file", "ci_token_file", "github_state_token_file"):

@@ -658,6 +658,143 @@ class Isolated(unittest.TestCase):
         self.assertEqual(fields["agent"], "auto")
         self.assertFalse({"author_model", "author_effort"} & set(fields))
 
+    def doctor_checks(self, protocol):
+        def probe(argv, **_):
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(protocol) if argv[-1] == "_fleet-protocol" else "0")
+
+        with (
+            patch.object(capabilities, "resources", return_value=dict(cpus=8, memory_total=64 * 1024**3, memory_available=64 * 1024**3)),
+            patch.object(capabilities, "run", side_effect=probe),
+            patch.object(capabilities, "executable", side_effect=lambda name: "/fake/tauceti" if name == "tauceti" else None),
+            patch.object(capabilities.os, "open", side_effect=PermissionError),
+        ):
+            return {c["name"]: c for c in capabilities.doctor(store.host_config(), probe=False)["checks"]}
+
+    def test_forge_selection_rejects_what_the_worker_rejects(self):
+        store.host_config()
+        rejected = [
+            (dict(forges="forgejo"), "forges must be a list"),
+            (dict(forges=["gitlab"]), r"unknown forge\(s\): gitlab; use github and/or forgejo"),
+            (dict(forges=[]), "at least one of github, forgejo"),
+            (dict(forges=["github", "github"]), "more than once"),
+            (dict(new_pr_forge="gitlab"), "new_pr_forge must be github or forgejo"),
+            (dict(new_pr_forge="forgejo"), "new_pr_forge must be one of the forges"),
+            (dict(forges=["github"], new_pr_forge="forgejo"), "new_pr_forge must be one of the forges"),
+        ]
+        environment = [
+            ({"TAUCETI_PR": "12"}, dict(forges=["github", "forgejo"]), "TAUCETI_PR targets one source"),
+            ({"TAUCETI_REPO": "Example/Fork"}, dict(forges=["forgejo"]), "TAUCETI_FORGEJO_ORIGIN"),
+            ({"TAUCETI_FORGEJO_ORIGIN": "https://forge.example"}, dict(forges=["forgejo"]), "TAUCETI_FORGEJO_REPOSITORY_ID"),
+            ({"TAUCETI_FORGEJO_REPO": "Example/Fork"}, dict(forges=["forgejo"]), "TAUCETI_FORGEJO_REPOSITORY_ID"),
+            ({"TAUCETI_FORGEJO_ORIGIN": "https://forge.example", "TAUCETI_FORGEJO_REPOSITORY_ID": "0"},
+             dict(forges=["forgejo"]), "TAUCETI_FORGEJO_REPOSITORY_ID"),
+            ({"TAUCETI_FORGEJO_ORIGIN": "https://forge.example", "TAUCETI_FORGEJO_REPOSITORY_ID": "7"},
+             dict(forges=["forgejo"]), "TAUCETI_FORGEJO_TOKEN_FILE"),
+        ]
+        with patch.object(host, "install_service"):
+            for shape, message in rejected:
+                with self.assertRaisesRegex(store.FleetError, message, msg=shape):
+                    host.configure(shape)
+            for env, shape, message in environment:
+                store.update_host(worker_env=env)
+                with self.assertRaisesRegex(store.FleetError, message, msg=env):
+                    host.configure(shape)
+            store.update_host(worker_env=None)
+            self.assertFalse({"forges", "new_pr_forge"} & set(store.host_config()))
+            # The canonical repository needs no connection settings.
+            host.configure(dict(forges=["forgejo"]))
+            other = {"TAUCETI_FORGEJO_ORIGIN": "https://forge.example", "TAUCETI_FORGEJO_REPO": "Example/Fork",
+                     "TAUCETI_FORGEJO_REPOSITORY_ID": "7", "TAUCETI_FORGEJO_TOKEN_FILE": "/host/forgejo-token"}
+            with self.assertRaisesRegex(store.FleetError, "TAUCETI_FORGEJO_REPOSITORY_ID"):
+                host.set_worker_policy(dict(worker_env={"TAUCETI_FORGEJO_ORIGIN": "https://forge.example"}))
+            self.assertIsNone(store.host_config().get("worker_env"))
+            with patch.object(host, "require_source_selection_support"):
+                host.set_worker_policy(dict(worker_env=other))
+            host.configure(dict(forges=["forgejo"], new_pr_forge="forgejo"))
+            store.update_host(workers_enabled=True)
+            for shape in (dict(forges=["github", "forgejo"]), dict(new_pr_forge=None)):
+                with self.assertRaisesRegex(store.FleetError, "Drain", msg=shape):
+                    host.configure(shape)
+
+    def test_profile_forges_and_slot_routing_are_exclusive(self):
+        original = store.update_host(max_workers=2, forgejo_workers=1)
+        with patch.object(host, "install_service"):
+            for shape in (dict(forges=["github"]), dict(forges=["github", "forgejo"]), dict(new_pr_forge="github")):
+                with self.assertRaisesRegex(store.FleetError, "use one: remove them from the profile", msg=shape):
+                    host.configure(shape)
+            self.assertEqual(store.host_config(), original)
+            store.update_host(forgejo_workers=0)
+            host.configure(dict(forges=["github", "forgejo"]))
+        with patch.object(host, "require_source_selection_support"), patch.object(host, "require_forgejo_credential"):
+            for field in ("forgejo_workers", "maintenance_workers", "both_forge_workers"):
+                with self.assertRaisesRegex(store.FleetError, "use one", msg=field):
+                    host.set_worker_policy({field: 1})
+        self.assertEqual(store.host_config()["forgejo_workers"], 0)
+        self.assertFalse({"maintenance_workers", "both_forge_workers"} & set(store.host_config()))
+
+    def test_profile_forges_become_every_slots_source_keys(self):
+        import tomllib
+
+        store.atomic(store.config_dir() / "profiles.json", {
+            "forgejo": dict(self.secrets(), forges=["forgejo"], new_pr_forge="forgejo"),
+            "both": dict(self.secrets(), forges=["forgejo", "github"]),
+            "github": self.secrets(),
+        })
+        payload = remote.profile("forgejo")
+        self.assertEqual((payload["forges"], payload["new_pr_forge"]), (["forgejo"], "forgejo"))
+        store.update_host(max_workers=1)
+        with patch.object(host, "install_service"):
+            host.configure(dict(payload, profile="forgejo", ci_allowed=False))
+        with patch.object(host, "require_source_selection_support") as gate:
+            (wid,) = host.worker_config(store.host_config())
+        gate.assert_called_once_with()
+        self.assertEqual(
+            (store.config_dir() / "workers.toml").read_text(),
+            f'version = 1\n\n[[workers]]\nid = "{wid}"\nagent = "claude"\nmax_open_prs = 8\nclaude_billing = "api"\n'
+            f'budget = true\ngithub_account = "operator"\nanthropic_api_key_file = "{store.config_dir() / "secrets/anthropic_api_key_file"}"\n'
+            'github = false\nforgejo = true\nnew_pr_forge = "forgejo"\n'
+            f'env = {{ "TAUCETI_SHARED_ATTEMPTS_DIR" = "{store.state_dir() / "worker-attempts"}" }}\n',
+        )
+        store.update_host(max_workers=2)
+        with patch.object(host, "install_service"):
+            host.configure(dict(remote.profile("both"), profile="both"))
+        with patch.object(host, "require_source_selection_support"):
+            host.worker_config(store.host_config())
+        for spec in tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]:
+            self.assertEqual((spec["github"], spec["forgejo"], "new_pr_forge" in spec), (True, True, False))
+        with patch.object(host, "install_service"):
+            host.configure(dict(remote.profile("github"), profile="github"))
+        with patch.object(host, "require_source_selection_support") as gate:
+            host.worker_config(store.host_config())
+        gate.assert_not_called()
+        for spec in tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]:
+            self.assertFalse({"github", "forgejo", "new_pr_forge"} & set(spec))
+
+    def test_profile_forges_need_source_selection_support_and_a_credential(self):
+        store.update_host(max_workers=1, forges=["github", "forgejo"], new_pr_forge="github")
+        with patch.object(host, "require_source_selection_support", side_effect=store.FleetError("old worker")):
+            with self.assertRaisesRegex(store.FleetError, "old worker"):
+                host.worker_config(store.host_config())
+        self.assertFalse((store.config_dir() / "workers.toml").exists())
+        with patch.object(Path, "home", return_value=self.root):
+            checks = self.doctor_checks(dict(version=1, roadmap_focus=1))
+            self.assertEqual((checks["worker-runtime"]["status"], checks["worker-forges"]["status"]), ("ok", "blocked"))
+            self.assertEqual(checks["worker-forges"]["roles"], ["workers"])
+            self.assertEqual(checks["forgejo-token"]["status"], "blocked")
+            token = self.root / ".config/tauceti-forgejo/worker-token"
+            token.parent.mkdir(parents=True)
+            token.write_text("test-token")
+            token.chmod(0o644)
+            self.assertEqual(self.doctor_checks(dict(version=1, source_selection=1))["forgejo-token"]["status"], "blocked")
+            token.chmod(0o600)
+            checks = self.doctor_checks(dict(version=1, source_selection=1))
+            self.assertEqual((checks["worker-forges"]["status"], checks["forgejo-token"]["status"]), ("ok", "ok"))
+            self.assertIn("github, forgejo; new PRs: github", checks["worker-forges"]["evidence"])
+            store.update_host(worker_env={"TAUCETI_FORGEJO_TOKEN_FILE": str(self.root / "elsewhere")})
+            self.assertEqual(self.doctor_checks(dict(version=1, source_selection=1))["forgejo-token"]["status"], "blocked")
+        store.update_host(forges=None, new_pr_forge=None)
+        self.assertFalse({"worker-forges", "forgejo-token"} & set(self.doctor_checks({})))
+
     def test_worker_definition_settings_apply_live_between_rounds(self):
         store.update_host(workers_enabled=True, max_workers=2)
         with patch.object(host, "install_service"), patch.object(host, "worker_config") as definitions:

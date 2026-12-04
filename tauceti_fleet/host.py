@@ -148,6 +148,8 @@ def configure(payload):
         "claude_billing",
         "sandbox",
         "pace",
+        "forges",
+        "new_pr_forge",
         "runner_group_id",
         "github_state_url",
         "ci_broker_url",
@@ -448,6 +450,10 @@ FLEET_OWNED_ENV = {
 # source for the id's lifetime; Fleet's slot ids never change, so a different
 # source named here would never reach an existing slot.
 CREDENTIAL_SOURCE_ENV = {"CLAUDE_CONFIG_DIR", "CODEX_HOME", "HOME"}
+FORGES = ("github", "forgejo")
+# worker_sources.native_source supplies these for the canonical repository only.
+CANONICAL_REPOSITORY = "taucetiproject/tauceti"
+CANONICAL_FORGEJO_ORIGIN = "https://git.taucetiproject.org"
 
 
 def pace_curve(spec):
@@ -458,6 +464,57 @@ def pace_curve(spec):
         if at > 100 or points.setdefault(at, share) != share:
             return False
     return True
+
+
+def forge_fields(config):
+    """The manager's `github`, `forgejo` and `new_pr_forge` keys for a profile's `forges` and
+    `new_pr_forge`, refused where the manager or `worker_sources.native_source` would refuse them."""
+    named, destination = config.get("forges"), config.get("new_pr_forge")
+    if named is None and destination is None:
+        return {}
+    if config.get("forgejo_workers") or config.get("maintenance_workers") or config.get("both_forge_workers"):
+        raise FleetError("forges and new_pr_forge select every slot's forges, and --forgejo-workers, "
+                         "--maintenance-workers and --both-forge-workers set some slots' forges; use one: remove them "
+                         "from the profile or set those counts to 0")
+    named = ["github"] if named is None else named
+    if not isinstance(named, list) or not all(isinstance(forge, str) for forge in named):
+        raise FleetError("forges must be a list of forge names")
+    unknown = sorted(set(named) - set(FORGES))
+    if unknown:
+        raise FleetError(f"forges has unknown forge(s): {', '.join(unknown)}; use github and/or forgejo")
+    if not named:
+        raise FleetError("forges must name at least one of github, forgejo")
+    if len(set(named)) != len(named):
+        raise FleetError("forges names a forge more than once")
+    if destination is not None and destination not in FORGES:
+        raise FleetError("new_pr_forge must be github or forgejo")
+    if destination is not None and destination not in named:
+        raise FleetError("new_pr_forge must be one of the forges in forges")
+    env = config.get("worker_env") or {}
+    if len(set(named)) > 1 and env.get("TAUCETI_PR", "").strip():
+        raise FleetError("The worker environment's TAUCETI_PR targets one source: select a single forge in forges")
+    if "forgejo" in named:
+        canonical = env.get("TAUCETI_REPO", "TauCetiProject/TauCeti").lower() == CANONICAL_REPOSITORY
+        origin = env.get("TAUCETI_FORGEJO_ORIGIN") or (CANONICAL_FORGEJO_ORIGIN if canonical else None)
+        if not origin:
+            raise FleetError("forges with forgejo needs TAUCETI_FORGEJO_ORIGIN in the worker environment for another repository")
+        default_origin = origin.rstrip("/").lower() == CANONICAL_FORGEJO_ORIGIN
+        repository = env.get("TAUCETI_FORGEJO_REPO", env.get("TAUCETI_REPO", "TauCetiProject/TauCeti"))
+        native_id = env.get("TAUCETI_FORGEJO_REPOSITORY_ID")
+        if native_id is None and default_origin and repository.lower() == CANONICAL_REPOSITORY:
+            native_id = "1"
+        if native_id is None or not (native_id.isascii() and native_id.isdigit() and int(native_id) >= 1):
+            raise FleetError("forges with forgejo needs TAUCETI_FORGEJO_REPOSITORY_ID, the repository's native ID, "
+                             "in the worker environment outside the canonical TauCeti repository")
+        if not (env.get("TAUCETI_FORGEJO_TOKEN_FILE") or (canonical and default_origin)):
+            raise FleetError("forges with forgejo needs TAUCETI_FORGEJO_TOKEN_FILE in the worker environment "
+                             "for a Forgejo server other than the canonical one")
+    fields = {}
+    if config.get("forges") is not None:
+        fields.update(github="github" in named, forgejo="forgejo" in named)
+    if destination is not None:
+        fields["new_pr_forge"] = destination
+    return fields
 
 
 def worker_fields(config):
@@ -482,6 +539,7 @@ def worker_fields(config):
         raise FleetError("sandbox must be host or bubble")
     if pace and not (isinstance(pace, str) and pace_curve(pace)):
         raise FleetError("pace must list time%:budget% points, for example 0:10,50:70,90:90")
+    forges = forge_fields(config)
     fields = dict(
         agent=agent,
         max_open_prs=config.get("max_open_prs", 128 if config.get("profile") == "ai-for-science" else 8),
@@ -498,6 +556,7 @@ def worker_fields(config):
             fields[key] = config[key]
     if config.get("worker_env"):
         fields["env"] = dict(sorted(config["worker_env"].items()))
+    fields.update(forges)
     return fields
 
 
@@ -584,6 +643,8 @@ def _worker_config(config):
         targets.require_support()
     # Existing worker definitions and the operator's manager are never rewritten.
     fields = worker_fields(config)
+    if {"github", "forgejo", "new_pr_forge"} & set(fields):
+        require_source_selection_support()
     import tomllib
 
     prior = config_dir() / "workers.toml"
@@ -1053,6 +1114,10 @@ def set_worker_policy(payload):
         _both_forge_within_maximum(dict(current, max_workers=ceiling, maintenance_workers=tending,
                                         both_forge_workers=both if both is not None
                                         else current.get("both_forge_workers", 0)))
+    if native or maintenance or both or environment is not None:
+        worker_fields(dict(host_config(), **{k: v for k, v in (
+            ("forgejo_workers", native), ("maintenance_workers", maintenance), ("both_forge_workers", both),
+            ("worker_env", environment)) if v is not None}))
     if native or maintenance or both:
         require_source_selection_support()
         require_forgejo_credential()
@@ -2029,6 +2094,7 @@ def status_report(config):
         ci_enrolled=bool(config.get("ci_broker_url")),
         workers_enabled=config["workers_enabled"],
         max_workers=config["max_workers"],
+        **{key: config[key] for key in ("forges", "new_pr_forge") if config.get(key) is not None},
         self_tested=config.get("self_tested", False),
         lean_host_pressure=pressure,
         lean_statistics=read(state_dir() / 'lean-statistics-report.json', {}),

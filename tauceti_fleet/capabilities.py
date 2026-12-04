@@ -463,6 +463,24 @@ def doctor(config=None, *, probe=True):
             "Worker supports live roadmap focus" if supported else "Installed worker ignores the configured roadmap focus",
             "Install a Worker release with roadmap_focus protocol support using a live update", roles=("workers",),
         )
+    if config.get("forges") is not None or config.get("new_pr_forge") is not None:
+        forges = [forge for forge in ("github", "forgejo") if forge in (config.get("forges") or ["github"])]
+        supported = compatible and protocol.get("source_selection") == 1
+        add(
+            "worker-forges", "ok" if supported else "blocked",
+            "Worker sources: " + ", ".join(forges) + "; new PRs: " + (config.get("new_pr_forge") or "github") if supported
+            else "Installed worker does not accept the profile's forges",
+            "Drain and run prepare to install a Worker release with source_selection protocol support", roles=("workers",),
+        )
+        if "forgejo" in forges:
+            token = Path((config.get("worker_env") or {}).get("TAUCETI_FORGEJO_TOKEN_FILE")
+                         or Path.home() / ".config/tauceti-forgejo/worker-token")
+            private = token.is_file() and token.stat().st_size > 0 and token.stat().st_mode & 0o077 == 0
+            add(
+                "forgejo-token", "ok" if private else "blocked",
+                "private Forgejo credential file present" if private else "Forgejo credential missing or readable by other users",
+                "Provision a private Forgejo worker credential at the path the workers read, with chmod 600", roles=("workers",),
+            )
     if config.get("roadmap_targets"):
         from .targets import status as target_list
 
