@@ -547,7 +547,8 @@ class Isolated(unittest.TestCase):
 
     def test_doctor_blocks_workers_whose_build_cache_cannot_hard_link_into_worker_data(self):
         cache = self.root / "other-disk/builds"
-        checkouts = store.data_dir() / "worker-data"
+        checkouts = store.data_dir() / "worker-data/root"
+        passwd = self.root / "passwd-home"  # the worker's default pool follows the password database, not $HOME
         self.assertEqual(capabilities.filesystem(cache / "pool/not-created-yet"), self.root.stat().st_dev)
 
         def check(config, other_disk=()):
@@ -557,18 +558,21 @@ class Isolated(unittest.TestCase):
                 patch.object(capabilities, "run", return_value=subprocess.CompletedProcess([], 0, stdout="0")),
                 patch.object(capabilities, "executable", return_value=None),
                 patch.object(capabilities, "filesystem", side_effect=devices),
+                patch.object(capabilities, "login_home", return_value=passwd),
             ):
                 return next(c for c in capabilities.doctor(config, probe=False)["checks"] if c["name"] == "worker-build-cache")
 
         config = store.host_config()
         self.assertEqual(check(config)["status"], "ok")
-        default = check(config, other_disk=[Path.home() / ".cache/tauceti/builds"])
+        self.assertEqual(check(config, other_disk=[Path.home()])["status"], "ok")
+        default = check(config, other_disk=[passwd / ".cache/tauceti/builds"])
+        self.assertIn(f"build cache {passwd / '.cache/tauceti/builds'}", default["evidence"])
         # host.enable refuses a role with any blocked check that names it.
         self.assertEqual((default["status"], default["roles"]), ("blocked", ["workers"]))
         self.assertIn(f"worker data {checkouts}", default["evidence"])
         self.assertIn("workers local --env TAUCETI_BUILD_CACHE_ROOT=" + str(store.data_dir()), default["remedy"])
         moved = dict(config, worker_env=dict(TAUCETI_BUILD_CACHE_ROOT=str(cache)))
-        self.assertEqual(check(moved, other_disk=[Path.home()])["status"], "ok")
+        self.assertEqual(check(moved, other_disk=[passwd])["status"], "ok")
         self.assertEqual(check(moved, other_disk=[cache])["status"], "blocked")
         # Worker's preparation() skips the filesystem check under the operator opt-out.
         unshared = dict(moved, worker_env=dict(moved["worker_env"], TAUCETI_SHARED_ARTIFACTS="0"))
@@ -579,6 +583,23 @@ class Isolated(unittest.TestCase):
         self.assertIn(f"Lake cache {lake}", private["evidence"])
         self.assertIn("Lake cache not on the worker data filesystem", private["evidence"])
         self.assertIn("--unset-env LAKE_CACHE_DIR", private["remedy"])
+        # The worker's data root, not Fleet's nominal worker-data, is what the pool links into.
+        scratch = self.root / "scratch"
+        legacy = dict(TAUCETI_LEGACY_DATA_ROOT=str(scratch / "worker"))
+        both = dict(config, worker_env=dict(legacy, TAUCETI_BUILD_CACHE_ROOT=str(scratch / "builds")))
+        self.assertEqual(check(both, other_disk=[scratch])["status"], "ok")
+        pool_behind = check(dict(config, worker_env=legacy), other_disk=[scratch])
+        self.assertEqual(pool_behind["status"], "blocked")
+        self.assertIn(f"worker data {scratch / 'worker'}", pool_behind["evidence"])
+        self.assertIn(f"TAUCETI_BUILD_CACHE_ROOT={scratch / 'tauceti-build-cache'},", pool_behind["remedy"])
+        # A per-user root that already holds worker state stays in use until the fixed root has state.
+        established = dict(config, worker_env=dict(XDG_DATA_HOME=str(self.root / "xdg")))
+        (self.root / "xdg/tauceti/state").mkdir(parents=True)
+        kept = check(established, other_disk=[self.root / "xdg"])
+        self.assertEqual(kept["status"], "blocked")
+        self.assertIn(f"worker data {self.root / 'xdg/tauceti'}", kept["evidence"])
+        (checkouts / "state").mkdir(parents=True)
+        self.assertEqual(check(established, other_disk=[self.root / "xdg"])["status"], "ok")
 
     @unittest.skipIf(os.geteuid() == 0, "root searches any directory")
     def test_unsearchable_build_cache_parent_blocks_workers_without_interrupting_doctor_or_ci_activation(self):

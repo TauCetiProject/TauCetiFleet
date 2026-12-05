@@ -4,6 +4,7 @@ import fcntl
 import json
 import os
 import platform
+import pwd
 import shutil
 import sys
 from pathlib import Path
@@ -249,6 +250,31 @@ def filesystem(path):
             path = path.parent
 
 
+def login_home():
+    """The account's home from the password database, which the worker uses because its isolation moves $HOME."""
+    try:
+        return Path(pwd.getpwuid(os.getuid()).pw_dir)
+    except KeyError:
+        return Path.home()
+
+
+def worker_data_root(worker_env):
+    """Where a Fleet-staged worker keeps its checkouts and each worker's home, with its default Lake cache.
+
+    Mirrors tauceti_worker/paths.py (legacy_data_root, _installed_data_root, user_data_root): an
+    explicit TAUCETI_LEGACY_DATA_ROOT, else the worker's per-user root while only that one holds
+    state, else the fixed root under Fleet's data directory. TAUCETI_DATA_HOME, which Fleet exports,
+    does not decide it: the worker's isolation replaces that with a home under this root.
+    """
+    if worker_env.get("TAUCETI_LEGACY_DATA_ROOT"):
+        return Path(worker_env["TAUCETI_LEGACY_DATA_ROOT"]).expanduser()
+    fixed = data_dir() / "worker-data/root"
+    shared = worker_env.get("XDG_DATA_HOME") or os.environ.get("XDG_DATA_HOME")
+    user = (Path(shared).expanduser() if shared and Path(shared).expanduser().is_absolute()
+            else login_home() / ".local/share") / "tauceti"
+    return user if (user / "state").is_dir() and not (fixed / "state").exists() else fixed
+
+
 def doctor(config=None, *, probe=True):
     config = config or host_config()
     checks = []
@@ -465,14 +491,17 @@ def doctor(config=None, *, probe=True):
     )
     # The worker hard-links build outputs between its shared cache, each worker's Lake cache and each
     # checkout, and starts no agent when they are on different filesystems (tauceti_worker/
-    # expanded_cache.py: preparation, same_filesystem). The default Lake cache is inside worker-data.
+    # expanded_cache.py: root, preparation, same_filesystem). The default Lake cache is inside worker data.
     worker_env = config.get("worker_env") or {}
-    linked = {"build cache": Path(worker_env.get("TAUCETI_BUILD_CACHE_ROOT") or Path.home() / ".cache/tauceti/builds"),
-              "worker data": data_dir() / "worker-data"}
+    worker_data = worker_data_root(worker_env)
+    linked = {"build cache": Path(worker_env.get("TAUCETI_BUILD_CACHE_ROOT") or login_home() / ".cache/tauceti/builds"),
+              "worker data": worker_data}
     if worker_env.get("LAKE_CACHE_DIR"):
         linked["Lake cache"] = Path(worker_env["LAKE_CACHE_DIR"])
     described = ", ".join(f"{name} {path}" for name, path in linked.items())
-    relocate = (f"Run tauceti-fleet workers local --env TAUCETI_BUILD_CACHE_ROOT={data_dir() / 'worker-build-cache'}, "
+    # Beside the data root, not in it: the worker collects what it does not recognise under its own root.
+    beside = data_dir() / "worker-build-cache" if worker_data.is_relative_to(data_dir()) else worker_data.parent / "tauceti-build-cache"
+    relocate = (f"Run tauceti-fleet workers local --env TAUCETI_BUILD_CACHE_ROOT={beside}, "
                 "or name another directory on the worker data filesystem")
     if worker_env.get("TAUCETI_SHARED_ARTIFACTS", "1") == "0":
         add("worker-build-cache", "ok", "worker_env sets TAUCETI_SHARED_ARTIFACTS=0; workers link no shared build outputs",
