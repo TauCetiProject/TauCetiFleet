@@ -37,6 +37,7 @@ class MacOS(unittest.TestCase):
         self.domain = f"gui/{os.getuid()}"
         self.calls = []
         self.loaded = {}
+        self.loaded_paths = {}
         self.refusals = 0
         for context in (
             patch.dict(os.environ, dict(HOME=str(self.home), **{
@@ -66,6 +67,8 @@ class MacOS(unittest.TestCase):
             label = args[2].removeprefix(self.domain).lstrip("/")
             code = 0 if not label or label in self.loaded else 113
             output = f"\tstate = running\n\tpid = {self.loaded[label]}\n" if self.loaded.get(label) else ""
+            if label in self.loaded_paths:
+                output = f"\tpath = {self.loaded_paths[label]}\n" + output
         elif args[1] == "bootstrap":
             label = plistlib.loads(Path(args[3]).read_bytes())["Label"]
             if self.refusals or label in self.loaded:
@@ -183,6 +186,21 @@ class MacOS(unittest.TestCase):
         self.assertEqual(self.launchctl("kickstart"), [[f"{self.domain}/org.tauceti.fleet.workers"]])
         with self.assertRaisesRegex(store.FleetError, "no worker slice"):
             host.stop_workers()
+
+    def test_a_label_loaded_from_another_plist_is_replaced_not_kickstarted(self):
+        self.loaded[macos.WORKERS] = 0
+        self.loaded_paths[macos.WORKERS] = "/private/var/folders/old/config/launchd/org.tauceti.fleet.workers.plist"
+        host.start_workers()
+        path = self.home / "config/launchd/org.tauceti.fleet.workers.plist"
+        self.assertEqual(self.launchctl("kickstart"), [])
+        self.assertEqual(self.launchctl("bootout"), [[f"{self.domain}/org.tauceti.fleet.workers"]])
+        self.assertEqual(self.launchctl("bootstrap"), [[self.domain, str(path)]])
+
+        self.calls.clear()
+        self.loaded_paths[macos.WORKERS] = str(path)
+        host.start_workers()
+        self.assertEqual(self.launchctl("bootout"), [])
+        self.assertEqual(self.launchctl("kickstart"), [[f"{self.domain}/org.tauceti.fleet.workers"]])
 
     def test_target_lists_find_the_runtime_the_launchd_manager_runs(self):
         self.assertIsNone(targets.running_manager())

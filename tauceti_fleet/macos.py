@@ -61,8 +61,13 @@ def write_agent(label, arguments, environment, **keys):
     path.chmod(0o600)
 
 
-def loaded(label):
-    return run(["launchctl", "print", f"{domain()}/{label}"], check=False).returncode == 0
+def loaded_from(label):
+    """The plist launchd loaded the label from: None when it is not loaded, "" when not shown."""
+    result = run(["launchctl", "print", f"{domain()}/{label}"], check=False)
+    if result.returncode:
+        return None
+    path = re.search(r"^\tpath = (.+)$", result.stdout, re.MULTILINE)
+    return path.group(1) if path else ""
 
 
 def bootstrap(label):
@@ -76,9 +81,12 @@ def bootstrap(label):
 
 
 def start(label, *, restart=False):
-    if not loaded(label):
+    path = loaded_from(label)
+    if path is None:
         bootstrap(label)
-    elif restart:
+    # The label stays loaded from another install's plist until logout, and
+    # kickstart blocks on such a definition once its program is gone.
+    elif restart or path and os.path.realpath(path) != os.path.realpath(agent(label)):
         run(["launchctl", "bootout", f"{domain()}/{label}"], check=False)
         bootstrap(label)
     else:
