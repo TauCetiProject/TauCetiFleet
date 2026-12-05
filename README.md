@@ -480,7 +480,9 @@ recovered estimate subsets remain available in JSON.
 
 `tauceti-fleet workers HOST --max N` sets the worker admission ceiling while CI
 stays active. Zero pauses new work; admitted paid sessions finish. Existing live
-worker definitions are retained when lowering the ceiling.
+worker definitions are retained when lowering the ceiling, and their workers keep
+running and waiting for admission, since the ceiling is a pause that is raised
+again. A shrunk [slot group](#slot-groups) does stop the workers it gives up.
 
 `tauceti-fleet status HOST` reports the configured ceiling, current admissions,
 worker states and resource measurements. "Starting new work" shows how many workers
@@ -1141,10 +1143,15 @@ the nine. The worker manager restarts a worker whose `agent` or `only` changed
 once its round in flight finishes. Fleet admits a
 worker whose agent or phases were rewritten, including by `--clear`, only once
 its live status shows the new ones, so one that has not started yet waits for
-its first pass after it does. A group that
-shrinks gives up admissions and keeps its definitions, as lowering
-`workers --max` does, and a group that grows later takes those definitions
-before any is added.
+its first pass after it does.
+
+A group that shrinks gives up admissions and keeps its definitions, so no
+other worker's id changes. A definition left outside every group is written
+`enabled = false` once its worker is neither admitted nor in a round, and the
+worker manager then stops that worker; one in a round finishes it first. The
+definition stays disabled until a group that grows takes it, before any
+definition is added, and its worker starts again. `slots` lists these workers
+under `outside`, as `stopped` or `finishing`. `--clear` enables them all again.
 
 The counts say how many slots exist; `workers --max` remains the admission
 ceiling, so raise it when the groups total more. A ceiling below the total
@@ -1156,7 +1163,8 @@ takes its share from the admitted slots whose phases include `roadmap`.
 Groups and `--maintenance-workers` both set work phases, so a host takes one or
 the other: give the maintenance slots a group with their roles instead. The
 both-forge and forge-preference counts still apply to the lowest-numbered slots,
-whatever group holds them.
+whatever group holds them, and pass over the definitions outside every group:
+`--both-forge-workers 12` means twelve workers that a group holds.
 
 ## Target lists
 
