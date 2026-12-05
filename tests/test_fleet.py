@@ -545,6 +545,32 @@ class Isolated(unittest.TestCase):
         self.assertEqual(secret.stat().st_mode & 0o077, 0)
         self.assertFalse((self.root / "state/budget/events.jsonl").exists())
 
+    def test_doctor_blocks_workers_whose_build_cache_cannot_hard_link_into_worker_data(self):
+        cache = self.root / "other-disk/builds"
+        checkouts = store.data_dir() / "worker-data"
+        self.assertEqual(capabilities.filesystem(cache / "pool/not-created-yet"), self.root.stat().st_dev)
+
+        def check(config, other_disk=()):
+            devices = lambda path: 2 if any(Path(path).is_relative_to(p) for p in other_disk) else 1  # noqa: E731
+            with (
+                patch.object(capabilities, "resources", return_value=dict(cpus=8, memory_total=64 * 1024**3, memory_available=64 * 1024**3)),
+                patch.object(capabilities, "run", return_value=subprocess.CompletedProcess([], 0, stdout="0")),
+                patch.object(capabilities, "executable", return_value=None),
+                patch.object(capabilities, "filesystem", side_effect=devices),
+            ):
+                return next(c for c in capabilities.doctor(config, probe=False)["checks"] if c["name"] == "worker-build-cache")
+
+        config = store.host_config()
+        self.assertEqual(check(config)["status"], "ok")
+        default = check(config, other_disk=[Path.home() / ".cache/tauceti/builds"])
+        # host.enable refuses a role with any blocked check that names it.
+        self.assertEqual((default["status"], default["roles"]), ("blocked", ["workers"]))
+        self.assertIn(str(checkouts), default["evidence"])
+        self.assertIn("workers local --env TAUCETI_BUILD_CACHE_ROOT=" + str(store.data_dir()), default["remedy"])
+        moved = dict(config, worker_env=dict(TAUCETI_BUILD_CACHE_ROOT=str(cache)))
+        self.assertEqual(check(moved, other_disk=[Path.home()])["status"], "ok")
+        self.assertEqual(check(moved, other_disk=[cache])["status"], "blocked")
+
     def test_funding_requires_explicit_host(self):
         with patch("sys.stderr", new=io.StringIO()), patch.object(remote, "inventory", return_value={}):
             self.assertEqual(main(["budget", "--grant", "10"]), 1)

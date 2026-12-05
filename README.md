@@ -1414,6 +1414,11 @@ GitHub-first, review-first and Forgejo-first counts together cannot exceed `--ma
 needs a Worker release and running manager that support `prefer_forge`; workers pick it up between
 rounds.
 
+The worker hard-links build outputs from a shared cache (`TAUCETI_BUILD_CACHE_ROOT`, default
+`~/.cache/tauceti/builds`) into checkouts under Fleet's `worker-data`, so both must be on one
+filesystem. `doctor` reports `worker-build-cache` as blocked, which also refuses `enable --workers`,
+when they are not; point the cache at the data filesystem with `--env TAUCETI_BUILD_CACHE_ROOT=PATH`.
+
 Set an environment variable for every worker with `tauceti-fleet workers HOST --env NAME=VALUE`,
 and remove one with `--unset-env NAME`; both repeat. The host stores them as `worker_env` and
 writes them into each generated worker definition's `env` table, so they survive the controller

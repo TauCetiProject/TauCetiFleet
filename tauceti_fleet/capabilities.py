@@ -234,6 +234,14 @@ def worker_protocol(worker=None):
     return {}
 
 
+def filesystem(path):
+    """The device holding `path` or, while it does not exist, its nearest existing ancestor."""
+    path = Path(path)
+    while not path.exists() and path != path.parent:
+        path = path.parent
+    return path.stat().st_dev
+
+
 def doctor(config=None, *, probe=True):
     config = config or host_config()
     checks = []
@@ -446,6 +454,20 @@ def doctor(config=None, *, probe=True):
         "ok" if compatible else "blocked",
         worker if compatible else "tauceti missing or its fleet admission protocol is unsupported",
         "Run prepare to install the pinned TauCetiWorker package",
+        roles=("workers",),
+    )
+    # The worker hard-links build outputs from its shared cache into each checkout and starts no agent
+    # when the two are on different filesystems (tauceti_worker/expanded_cache.py, same_filesystem).
+    cache = Path((config.get("worker_env") or {}).get("TAUCETI_BUILD_CACHE_ROOT") or Path.home() / ".cache/tauceti/builds")
+    checkouts = data_dir() / "worker-data"
+    linkable = filesystem(cache) == filesystem(checkouts)
+    add(
+        "worker-build-cache",
+        "ok" if linkable else "blocked",
+        f"build cache {cache} and worker data {checkouts} are on "
+        + ("one filesystem" if linkable else "different filesystems, so no round can hard-link shared build outputs or start its agent"),
+        f"Run tauceti-fleet workers local --env TAUCETI_BUILD_CACHE_ROOT={data_dir() / 'worker-build-cache'}, "
+        "or name another directory on the worker data filesystem",
         roles=("workers",),
     )
     from .focus import policy as focus_policy
