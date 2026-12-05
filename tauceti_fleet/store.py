@@ -27,6 +27,11 @@ def data_dir():
     # remote.DATA_DIR resolves the same order for the scripts that run before a release is importable.
     if "TAUCETI_FLEET_DATA" in os.environ:
         return Path(os.environ["TAUCETI_FLEET_DATA"]).expanduser()
+    return recorded_data_dir()
+
+
+def recorded_data_dir():
+    """The data directory of every caller that runs without TAUCETI_FLEET_DATA."""
     recorded = (read(config_dir() / "host.json") or {}).get("data_dir")
     return Path(recorded or Path.home() / ".local/share/tauceti-fleet").expanduser()
 

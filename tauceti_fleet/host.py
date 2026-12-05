@@ -40,6 +40,7 @@ from .store import (
     host_config,
     locked,
     read,
+    recorded_data_dir,
     state_dir,
     update_host,
     change_host,
@@ -130,6 +131,21 @@ def ci_role_idle(config):
     return not config["ci_enabled"] and not vm.outstanding()
 
 
+def data_dir_in_use():
+    """TAUCETI_FLEET_DATA names where this installation's processes already keep their data.
+
+    Either callers without the variable resolve it (a symlink from the earlier path counts), or the
+    controller unit was installed with it before host.json recorded data directories.
+    """
+    if data_dir().resolve() == recorded_data_dir().resolve():
+        return True
+    try:
+        unit = (units() / "tauceti-fleet.service").read_text()
+    except OSError:
+        return False
+    return "Environment=" + unit_argument("TAUCETI_FLEET_DATA=" + os.environ["TAUCETI_FLEET_DATA"]) + "\n" in unit
+
+
 def configure(payload):
     allowed = {
         "profile",
@@ -181,6 +197,12 @@ def configure(payload):
     if current["ci_enabled"] or current["workers_enabled"] or vm.outstanding():
         if any(current.get(k) != v for k, v in updates.items() if k not in live):
             raise FleetError("Drain active roles before changing host profile or resource configuration")
+    if "TAUCETI_FLEET_DATA" in os.environ:
+        # `add` is the one call an operator makes with the variable set; later callers (the launcher,
+        # units written by the controller, `update`) have no such environment and read this key.
+        if (current["ci_enabled"] or current["workers_enabled"] or vm.outstanding()) and not data_dir_in_use():
+            raise FleetError(f"Drain active roles before moving the data directory from {recorded_data_dir()} to {data_dir()}")
+        updates["data_dir"] = str(data_dir())
     for key, secret in credentials.items():
         if key not in ("anthropic_api_key_file", "github_token_file", "ci_token_file", "github_state_token_file", "ci_broker_token_file"):
             raise FleetError("Unknown credential kind")
@@ -201,10 +223,6 @@ def configure(payload):
             os.fsync(stream.fileno())
         os.replace(temporary, path)
         updates[key] = str(path)
-    if "TAUCETI_FLEET_DATA" in os.environ:
-        # `add` is the one call an operator makes with the variable set; later callers (the launcher,
-        # units written by the controller, `update`) have no such environment and read this key.
-        updates["data_dir"] = str(data_dir())
     value = update_host(validate=capacity.staging_slots, **updates)
     if not value["ci_allowed"]:
         value = update_host(ci_enabled=False)
