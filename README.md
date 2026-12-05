@@ -1415,9 +1415,11 @@ needs a Worker release and running manager that support `prefer_forge`; workers 
 rounds.
 
 The worker hard-links build outputs from a shared cache (`TAUCETI_BUILD_CACHE_ROOT`, default
-`~/.cache/tauceti/builds`) into checkouts under Fleet's `worker-data`, so both must be on one
-filesystem. `doctor` reports `worker-build-cache` as blocked, which also refuses `enable --workers`,
-when they are not; point the cache at the data filesystem with `--env TAUCETI_BUILD_CACHE_ROOT=PATH`.
+`~/.cache/tauceti/builds`) into checkouts under Fleet's `worker-data`, so both, and a
+`LAKE_CACHE_DIR` set with `--env`, must be on one filesystem. `doctor` reports `worker-build-cache`
+as blocked, which also refuses `enable --workers`, when they are not or when one cannot be
+inspected; point the cache at the data filesystem with `--env TAUCETI_BUILD_CACHE_ROOT=PATH`.
+`--env TAUCETI_SHARED_ARTIFACTS=0` turns the sharing, and with it the requirement, off.
 
 Set an environment variable for every worker with `tauceti-fleet workers HOST --env NAME=VALUE`,
 and remove one with `--unset-env NAME`; both repeat. The host stores them as `worker_env` and

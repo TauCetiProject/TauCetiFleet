@@ -456,20 +456,41 @@ def doctor(config=None, *, probe=True):
         "Run prepare to install the pinned TauCetiWorker package",
         roles=("workers",),
     )
-    # The worker hard-links build outputs from its shared cache into each checkout and starts no agent
-    # when the two are on different filesystems (tauceti_worker/expanded_cache.py, same_filesystem).
-    cache = Path((config.get("worker_env") or {}).get("TAUCETI_BUILD_CACHE_ROOT") or Path.home() / ".cache/tauceti/builds")
-    checkouts = data_dir() / "worker-data"
-    linkable = filesystem(cache) == filesystem(checkouts)
-    add(
-        "worker-build-cache",
-        "ok" if linkable else "blocked",
-        f"build cache {cache} and worker data {checkouts} are on "
-        + ("one filesystem" if linkable else "different filesystems, so no round can hard-link shared build outputs or start its agent"),
-        f"Run tauceti-fleet workers local --env TAUCETI_BUILD_CACHE_ROOT={data_dir() / 'worker-build-cache'}, "
-        "or name another directory on the worker data filesystem",
-        roles=("workers",),
-    )
+    # The worker hard-links build outputs between its shared cache, each worker's Lake cache and each
+    # checkout, and starts no agent when they are on different filesystems (tauceti_worker/
+    # expanded_cache.py: preparation, same_filesystem). The default Lake cache is inside worker-data.
+    worker_env = config.get("worker_env") or {}
+    linked = {"build cache": Path(worker_env.get("TAUCETI_BUILD_CACHE_ROOT") or Path.home() / ".cache/tauceti/builds"),
+              "worker data": data_dir() / "worker-data"}
+    if worker_env.get("LAKE_CACHE_DIR"):
+        linked["Lake cache"] = Path(worker_env["LAKE_CACHE_DIR"])
+    described = ", ".join(f"{name} {path}" for name, path in linked.items())
+    relocate = (f"Run tauceti-fleet workers local --env TAUCETI_BUILD_CACHE_ROOT={data_dir() / 'worker-build-cache'}, "
+                "or name another directory on the worker data filesystem")
+    if worker_env.get("TAUCETI_SHARED_ARTIFACTS", "1") == "0":
+        add("worker-build-cache", "ok", "worker_env sets TAUCETI_SHARED_ARTIFACTS=0; workers link no shared build outputs",
+            roles=("workers",))
+    else:
+        try:
+            devices = {name: filesystem(path) for name, path in linked.items()}
+        except OSError as error:
+            # Workers-only, not an exception: enable() runs doctor before it selects the requested role.
+            add("worker-build-cache", "blocked", f"cannot inspect {error.filename}: {error.strerror}",
+                "Make every parent directory searchable by this account, or " + relocate[0].lower() + relocate[1:],
+                roles=("workers",))
+        else:
+            apart = sorted(name for name in devices if devices[name] != devices["worker data"])
+            if "Lake cache" in apart:
+                unset = "tauceti-fleet workers local --unset-env LAKE_CACHE_DIR, which returns each Lake cache to worker data"
+                relocate = relocate + "; also run " + unset if "build cache" in apart else "Run " + unset
+            add(
+                "worker-build-cache",
+                "blocked" if apart else "ok",
+                described + (f": {' and '.join(apart)} not on the worker data filesystem, so no round can hard-link "
+                             "shared build outputs or start its agent" if apart else " are on one filesystem"),
+                relocate,
+                roles=("workers",),
+            )
     from .focus import policy as focus_policy
 
     allocation = focus_policy(config, [])

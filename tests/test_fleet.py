@@ -565,11 +565,52 @@ class Isolated(unittest.TestCase):
         default = check(config, other_disk=[Path.home() / ".cache/tauceti/builds"])
         # host.enable refuses a role with any blocked check that names it.
         self.assertEqual((default["status"], default["roles"]), ("blocked", ["workers"]))
-        self.assertIn(str(checkouts), default["evidence"])
+        self.assertIn(f"worker data {checkouts}", default["evidence"])
         self.assertIn("workers local --env TAUCETI_BUILD_CACHE_ROOT=" + str(store.data_dir()), default["remedy"])
         moved = dict(config, worker_env=dict(TAUCETI_BUILD_CACHE_ROOT=str(cache)))
         self.assertEqual(check(moved, other_disk=[Path.home()])["status"], "ok")
         self.assertEqual(check(moved, other_disk=[cache])["status"], "blocked")
+        # Worker's preparation() skips the filesystem check under the operator opt-out.
+        unshared = dict(moved, worker_env=dict(moved["worker_env"], TAUCETI_SHARED_ARTIFACTS="0"))
+        self.assertEqual(check(unshared, other_disk=[cache])["status"], "ok")
+        lake = self.root / "lake-disk/lake"
+        private = check(dict(moved, worker_env=dict(moved["worker_env"], LAKE_CACHE_DIR=str(lake))), other_disk=[lake])
+        self.assertEqual(private["status"], "blocked")
+        self.assertIn(f"Lake cache {lake}", private["evidence"])
+        self.assertIn("Lake cache not on the worker data filesystem", private["evidence"])
+        self.assertIn("--unset-env LAKE_CACHE_DIR", private["remedy"])
+
+    @unittest.skipIf(os.geteuid() == 0, "root searches any directory")
+    def test_unsearchable_build_cache_parent_blocks_workers_without_interrupting_doctor_or_ci_activation(self):
+        closed = self.root / "closed"
+        closed.mkdir()
+        closed.chmod(0)  # TemporaryDirectory.cleanup() removes it whatever its mode
+        config = store.update_host(worker_env=dict(TAUCETI_BUILD_CACHE_ROOT=str(closed / "parent/builds")))
+        probes = (
+            patch.object(capabilities, "resources", return_value=dict(cpus=8, memory_total=64 * 1024**3, memory_available=64 * 1024**3)),
+            patch.object(capabilities, "run", return_value=subprocess.CompletedProcess([], 0, stdout="0")),
+            patch.object(capabilities, "executable", return_value=None),
+        )
+
+        def doctor(config):
+            # The real doctor with this worker_env; only its verdict on the test machine's CI prerequisites is replaced.
+            value = capabilities.doctor(config, probe=False)
+            return dict(value, readiness=dict(value["readiness"], ci="ready"))
+
+        with probes[0], probes[1], probes[2]:
+            report = capabilities.doctor(config, probe=False)
+            check = next(c for c in report["checks"] if c["name"] == "worker-build-cache")
+            self.assertEqual((check["status"], check["roles"]), ("blocked", ["workers"]))
+            self.assertIn(str(closed), check["evidence"])
+            self.assertEqual(report["readiness"]["workers"], "blocked")
+            store.atomic(store.data_dir() / "images/prepared.json", {"sha256": "a" * 64})
+            from tauceti_fleet import github
+            with (patch.object(host, "doctor", side_effect=doctor), patch.object(host, "write_slices"),
+                  patch.object(github, "capacity_policy", return_value=dict(max_jobs=1, kinds=["pr"])),
+                  patch.object(host, "resources", return_value={}), patch.object(host, "worker_config"),
+                  patch.object(vm, "start", return_value={}), patch.object(host, "install_service"),
+                  patch.object(host.native_runner, "prepare_for_ci", return_value=None)):
+                self.assertTrue(host.enable(ci="pr")["ci_enabled"])
 
     def test_funding_requires_explicit_host(self):
         with patch("sys.stderr", new=io.StringIO()), patch.object(remote, "inventory", return_value={}):
