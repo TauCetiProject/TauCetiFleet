@@ -936,6 +936,33 @@ rate pools spending over summed worker time; the elapsed-hour rate pools spendin
 over the longest covered wall-clock duration. These values come from the same
 prepared worker summary, with no extra collector or GitHub requests.
 
+For a profile with subscription billing or a Codex agent, `status` prints one
+usage line per provider above these tables, and `status --json` carries the
+same figures per host under `subscription_usage`:
+
+```
+Claude usage: 5h 62% left, resets in 2h00m; 7d 41% left, resets in 3d08h (read 10m ago)
+```
+
+These are the responses the workers' pacer last cached on the host. Fleet sends
+no usage request, so a line ages while no worker is checking its quota, and a
+window that has reset since the reading shows no figure. When Codex reported its
+limit reached, the line says so before the percentages, and the JSON reading has
+`limit_reached`. Claude readings are looked for beside `~/.claude` and beside
+every login a worker recorded as the source of its isolated copy, which is where
+a worker started with `CLAUDE_CONFIG_DIR` in its launcher's environment keeps
+them. The caches are kept per access token. Where a login's `.credentials.json`
+names its token (not on macOS, where the worker reads the Keychain first), Fleet
+hashes it to pick that login's reading: readings under the login's earlier tokens
+are left out, and until a worker reads usage under a renewed token the login shows
+`no reading under the current token yet` (`"awaiting_reading": true`). Otherwise Fleet cannot tell which credential is
+active. A reading is current while the worker would still use it (an hour for
+Claude, ten minutes for Codex) or while a window it shows spent has not reset.
+While more than one credential has a current reading, each is printed on its own
+line under a short credential label, and the JSON value is `{"credentials": [...]}`;
+a single reading is printed with its label whenever other credentials have older
+ones, which the JSON counts in `other_credentials`.
+
 Native host coding rounds can share immutable extracted Mathlib snapshots with
 private copy-on-write builds. The native activity collector prepares the sharing
 summary as well; Fleet only renders it. See the worker
