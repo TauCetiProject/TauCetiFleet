@@ -179,5 +179,5 @@ class CapacityExperimentTests(unittest.TestCase):
             ramp.set_maximum(0)
             self.assertEqual(host.worker_config(store.host_config()), ids)
             specs = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
-            self.assertEqual(len(specs), 3)
+            self.assertEqual([spec.get("enabled", True) for spec in specs], [True] * 3)
             self.assertEqual(store.read(store.state_dir() / "admission.json")["workers"], [])
