@@ -170,6 +170,9 @@ login into its own home once and keeps following that location. Unlike a model c
 active host requires a drain before repeating `add`. A key removed from the
 profile returns to its default.
 
+`slots` gives groups of slots their own agent and work phases in place of one
+agent for all; see [Slot groups](#slot-groups).
+
 ## Protected roadmap capacity
 
 Two existing CI slots can be reserved without another scheduler. The host's
@@ -1090,6 +1093,71 @@ and uses ordinary selection so focus cannot strand a worker. Future roadmap
 additions require updating the configured list or reapplying an updated preset.
 `status` reports the effective whole and fractional slot allocation.
 
+## Slot groups
+
+Every worker slot runs the profile's agent through the worker's full rotation of
+work phases unless the profile divides the slots into groups, each with a count,
+an agent, and optionally the phases it is limited to:
+
+```json
+{
+  "mixed": {
+    "github_account": "operator",
+    "claude_billing": "subscription",
+    "slots": [
+      {"count": 6, "agent": "auto"},
+      {"count": 2, "agent": "claude", "roles": ["review"]},
+      {"count": 1, "agent": "codex", "roles": ["progress"]}
+    ]
+  }
+}
+```
+
+`roles` takes the worker's phase names: `rebase`, `bump`, `lint-repair`,
+`progress`, `fix-ci`, `fix`, `review`, `overlap-fix`, `overlap-scan`, and
+`roadmap`. A group without `roles` runs the full rotation, and one without
+`agent` uses the profile's. Fleet writes each group as the `agent` and `only`
+keys of its workers' definitions and holds every group to the profile's other
+keys: API billing admits only `claude` groups, and an `auto` group excludes
+`author_model` and `author_effort`. `doctor` checks the agent CLI of every group.
+
+The same list can be read and replaced on a running host, without a drain:
+
+```sh
+tauceti-fleet slots big-server            # the groups, their workers, and how many are admitted
+tauceti-fleet slots big-server --group 4:auto --group 4:claude:review --group 1:codex:progress
+tauceti-fleet slots big-server --clear    # every slot alike again
+```
+
+Each `--group` is `COUNT:AGENT[:ROLE,ROLE...]`; an empty agent, as in
+`2::review`, keeps the profile's. The groups given replace the saved list.
+Repeating `add` applies the profile's `slots` the same way when the profile has
+the key, and leaves the host's groups alone when it does not.
+
+Worker ids stay positional (`fleet-<machine>-<n>`). An edit keeps every worker
+in a group that still describes it and rewrites only the definitions that
+change group: going from the profile above to the command above rewrites two of
+the nine. The worker manager restarts a worker whose `agent` or `only` changed
+once its round in flight finishes. Fleet admits a
+worker whose agent or phases were rewritten, including by `--clear`, only once
+its live status shows the new ones, so one that has not started yet waits for
+its first pass after it does. A group that
+shrinks gives up admissions and keeps its definitions, as lowering
+`workers --max` does, and a group that grows later takes those definitions
+before any is added.
+
+The counts say how many slots exist; `workers --max` remains the admission
+ceiling, so raise it when the groups total more. A ceiling below the total
+admits each group within one slot of its proportional share, and raising the
+ceiling only adds slots: a ceiling of five on the profile above admits three
+`auto` slots, one reviewer, and the progress slot. [Roadmap focus](#roadmap-focus)
+takes its share from the admitted slots whose phases include `roadmap`.
+
+Groups and `--maintenance-workers` both set work phases, so a host takes one or
+the other: give the maintenance slots a group with their roles instead. The
+both-forge and forge-preference counts still apply to the lowest-numbered slots,
+whatever group holds them.
+
 ## Target lists
 
 Have every worker on a host author from an operator target list: a markdown file
@@ -1367,6 +1435,8 @@ Gradually move worker slots to Forgejo with `tauceti-fleet workers HOST --forgej
 The highest-numbered selected slots discover, maintain and author PRs on Forgejo using the ordinary
 worker source flags; remaining slots continue on GitHub. Set the count to `0` to return
 them to GitHub. Lower-numbered GitHub slots retain admission priority under pressure.
+With [slot groups](#slot-groups), the selected slots are the last ones admitted under the
+ceiling, and each keeps its group's agent and phases.
 This does not change the admission ceiling, CI routing or active rounds.
 
 Keep some slots tending existing PRs on both forges with `tauceti-fleet workers HOST --maintenance-workers 10`.
