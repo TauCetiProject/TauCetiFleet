@@ -55,12 +55,19 @@ def call(target, payload, *, timeout=90, expected_machine_id=None):
     return value
 
 
+# store.data_dir() for scripts that run on a host before any release is importable.
+DATA_DIR = r"""base=os.environ.get('TAUCETI_FLEET_DATA')
+if base is None:
+    try: base=json.loads((pathlib.Path(os.environ.get('TAUCETI_FLEET_CONFIG',pathlib.Path.home()/'.config/tauceti-fleet')).expanduser()/'host.json').read_text()).get('data_dir')
+    except FileNotFoundError: pass
+base=pathlib.Path(base or pathlib.Path.home()/'.local/share/tauceti-fleet').expanduser()
+"""
+
 BOOTSTRAP = r"""import hashlib,io,json,os,pathlib,shlex,sys,tempfile,zipfile
 raw=sys.stdin.buffer.read(32*1024*1024+1)
 if len(raw)>32*1024*1024: raise SystemExit('Fleet release exceeds deployment limit')
 digest=hashlib.sha256(raw).hexdigest()
-base=pathlib.Path(os.environ.get('TAUCETI_FLEET_DATA',pathlib.Path.home()/'.local/share/tauceti-fleet')).expanduser()
-base.mkdir(parents=True,exist_ok=True,mode=0o700)
+""" + DATA_DIR + r"""base.mkdir(parents=True,exist_ok=True,mode=0o700)
 release=base/'releases'/digest
 release.parent.mkdir(exist_ok=True,mode=0o700)
 with zipfile.ZipFile(io.BytesIO(raw)) as archive:
@@ -107,8 +114,7 @@ REPOSITORY = "TauCetiProject/TauCetiFleet"
 LIVE_UPDATE_TIMEOUT = 5400
 
 INSTALLED_REVISION = r"""import json,os,pathlib
-base=pathlib.Path(os.environ.get('TAUCETI_FLEET_DATA',pathlib.Path.home()/'.local/share/tauceti-fleet')).expanduser()
-try: value=json.loads((base/'release.json').read_text())
+""" + DATA_DIR + r"""try: value=json.loads((base/'release.json').read_text())
 except FileNotFoundError: value={}
 if not isinstance(value,dict): raise SystemExit('release.json is not an object')
 print(json.dumps(value.get('revision')))

@@ -201,6 +201,10 @@ def configure(payload):
             os.fsync(stream.fileno())
         os.replace(temporary, path)
         updates[key] = str(path)
+    if "TAUCETI_FLEET_DATA" in os.environ:
+        # `add` is the one call an operator makes with the variable set; later callers (the launcher,
+        # units written by the controller, `update`) have no such environment and read this key.
+        updates["data_dir"] = str(data_dir())
     value = update_host(validate=capacity.staging_slots, **updates)
     if not value["ci_allowed"]:
         value = update_host(ci_enabled=False)

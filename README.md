@@ -1023,7 +1023,12 @@ python tests/host_priority.py
 Configuration: `~/.config/tauceti-fleet`; state: `~/.local/state/tauceti-fleet`;
 runtime/images: `~/.local/share/tauceti-fleet`. These roots support corresponding
 `TAUCETI_FLEET_CONFIG`, `TAUCETI_FLEET_STATE`, and `TAUCETI_FLEET_DATA` overrides
-for isolated tests. Those overrides do not cover systemd user units, which Fleet
+for isolated tests. To keep a host's data directory on another filesystem, run
+`add` with `TAUCETI_FLEET_DATA` set in the host's environment: the host records the
+path as `data_dir` in `host.json`, and every later command, unit and `update` uses
+it without the variable (the variable still wins where it is set). Move an
+installed host's directory while its roles are drained, then repeat `add` the
+same way. Those overrides do not cover systemd user units, which Fleet
 writes under `~/.config/systemd/user` and drives with `systemctl --user`, so every
 test module (and `tests/__init__.py`, for `python -m unittest tests.test_x`)
 imports `tests/fleet_test_home.py` before any project code: it gives the run a temporary

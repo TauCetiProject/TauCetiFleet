@@ -545,6 +545,35 @@ class Isolated(unittest.TestCase):
         self.assertEqual(secret.stat().st_mode & 0o077, 0)
         self.assertFalse((self.root / "state/budget/events.jsonl").exists())
 
+    def test_data_directory_named_at_add_is_recorded_for_callers_without_the_variable(self):
+        store.host_config()
+        elsewhere = self.root / "scratch/fleet"
+        with patch.dict(os.environ, TAUCETI_FLEET_DATA=str(elsewhere)), patch.object(host, "install_service"):
+            host.configure(dict(profile="test"))
+        self.assertEqual(store.data_dir(), self.root / "data")  # the variable still wins where it is set
+        environment = {k: v for k, v in os.environ.items() if k != "TAUCETI_FLEET_DATA"}
+        with patch.dict(os.environ, environment, clear=True):
+            self.assertEqual(store.data_dir(), elsewhere)
+            with patch.object(host, "install_service"):
+                host.configure(dict(profile="test"))
+            self.assertEqual(store.data_dir(), elsewhere)
+        # The deployment scripts run before a release is importable and resolve the directory themselves.
+        environment["HOME"] = str(self.root / "home")
+        deployed = subprocess.run([sys.executable, "-c", remote.BOOTSTRAP], input=remote.archive(),
+                                  capture_output=True, env=environment)
+        self.assertEqual(deployed.returncode, 0, deployed.stderr)
+        release = json.loads(deployed.stdout)["release"]
+        self.assertEqual((elsewhere / "current").resolve(), (elsewhere / "releases" / release).resolve())
+        self.assertFalse((self.root / "home/.local/share/tauceti-fleet").exists())
+        store.atomic(elsewhere / "release.json", dict(revision="d" * 40))
+        revision = subprocess.run([sys.executable, "-c", remote.INSTALLED_REVISION], capture_output=True, env=environment)
+        self.assertEqual(json.loads(revision.stdout), "d" * 40)
+
+    def test_data_directory_defaults_under_home_without_a_recorded_one(self):
+        store.host_config()
+        with patch.dict(os.environ, {k: v for k, v in os.environ.items() if k != "TAUCETI_FLEET_DATA"}, clear=True):
+            self.assertEqual(store.data_dir(), Path.home() / ".local/share/tauceti-fleet")
+
     def test_funding_requires_explicit_host(self):
         with patch("sys.stderr", new=io.StringIO()), patch.object(remote, "inventory", return_value={}):
             self.assertEqual(main(["budget", "--grant", "10"]), 1)
