@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import re
 import shlex
 import sqlite3
 import subprocess
@@ -14,7 +15,7 @@ from unittest.mock import patch
 
 import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
-from tauceti_fleet import activity, capabilities, host, pool_activity, remote, report, store, vm
+from tauceti_fleet import activity, capabilities, host, pool_activity, remote, report, store, update, vm
 from tauceti_fleet import cli
 from tauceti_fleet.cli import main
 
@@ -545,6 +546,112 @@ class Isolated(unittest.TestCase):
         self.assertEqual(secret.stat().st_mode & 0o077, 0)
         self.assertFalse((self.root / "state/budget/events.jsonl").exists())
 
+    def test_data_directory_named_at_add_is_recorded_for_callers_without_the_variable(self):
+        store.host_config()
+        elsewhere = self.root / "scratch/fleet"
+        with patch.dict(os.environ, TAUCETI_FLEET_DATA=str(elsewhere)), patch.object(host, "install_service"):
+            host.configure(dict(profile="test"))
+        self.assertEqual(store.data_dir(), self.root / "data")  # the variable still wins where it is set
+        environment = {k: v for k, v in os.environ.items() if k != "TAUCETI_FLEET_DATA"}
+        with patch.dict(os.environ, environment, clear=True):
+            self.assertEqual(store.data_dir(), elsewhere)
+            with patch.object(host, "install_service"):
+                host.configure(dict(profile="test"))
+            self.assertEqual(store.data_dir(), elsewhere)
+        # The deployment scripts run before a release is importable and resolve the directory themselves.
+        environment["HOME"] = str(self.root / "home")
+        deployed = subprocess.run([sys.executable, "-c", remote.BOOTSTRAP], input=remote.archive(),
+                                  capture_output=True, env=environment)
+        self.assertEqual(deployed.returncode, 0, deployed.stderr)
+        release = json.loads(deployed.stdout)["release"]
+        self.assertEqual((elsewhere / "current").resolve(), (elsewhere / "releases" / release).resolve())
+        self.assertFalse((self.root / "home/.local/share/tauceti-fleet").exists())
+        store.atomic(elsewhere / "release.json", dict(revision="d" * 40))
+        revision = subprocess.run([sys.executable, "-c", remote.INSTALLED_REVISION], capture_output=True, env=environment)
+        self.assertEqual(json.loads(revision.stdout), "d" * 40)
+
+    def test_active_host_refuses_a_different_data_directory_and_records_the_one_in_use(self):
+        used = self.root / "data"
+        (used / "images").mkdir(parents=True)
+        without = {k: v for k, v in os.environ.items() if k != "TAUCETI_FLEET_DATA"}
+        store.update_host(ci_enabled=True)
+
+        def configure(directory):
+            with patch.dict(os.environ, TAUCETI_FLEET_DATA=str(directory)), patch.object(host, "install_service"), \
+                    patch.object(vm, "outstanding", return_value=True):
+                return host.configure({})
+
+        # An installation from before data directories were recorded: only its controller unit names the one in use.
+        (host.units() / "tauceti-fleet.service").write_text(
+            "[Service]\nExecStart=\"/bin/true\"\nEnvironment=" + host.unit_argument("PATH=/usr/bin")
+            + "\nEnvironment=" + host.unit_argument(f"TAUCETI_FLEET_DATA={used}/") + "\n")
+        self.addCleanup((host.units() / "tauceti-fleet.service").unlink)
+        # The unit's directory, not the default no unit of this host ever used, is the one in use.
+        for other in (self.root / "elsewhere", Path.home() / ".local/share/tauceti-fleet"):
+            with self.assertRaisesRegex(store.FleetError, "Drain active roles before moving the data directory from " + re.escape(str(used)) + " "):
+                configure(other)
+        self.assertNotIn("data_dir", store.host_config())
+        configure(used)  # the unit spells the same directory with a trailing slash
+        self.assertEqual(store.host_config()["data_dir"], str(used))
+        with self.assertRaisesRegex(store.FleetError, "Drain active roles before moving the data directory"):
+            configure(self.root / "elsewhere")
+        with patch.dict(os.environ, without, clear=True):
+            self.assertEqual(store.data_dir(), used)
+        # The moved directory reached through a symlink at the recorded path is the same directory.
+        moved = self.root / "moved"
+        used.rename(moved)
+        used.symlink_to(moved, target_is_directory=True)
+        configure(moved)
+        self.assertEqual(store.host_config()["data_dir"], str(moved))
+        self.assertTrue(store.host_config()["ci_enabled"])
+        store.update_host(ci_enabled=False)
+        with patch.dict(os.environ, TAUCETI_FLEET_DATA=str(self.root / "elsewhere")), patch.object(host, "install_service"):
+            host.configure({})
+        self.assertEqual(store.host_config()["data_dir"], str(self.root / "elsewhere"))
+
+    def test_moved_data_directory_keeps_a_prepared_worker_runtime_through_a_symlink_and_rebuilds_it_without(self):
+        import venv
+        revision = "e" * 40
+        old, new = self.root / "data", self.root / "scratch/fleet"
+
+        def install(args, **kwargs):
+            # Stands in for uv: a real virtualenv whose entry point names its interpreter by absolute path.
+            if args[1] == "venv":
+                venv.EnvBuilder(symlinks=True).create(args[2])
+            elif args[1] == "pip":
+                entry = Path(args[4]).with_name("tauceti")
+                entry.write_text(f"#!{args[4]}\nprint('worker runs')\n")
+                entry.chmod(0o755)
+
+        def prepared():
+            with patch.object(update, "executable", return_value="uv"), patch.object(update, "run", side_effect=install) as built:
+                runtime = update.stage_worker(revision)
+            update.symlink(store.data_dir() / "bin/tauceti", runtime / "bin/tauceti")
+            ran = subprocess.run([store.data_dir() / "bin/tauceti"], capture_output=True, text=True)
+            return runtime, built.called, ran.stdout
+
+        self.assertEqual(prepared(), (old / "worker-runtimes" / revision, True, "worker runs\n"))
+        new.parent.mkdir()
+        old.rename(new)
+        old.symlink_to(new, target_is_directory=True)
+        with patch.dict(os.environ, TAUCETI_FLEET_DATA=str(new)), patch.object(host, "install_service"):
+            host.configure({})
+        without = {k: v for k, v in os.environ.items() if k != "TAUCETI_FLEET_DATA"}
+        with patch.dict(os.environ, without, clear=True):
+            self.assertEqual(store.data_dir(), new)
+            self.assertEqual(prepared(), (new / "worker-runtimes" / revision, False, "worker runs\n"))
+            old.unlink()
+            with self.assertRaises(FileNotFoundError):  # its interpreter path went with the symlink
+                subprocess.run([new / "worker-runtimes" / revision / "bin/tauceti"], capture_output=True)
+            runtime, built, output = prepared()
+            self.assertEqual((runtime.parent, built, output), (new / "worker-runtimes", True, "worker runs\n"))
+            self.assertNotEqual(runtime.name, revision)
+
+    def test_data_directory_defaults_under_home_without_a_recorded_one(self):
+        store.host_config()
+        with patch.dict(os.environ, {k: v for k, v in os.environ.items() if k != "TAUCETI_FLEET_DATA"}, clear=True):
+            self.assertEqual(store.data_dir(), Path.home() / ".local/share/tauceti-fleet")
+
     def test_funding_requires_explicit_host(self):
         with patch("sys.stderr", new=io.StringIO()), patch.object(remote, "inventory", return_value={}):
             self.assertEqual(main(["budget", "--grant", "10"]), 1)
@@ -659,7 +766,7 @@ class Isolated(unittest.TestCase):
         self.assertFalse({"author_model", "author_effort"} & set(fields))
 
     def test_worker_definition_settings_apply_live_between_rounds(self):
-        store.update_host(workers_enabled=True, max_workers=2)
+        store.update_host(workers_enabled=True, max_workers=2, data_dir=str(store.data_dir()))
         with patch.object(host, "install_service"), patch.object(host, "worker_config") as definitions:
             host.configure(dict(github_state_url="https://state.example", max_open_prs=1024,
                                 credentials={"github_state_token_file": "state-secret"}))

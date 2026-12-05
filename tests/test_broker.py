@@ -158,7 +158,8 @@ class Enrollment(unittest.TestCase):
                 broker.enroll()
 
     def test_a_host_running_workers_enrolls_for_ci_without_a_drain(self):
-        prior = store.update_host(profile="science", workers_enabled=True, max_workers=40, ci_allowed=False)
+        prior = store.update_host(profile="science", workers_enabled=True, max_workers=40, ci_allowed=False,
+                                  data_dir=str(store.data_dir()))
         with patch.object(broker, "request", return_value=dict(machine_id=prior["machine_id"], runner_group_id=3)), \
                 patch.object(host, "install_service") as install, patch.object(host, "doctor", return_value={}), \
                 patch.object(host, "worker_config"):
@@ -173,7 +174,7 @@ class Enrollment(unittest.TestCase):
         self.assertEqual((config["profile"], config["max_workers"]), ("science", 40))
 
     def test_worker_settings_still_need_a_drain_while_workers_run(self):
-        store.update_host(workers_enabled=True, max_workers=40)
+        store.update_host(workers_enabled=True, max_workers=40, data_dir=str(store.data_dir()))
         with self.assertRaisesRegex(store.FleetError, "Drain"):
             host.configure(dict(max_workers=20))
         with self.assertRaisesRegex(store.FleetError, "Drain"):
