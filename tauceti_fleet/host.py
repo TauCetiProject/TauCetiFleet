@@ -131,19 +131,26 @@ def ci_role_idle(config):
     return not config["ci_enabled"] and not vm.outstanding()
 
 
-def data_dir_in_use():
-    """TAUCETI_FLEET_DATA names where this installation's processes already keep their data.
+def data_dir_in_use(config):
+    """Where this installation's processes keep their data now, whatever this call's environment says.
 
-    Either callers without the variable resolve it (a symlink from the earlier path counts), or the
-    controller unit was installed with it before host.json recorded data directories.
+    host.json records it; before it did, the controller unit carried the only explicit setting, and
+    that outranks the default, which such a unit never used.
     """
-    if data_dir().resolve() == recorded_data_dir().resolve():
-        return True
+    if config.get("data_dir"):
+        return Path(config["data_dir"]).expanduser()
     try:
         unit = (units() / "tauceti-fleet.service").read_text()
     except OSError:
-        return False
-    return "Environment=" + unit_argument("TAUCETI_FLEET_DATA=" + os.environ["TAUCETI_FLEET_DATA"]) + "\n" in unit
+        unit = ""
+    for line in unit.splitlines():
+        try:
+            name, _, value = json.loads(line.removeprefix("Environment=")).partition("=")
+        except (ValueError, AttributeError):
+            continue
+        if line.startswith("Environment=") and name == "TAUCETI_FLEET_DATA":
+            return Path(value.replace("%%", "%")).expanduser()
+    return recorded_data_dir()
 
 
 def configure(payload):
@@ -200,8 +207,10 @@ def configure(payload):
     if "TAUCETI_FLEET_DATA" in os.environ:
         # `add` is the one call an operator makes with the variable set; later callers (the launcher,
         # units written by the controller, `update`) have no such environment and read this key.
-        if (current["ci_enabled"] or current["workers_enabled"] or vm.outstanding()) and not data_dir_in_use():
-            raise FleetError(f"Drain active roles before moving the data directory from {recorded_data_dir()} to {data_dir()}")
+        # Resolved, so another spelling of the directory or a symlink left at its old path is no move.
+        in_use = data_dir_in_use(current)
+        if (current["ci_enabled"] or current["workers_enabled"] or vm.outstanding()) and data_dir().resolve() != in_use.resolve():
+            raise FleetError(f"Drain active roles before moving the data directory from {in_use} to {data_dir()}")
         updates["data_dir"] = str(data_dir())
     for key, secret in credentials.items():
         if key not in ("anthropic_api_key_file", "github_token_file", "ci_token_file", "github_state_token_file", "ci_broker_token_file"):

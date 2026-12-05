@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import re
 import shlex
 import sqlite3
 import subprocess
@@ -582,12 +583,15 @@ class Isolated(unittest.TestCase):
 
         # An installation from before data directories were recorded: only its controller unit names the one in use.
         (host.units() / "tauceti-fleet.service").write_text(
-            "[Service]\nEnvironment=" + host.unit_argument(f"TAUCETI_FLEET_DATA={used}") + "\n")
+            "[Service]\nExecStart=\"/bin/true\"\nEnvironment=" + host.unit_argument("PATH=/usr/bin")
+            + "\nEnvironment=" + host.unit_argument(f"TAUCETI_FLEET_DATA={used}/") + "\n")
         self.addCleanup((host.units() / "tauceti-fleet.service").unlink)
-        with self.assertRaisesRegex(store.FleetError, "Drain active roles before moving the data directory"):
-            configure(self.root / "elsewhere")
+        # The unit's directory, not the default no unit of this host ever used, is the one in use.
+        for other in (self.root / "elsewhere", Path.home() / ".local/share/tauceti-fleet"):
+            with self.assertRaisesRegex(store.FleetError, "Drain active roles before moving the data directory from " + re.escape(str(used)) + " "):
+                configure(other)
         self.assertNotIn("data_dir", store.host_config())
-        configure(used)
+        configure(used)  # the unit spells the same directory with a trailing slash
         self.assertEqual(store.host_config()["data_dir"], str(used))
         with self.assertRaisesRegex(store.FleetError, "Drain active roles before moving the data directory"):
             configure(self.root / "elsewhere")
