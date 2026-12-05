@@ -575,7 +575,8 @@ class Isolated(unittest.TestCase):
             (store.config_dir() / "workers.toml").read_text(),
             f'version = 1\n\n[[workers]]\nid = "{wid}"\nagent = "claude"\nmax_open_prs = 8\nclaude_billing = "api"\n'
             f'budget = true\ngithub_account = "operator"\nanthropic_api_key_file = "{store.config_dir() / "secrets/anthropic_api_key_file"}"\n'
-            f'author_model = "model"\nenv = {{ "TAUCETI_SHARED_ATTEMPTS_DIR" = "{store.state_dir() / "worker-attempts"}" }}\n',
+            'author_model = "model"\n'
+            f'env = {{ "TAUCETI_SHARED_ATTEMPTS_DIR" = "{store.state_dir() / "worker-attempts"}" }}\n',
         )
 
     def test_subscription_profile_transfers_no_api_key_and_writes_no_budget(self):
