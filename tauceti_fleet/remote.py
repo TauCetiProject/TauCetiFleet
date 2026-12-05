@@ -257,7 +257,7 @@ def profile(name):
         raise FleetError(f"Profile {name!r} does not exist; define it in {config_dir() / 'profiles.json'}")
     if value.get("ci_broker_url") or value.get("ci_broker_token_file"):
         raise FleetError("Machine-bound CI credentials cannot be deployed as a profile; use enroll HOST")
-    allowed = {"github_account", "max_open_prs", "runner_group_id", "github_state_url"}
+    allowed = {"github_account", "max_open_prs", "runner_group_id", "github_state_url", "incidents", "hold_declined"}
     result = {k: v for k, v in value.items() if k in allowed}
     # Always sent, so removing one of these keys from a profile returns the host to its default.
     for key in ("author_model", "author_effort", "agent", "claude_billing", "sandbox", "pace"):
