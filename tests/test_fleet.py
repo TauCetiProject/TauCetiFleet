@@ -547,12 +547,14 @@ class Isolated(unittest.TestCase):
 
     def test_doctor_blocks_workers_whose_build_cache_cannot_hard_link_into_worker_data(self):
         cache = self.root / "other-disk/builds"
-        checkouts = store.data_dir() / "worker-data/root"
+        fixed = store.data_dir() / "worker-data/root"
         passwd = self.root / "passwd-home"  # the worker's default pool follows the password database, not $HOME
         self.assertEqual(capabilities.filesystem(cache / "pool/not-created-yet"), self.root.stat().st_dev)
 
         def check(config, other_disk=()):
-            devices = lambda path: 2 if any(Path(path).is_relative_to(p) for p in other_disk) else 1  # noqa: E731
+            # Device 2 for anything that really is under one of `other_disk`, through symbolic links too.
+            disks = [os.path.realpath(p) for p in other_disk]
+            devices = lambda path: 2 if any(Path(os.path.realpath(path)).is_relative_to(p) for p in disks) else 1  # noqa: E731
             with (
                 patch.object(capabilities, "resources", return_value=dict(cpus=8, memory_total=64 * 1024**3, memory_available=64 * 1024**3)),
                 patch.object(capabilities, "run", return_value=subprocess.CompletedProcess([], 0, stdout="0")),
@@ -569,8 +571,8 @@ class Isolated(unittest.TestCase):
         self.assertIn(f"build cache {passwd / '.cache/tauceti/builds'}", default["evidence"])
         # host.enable refuses a role with any blocked check that names it.
         self.assertEqual((default["status"], default["roles"]), ("blocked", ["workers"]))
-        self.assertIn(f"worker data {checkouts}", default["evidence"])
-        self.assertIn("workers local --env TAUCETI_BUILD_CACHE_ROOT=" + str(store.data_dir()), default["remedy"])
+        self.assertIn(f"worker checkouts {fixed / 'checkouts'}", default["evidence"])
+        self.assertIn(f"workers local --env TAUCETI_BUILD_CACHE_ROOT={store.data_dir() / 'worker-build-cache'},", default["remedy"])
         moved = dict(config, worker_env=dict(TAUCETI_BUILD_CACHE_ROOT=str(cache)))
         self.assertEqual(check(moved, other_disk=[passwd])["status"], "ok")
         self.assertEqual(check(moved, other_disk=[cache])["status"], "blocked")
@@ -581,7 +583,7 @@ class Isolated(unittest.TestCase):
         private = check(dict(moved, worker_env=dict(moved["worker_env"], LAKE_CACHE_DIR=str(lake))), other_disk=[lake])
         self.assertEqual(private["status"], "blocked")
         self.assertIn(f"Lake cache {lake}", private["evidence"])
-        self.assertIn("Lake cache not on the worker data filesystem", private["evidence"])
+        self.assertIn("Lake cache not on the filesystem of the worker checkouts", private["evidence"])
         self.assertIn("--unset-env LAKE_CACHE_DIR", private["remedy"])
         # The worker's data root, not Fleet's nominal worker-data, is what the pool links into.
         scratch = self.root / "scratch"
@@ -590,23 +592,58 @@ class Isolated(unittest.TestCase):
         self.assertEqual(check(both, other_disk=[scratch])["status"], "ok")
         pool_behind = check(dict(config, worker_env=legacy), other_disk=[scratch])
         self.assertEqual(pool_behind["status"], "blocked")
-        self.assertIn(f"worker data {scratch / 'worker'}", pool_behind["evidence"])
-        self.assertIn(f"TAUCETI_BUILD_CACHE_ROOT={scratch / 'tauceti-build-cache'},", pool_behind["remedy"])
+        self.assertIn(f"worker checkouts {scratch / 'worker/checkouts'}", pool_behind["evidence"])
+        self.assertIn(f"TAUCETI_BUILD_CACHE_ROOT={Path(os.path.realpath(scratch)) / 'tauceti-build-cache'},", pool_behind["remedy"])
         # A per-user root that already holds worker state stays in use until the fixed root has state.
-        established = dict(config, worker_env=dict(XDG_DATA_HOME=str(self.root / "xdg")))
-        (self.root / "xdg/tauceti/state").mkdir(parents=True)
-        kept = check(established, other_disk=[self.root / "xdg"])
+        xdg = self.root / "xdg"
+        established = dict(config, worker_env=dict(XDG_DATA_HOME=str(xdg)))
+        (xdg / "tauceti/state").mkdir(parents=True)
+        kept = check(established, other_disk=[xdg])
         self.assertEqual(kept["status"], "blocked")
-        self.assertIn(f"worker data {self.root / 'xdg/tauceti'}", kept["evidence"])
-        (checkouts / "state").mkdir(parents=True)
-        self.assertEqual(check(established, other_disk=[self.root / "xdg"])["status"], "ok")
+        self.assertIn(f"worker checkouts {xdg / 'tauceti/checkouts'}", kept["evidence"])
+        # The manager lays worker_env over its own environment: an empty value there hides an inherited
+        # directory and the worker falls back to the passwd home, which holds no state here.
+        with patch.dict(os.environ, XDG_DATA_HOME=str(xdg)):
+            self.assertEqual(check(config, other_disk=[xdg])["status"], "blocked")
+            self.assertEqual(check(dict(config, worker_env=dict(XDG_DATA_HOME="")), other_disk=[xdg])["status"], "ok")
+        (fixed / "state").mkdir(parents=True)
+        self.assertEqual(check(established, other_disk=[xdg])["status"], "ok")
+
+    def test_doctor_compares_the_disks_that_symlinked_worker_data_parts_are_really_on(self):
+        root, disk, passwd = self.root / "worker", self.root / "disk-b", self.root / "passwd-home"
+        (disk / "parts/state").mkdir(parents=True)
+        (disk / "parts/checkouts").mkdir()
+        root.mkdir()
+        (root / "state").symlink_to(disk / "parts/state", target_is_directory=True)
+        (root / "checkouts").symlink_to(disk / "parts/checkouts", target_is_directory=True)
+        real_disk = os.path.realpath(disk)
+
+        def check(mount=disk, **worker_env):
+            def device(path):
+                return 2 if Path(os.path.realpath(path)).is_relative_to(os.path.realpath(mount)) else 1
+            with patch.object(capabilities, "filesystem", side_effect=device), patch.object(capabilities, "login_home", return_value=passwd):
+                return capabilities.worker_build_cache(dict(worker_env, TAUCETI_LEGACY_DATA_ROOT=str(root)))
+
+        self.assertEqual(check(TAUCETI_BUILD_CACHE_ROOT=str(disk / "builds"))[0], "ok")
+        beside_root = check(TAUCETI_BUILD_CACHE_ROOT=str(self.root / "builds"))
+        self.assertEqual(beside_root[0], "blocked")
+        self.assertIn("build cache not on the filesystem of the worker checkouts", beside_root[1])
+        # The named directory is one the same probe places with the checkouts, not a neighbour of the root.
+        self.assertIn(f"TAUCETI_BUILD_CACHE_ROOT={real_disk}/parts/tauceti-build-cache,", check()[2])
+        # A mount holding only the checkouts: nothing beside them is on it, so no directory is named.
+        status, evidence, remedy = check(mount=disk / "parts/checkouts")
+        self.assertEqual(status, "blocked")
+        self.assertIn("build cache and worker state not on the filesystem of the worker checkouts", evidence)
+        self.assertIn(f"Keep {root / 'state'} and {root / 'checkouts'} on one filesystem; then run", remedy)
+        self.assertIn(f"TAUCETI_BUILD_CACHE_ROOT=PATH, with PATH a directory on the filesystem holding {real_disk}/parts/checkouts", remedy)
 
     @unittest.skipIf(os.geteuid() == 0, "root searches any directory")
     def test_unsearchable_build_cache_parent_blocks_workers_without_interrupting_doctor_or_ci_activation(self):
         closed = self.root / "closed"
         closed.mkdir()
         closed.chmod(0)  # TemporaryDirectory.cleanup() removes it whatever its mode
-        config = store.update_host(worker_env=dict(TAUCETI_BUILD_CACHE_ROOT=str(closed / "parent/builds")))
+        pool = dict(TAUCETI_BUILD_CACHE_ROOT=str(closed / "parent/builds"))
+        candidate = dict(XDG_DATA_HOME=str(closed / "xdg"))  # where the worker looks for established state
         probes = (
             patch.object(capabilities, "resources", return_value=dict(cpus=8, memory_total=64 * 1024**3, memory_available=64 * 1024**3)),
             patch.object(capabilities, "run", return_value=subprocess.CompletedProcess([], 0, stdout="0")),
@@ -619,11 +656,15 @@ class Isolated(unittest.TestCase):
             return dict(value, readiness=dict(value["readiness"], ci="ready"))
 
         with probes[0], probes[1], probes[2]:
-            report = capabilities.doctor(config, probe=False)
-            check = next(c for c in report["checks"] if c["name"] == "worker-build-cache")
-            self.assertEqual((check["status"], check["roles"]), ("blocked", ["workers"]))
-            self.assertIn(str(closed), check["evidence"])
-            self.assertEqual(report["readiness"]["workers"], "blocked")
+            for worker_env in (pool, candidate):
+                config = store.update_host(worker_env=worker_env)
+                report = capabilities.doctor(config, probe=False)
+                check = next(c for c in report["checks"] if c["name"] == "worker-build-cache")
+                self.assertEqual((check["status"], check["roles"]), ("blocked", ["workers"]))
+                self.assertIn(f"cannot inspect {closed}", check["evidence"])
+                self.assertEqual(report["readiness"]["workers"], "blocked")
+                unshared = capabilities.doctor(dict(config, worker_env=dict(worker_env, TAUCETI_SHARED_ARTIFACTS="0")), probe=False)
+                self.assertEqual(next(c for c in unshared["checks"] if c["name"] == "worker-build-cache")["status"], "ok")
             store.atomic(store.data_dir() / "images/prepared.json", {"sha256": "a" * 64})
             from tauceti_fleet import github
             with (patch.object(host, "doctor", side_effect=doctor), patch.object(host, "write_slices"),

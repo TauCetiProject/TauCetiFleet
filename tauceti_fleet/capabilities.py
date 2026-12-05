@@ -6,6 +6,7 @@ import os
 import platform
 import pwd
 import shutil
+import stat
 import sys
 from pathlib import Path
 
@@ -235,19 +236,26 @@ def worker_protocol(worker=None):
     return {}
 
 
+def inspect(path):
+    """os.stat(path), or None when it does not exist. Any other error is raised.
+
+    `Path.exists()` and `is_dir()` cannot stand in: for an unsearchable parent they raise up to
+    Python 3.13 and answer False from 3.14 on."""
+    try:
+        return os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
 def filesystem(path):
     """The device holding `path` or, while it does not exist, its nearest existing ancestor.
 
-    Raises OSError for a path that cannot be inspected: `Path.exists()` would hide that from
-    Python 3.14 on, where it answers False for an unsearchable parent."""
+    Symbolic links among the existing components are followed, as by the worker's
+    expanded_cache.same_filesystem."""
     path = Path(path)
-    while True:
-        try:
-            return path.stat().st_dev
-        except (FileNotFoundError, NotADirectoryError):
-            if path == path.parent:
-                raise
-            path = path.parent
+    while (found := inspect(path)) is None and path != path.parent:
+        path = path.parent
+    return (found or os.stat(path)).st_dev
 
 
 def login_home():
@@ -259,20 +267,75 @@ def login_home():
 
 
 def worker_data_root(worker_env):
-    """Where a Fleet-staged worker keeps its checkouts and each worker's home, with its default Lake cache.
+    """Where a Fleet-staged worker keeps `checkouts/` and `state/`. Raises OSError when it cannot tell.
 
-    Mirrors tauceti_worker/paths.py (legacy_data_root, _installed_data_root, user_data_root): an
-    explicit TAUCETI_LEGACY_DATA_ROOT, else the worker's per-user root while only that one holds
-    state, else the fixed root under Fleet's data directory. TAUCETI_DATA_HOME, which Fleet exports,
-    does not decide it: the worker's isolation replaces that with a home under this root.
+    Restates TauCetiWorker tauceti_worker/paths.py (legacy_data_root, _installed_data_root,
+    user_data_root): an explicit TAUCETI_LEGACY_DATA_ROOT, else the worker's per-user root while
+    only that one holds state, else the fixed root under Fleet's data directory. The manager lays
+    worker_env over its own environment, so an empty XDG_DATA_HOME there selects the passwd home.
+    TAUCETI_DATA_HOME, which Fleet exports, does not decide it: the worker's isolation replaces
+    that with a home under this root.
     """
     if worker_env.get("TAUCETI_LEGACY_DATA_ROOT"):
         return Path(worker_env["TAUCETI_LEGACY_DATA_ROOT"]).expanduser()
     fixed = data_dir() / "worker-data/root"
-    shared = worker_env.get("XDG_DATA_HOME") or os.environ.get("XDG_DATA_HOME")
+    shared = worker_env["XDG_DATA_HOME"] if "XDG_DATA_HOME" in worker_env else os.environ.get("XDG_DATA_HOME")
     user = (Path(shared).expanduser() if shared and Path(shared).expanduser().is_absolute()
             else login_home() / ".local/share") / "tauceti"
-    return user if (user / "state").is_dir() and not (fixed / "state").exists() else fixed
+    established = inspect(user / "state")
+    return user if established and stat.S_ISDIR(established.st_mode) and not inspect(fixed / "state") else fixed
+
+
+def worker_build_cache(worker_env):
+    """(status, evidence, remedy) for the hard links between the shared build cache and worker data.
+
+    The worker links build outputs between its pool, each worker's Lake cache and each checkout, and
+    starts no agent when they are on different filesystems (tauceti_worker/expanded_cache.py: root,
+    preparation, same_filesystem). A checkout is <root>/checkouts/<id>/TauCeti (config.py) and a
+    default Lake cache <root>/state/<id>/home/.cache/lake (agents.py: _worker_iso_home,
+    _shared_build_caches); either part may be a symbolic link onto another disk (docs/workers.md).
+    Never raises: enable() runs doctor before it selects a role, so a path that cannot be inspected
+    is a blocked result for workers, not an error for CI.
+    """
+    if worker_env.get("TAUCETI_SHARED_ARTIFACTS", "1") == "0":
+        return "ok", "worker_env sets TAUCETI_SHARED_ARTIFACTS=0; workers link no shared build outputs", ""
+    try:
+        root = worker_data_root(worker_env)
+        linked = {"build cache": Path(worker_env.get("TAUCETI_BUILD_CACHE_ROOT") or login_home() / ".cache/tauceti/builds"),
+                  "worker checkouts": root / "checkouts"}
+        if worker_env.get("LAKE_CACHE_DIR"):
+            linked["Lake cache"] = Path(worker_env["LAKE_CACHE_DIR"])
+        else:
+            linked["worker state"] = root / "state"
+        devices = {name: filesystem(path) for name, path in linked.items()}
+        checkouts = Path(os.path.realpath(linked["worker checkouts"]))
+        apart = sorted(name for name in devices if devices[name] != devices["worker checkouts"])
+        described = ", ".join(f"{name} {path}" for name, path in linked.items())
+        if not apart:
+            return "ok", described + " are on one filesystem", ""
+        steps = []
+        if "build cache" in apart:
+            # Only a directory this probe places on the checkouts' filesystem is named: a symlinked
+            # part or a mount point makes a neighbour land elsewhere. Not inside the worker's root.
+            candidates = [data_dir() / "worker-build-cache", Path(os.path.realpath(root)).parent / "tauceti-build-cache",
+                          checkouts.parent / "tauceti-build-cache"]
+            usable = [c for c in candidates if not c.is_relative_to(os.path.realpath(root))
+                      and filesystem(c) == devices["worker checkouts"]]
+            steps.append("tauceti-fleet workers local --env TAUCETI_BUILD_CACHE_ROOT="
+                         + (f"{usable[0]}, or another directory on that filesystem" if usable
+                            else f"PATH, with PATH a directory on the filesystem holding {checkouts}"))
+        if "Lake cache" in apart:
+            steps.append("tauceti-fleet workers local --unset-env LAKE_CACHE_DIR, which returns each Lake cache to worker state")
+        remedy = "; also ".join(steps) and "Run " + "; also ".join(steps)
+        if "worker state" in apart:
+            # Each worker's default Lake cache is in its home under state/; no setting of the pool joins the two.
+            remedy = f"Keep {root / 'state'} and {root / 'checkouts'} on one filesystem" + (remedy and "; then " + remedy[0].lower() + remedy[1:])
+        return ("blocked", f"{described}: {' and '.join(apart)} not on the filesystem of the worker checkouts, so no round can "
+                "hard-link shared build outputs or start its agent", remedy)
+    except OSError as error:
+        return ("blocked", f"cannot inspect {error.filename}: {error.strerror}",
+                "Make that path and its parents accessible to this account, or change the worker_env setting that names it "
+                "with tauceti-fleet workers local --env NAME=PATH")
 
 
 def doctor(config=None, *, probe=True):
@@ -489,44 +552,7 @@ def doctor(config=None, *, probe=True):
         "Run prepare to install the pinned TauCetiWorker package",
         roles=("workers",),
     )
-    # The worker hard-links build outputs between its shared cache, each worker's Lake cache and each
-    # checkout, and starts no agent when they are on different filesystems (tauceti_worker/
-    # expanded_cache.py: root, preparation, same_filesystem). The default Lake cache is inside worker data.
-    worker_env = config.get("worker_env") or {}
-    worker_data = worker_data_root(worker_env)
-    linked = {"build cache": Path(worker_env.get("TAUCETI_BUILD_CACHE_ROOT") or login_home() / ".cache/tauceti/builds"),
-              "worker data": worker_data}
-    if worker_env.get("LAKE_CACHE_DIR"):
-        linked["Lake cache"] = Path(worker_env["LAKE_CACHE_DIR"])
-    described = ", ".join(f"{name} {path}" for name, path in linked.items())
-    # Beside the data root, not in it: the worker collects what it does not recognise under its own root.
-    beside = data_dir() / "worker-build-cache" if worker_data.is_relative_to(data_dir()) else worker_data.parent / "tauceti-build-cache"
-    relocate = (f"Run tauceti-fleet workers local --env TAUCETI_BUILD_CACHE_ROOT={beside}, "
-                "or name another directory on the worker data filesystem")
-    if worker_env.get("TAUCETI_SHARED_ARTIFACTS", "1") == "0":
-        add("worker-build-cache", "ok", "worker_env sets TAUCETI_SHARED_ARTIFACTS=0; workers link no shared build outputs",
-            roles=("workers",))
-    else:
-        try:
-            devices = {name: filesystem(path) for name, path in linked.items()}
-        except OSError as error:
-            # Workers-only, not an exception: enable() runs doctor before it selects the requested role.
-            add("worker-build-cache", "blocked", f"cannot inspect {error.filename}: {error.strerror}",
-                "Make every parent directory searchable by this account, or " + relocate[0].lower() + relocate[1:],
-                roles=("workers",))
-        else:
-            apart = sorted(name for name in devices if devices[name] != devices["worker data"])
-            if "Lake cache" in apart:
-                unset = "tauceti-fleet workers local --unset-env LAKE_CACHE_DIR, which returns each Lake cache to worker data"
-                relocate = relocate + "; also run " + unset if "build cache" in apart else "Run " + unset
-            add(
-                "worker-build-cache",
-                "blocked" if apart else "ok",
-                described + (f": {' and '.join(apart)} not on the worker data filesystem, so no round can hard-link "
-                             "shared build outputs or start its agent" if apart else " are on one filesystem"),
-                relocate,
-                roles=("workers",),
-            )
+    add("worker-build-cache", *worker_build_cache(config.get("worker_env") or {}), roles=("workers",))
     from .focus import policy as focus_policy
 
     allocation = focus_policy(config, [])
