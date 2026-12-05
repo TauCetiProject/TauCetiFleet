@@ -235,11 +235,18 @@ def worker_protocol(worker=None):
 
 
 def filesystem(path):
-    """The device holding `path` or, while it does not exist, its nearest existing ancestor."""
+    """The device holding `path` or, while it does not exist, its nearest existing ancestor.
+
+    Raises OSError for a path that cannot be inspected: `Path.exists()` would hide that from
+    Python 3.14 on, where it answers False for an unsearchable parent."""
     path = Path(path)
-    while not path.exists() and path != path.parent:
-        path = path.parent
-    return path.stat().st_dev
+    while True:
+        try:
+            return path.stat().st_dev
+        except (FileNotFoundError, NotADirectoryError):
+            if path == path.parent:
+                raise
+            path = path.parent
 
 
 def doctor(config=None, *, probe=True):
