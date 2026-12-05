@@ -632,10 +632,13 @@ def _worker_config(config):
     # An install's workers act as one account, so they share one repair attempt budget per PR. It
     # lives in each definition, not the manager's environment, so the changed spec replaces workers
     # that outlive a manager restart. worker_env overrides it; an empty value turns sharing off.
+    env = dict(fields.get("env") or {})
     if SHARED_ATTEMPTS_ENV not in (config.get("worker_env") or {}) and shared_attempts_ready(prior):
         attempts = state_dir() / "worker-attempts"
         attempts.mkdir(parents=True, exist_ok=True, mode=0o700)
-        fields["env"] = dict(sorted(dict(fields.get("env", {}), **{SHARED_ATTEMPTS_ENV: str(attempts)}).items()))
+        env[SHARED_ATTEMPTS_ENV] = str(attempts)
+    if env:
+        fields["env"] = dict(sorted(env.items()))
     lines = ["version = 1"]
     ids = []
     # Keep existing definitions when reducing admissions: removing a definition
