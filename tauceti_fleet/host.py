@@ -18,6 +18,7 @@ from . import (
     ci_pool,
     ci_priority,
     ci_tree,
+    claude_credentials,
     drive_io,
     focus,
     github,
@@ -170,8 +171,16 @@ def configure(payload):
     if not isinstance(credentials, dict):
         raise FleetError("credentials must be a JSON object")
     current = host_config()
+    updates.update(claude_credentials.selected(dict(payload, credentials=credentials)))
     capacity.staging_slots(dict(current, **updates))
-    worker_fields(dict(current, **updates))
+    fields = worker_fields(dict(current, **updates))
+    if pinned := claude_source_pinned(fields):
+        raise FleetError(
+            "Worker slots " + ", ".join(pinned) + " have run with a different Claude credential directory and keep the "
+            "first one they ran with. With the workers role stopped, remove .credentials.json and .tauceti-creds-source "
+            "from each slot's isolated Claude config directory and the slot's status file under "
+            f"{state_dir() / 'workers'}, then repeat add (README: Profiles)"
+        )
     # Worker definition settings apply between rounds, like `workers`; the rest need a drain.
     live = {"max_open_prs", "author_model", "author_effort", "github_state_url"}
     if ci_role_idle(current):
@@ -182,11 +191,19 @@ def configure(payload):
         if any(current.get(k) != v for k, v in updates.items() if k not in live):
             raise FleetError("Drain active roles before changing host profile or resource configuration")
     for key, secret in credentials.items():
-        if key not in ("anthropic_api_key_file", "github_token_file", "ci_token_file", "github_state_token_file", "ci_broker_token_file"):
+        if key not in ("anthropic_api_key_file", "github_token_file", "ci_token_file", "github_state_token_file", "ci_broker_token_file", *claude_credentials.KINDS):
             raise FleetError("Unknown credential kind")
         if not isinstance(secret, str) or not secret.strip() or len(secret) > 65536:
             raise FleetError("Invalid credential value")
+        claude_credentials.validate(key, secret)
+    times = payload.get("credential_times")
+    # The usage login first: the stored token takes its subscription fields from it.
+    for key in reversed(claude_credentials.KINDS):
+        if key in credentials:
+            claude_credentials.install(key, credentials[key], times.get(key) if isinstance(times, dict) else None)
     for key, secret in credentials.items():
+        if key in claude_credentials.KINDS:
+            continue
         path = config_dir() / "secrets" / key
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         # Private atomic secret installation. Never return credential values.
@@ -498,7 +515,32 @@ def worker_fields(config):
             fields[key] = config[key]
     if config.get("worker_env"):
         fields["env"] = dict(sorted(config["worker_env"].items()))
+    if claude_env := claude_credentials.worker_env(config):
+        fields["env"] = dict(fields.get("env", {}), **claude_env)
+        if sum(len(k) + len(v) + 2 for k, v in fields["env"].items()) > 16 * 1024:
+            raise FleetError("worker_env and the Claude credential paths Fleet adds to it exceed 16 KB; shorten worker_env")
+    if config.get(claude_credentials.USAGE):
+        # Nothing else on the host uses the stored usage login, so the workers may renew it.
+        fields["auto_refresh"] = True
     return fields
+
+
+def claude_source_pinned(fields):
+    """Slots that have run with a Claude credential directory other than the one `fields` names.
+
+    The worker seeds a slot's isolated config from the directory it first runs with and keeps
+    that source for the slot id, so a slot that has run never reads a newly named one.
+    """
+    source = fields.get("env", {}).get("CLAUDE_CONFIG_DIR")
+    prior = config_dir() / "workers.toml"
+    if not source or not prior.exists():
+        return []
+    import tomllib
+
+    return [
+        w["id"] for w in tomllib.loads(prior.read_text(encoding="utf-8")).get("workers", [])
+        if (w.get("env") or {}).get("CLAUDE_CONFIG_DIR") != source and (state_dir() / "workers" / f"{w['id']}.json").exists()
+    ]
 
 
 def workers_swap_bytes(config):
@@ -590,8 +632,8 @@ def _worker_config(config):
     # An install's workers act as one account, so they share one repair attempt budget per PR. It
     # lives in each definition, not the manager's environment, so the changed spec replaces workers
     # that outlive a manager restart. worker_env overrides it; an empty value turns sharing off.
-    env = dict(config.get("worker_env") or {})
-    if SHARED_ATTEMPTS_ENV not in env and shared_attempts_ready(prior):
+    env = dict(fields.get("env") or {})
+    if SHARED_ATTEMPTS_ENV not in (config.get("worker_env") or {}) and shared_attempts_ready(prior):
         attempts = state_dir() / "worker-attempts"
         attempts.mkdir(parents=True, exist_ok=True, mode=0o700)
         env[SHARED_ATTEMPTS_ENV] = str(attempts)
@@ -1101,6 +1143,7 @@ def set_worker_policy(payload):
     # The maximum is written first, already checked against the policy changes that follow it.
     result = set_worker_maximum(maximum, validate=validate) if maximum is not None else {}
     if changes:
+        worker_fields(dict(host_config(), **changes))
         config = update_host(validate=validate, **changes)
         worker_config(config)
         result.update(changes, detail="Worker policy changes between rounds; active work continues")
@@ -2036,6 +2079,7 @@ def status_report(config):
         status=read(state_dir() / "status.json", {}),
         activity=activity.cached(config["machine_id"]),
         ci_overview=ci_overview.cached(config),
+        claude_credentials=claude_credentials.report(config, wait=False),
     )
 
 
