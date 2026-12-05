@@ -579,6 +579,11 @@ class Isolated(unittest.TestCase):
         # Worker's preparation() skips the filesystem check under the operator opt-out.
         unshared = dict(moved, worker_env=dict(moved["worker_env"], TAUCETI_SHARED_ARTIFACTS="0"))
         self.assertEqual(check(unshared, other_disk=[cache])["status"], "ok")
+        # The same layout under both sandboxes: a Bubble round prepares no host build cache.
+        self.assertEqual(check(dict(moved, sandbox="host"), other_disk=[cache])["status"], "blocked")
+        bubble = check(dict(moved, sandbox="bubble"), other_disk=[cache])
+        self.assertEqual((bubble["status"], bubble["roles"]), ("ok", ["workers"]))
+        self.assertIn("Bubble", bubble["evidence"])
         lake = self.root / "lake-disk/lake"
         private = check(dict(moved, worker_env=dict(moved["worker_env"], LAKE_CACHE_DIR=str(lake))), other_disk=[lake])
         self.assertEqual(private["status"], "blocked")

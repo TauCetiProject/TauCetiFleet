@@ -552,7 +552,12 @@ def doctor(config=None, *, probe=True):
         "Run prepare to install the pinned TauCetiWorker package",
         roles=("workers",),
     )
-    add("worker-build-cache", *worker_build_cache(config.get("worker_env") or {}), roles=("workers",))
+    if config.get("sandbox") == "bubble":
+        # A Bubble round prepares no host build cache (worker agents.py: review_in_bubble passes the
+        # engine as inner_cmd, and Bubble setup drops the host Lake and Mathlib redirects).
+        add("worker-build-cache", "ok", "Bubble workers link no shared build outputs on the host", roles=("workers",))
+    else:
+        add("worker-build-cache", *worker_build_cache(config.get("worker_env") or {}), roles=("workers",))
     from .focus import policy as focus_policy
 
     allocation = focus_policy(config, [])
