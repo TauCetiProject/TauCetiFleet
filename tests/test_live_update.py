@@ -723,6 +723,7 @@ host.worker_config=lambda config: ['paid-session']
 host.start_workers=lambda: None
 host.worker_statuses=lambda: []
 host.worker_memory=lambda: None
+host.worker_disk_shortfall=lambda config: None
 host.focus.policy=lambda *a: {}
 def publish(path,value):
     store.atomic(path,value)

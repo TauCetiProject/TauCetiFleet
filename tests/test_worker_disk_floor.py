@@ -47,6 +47,20 @@ class Shortfall(unittest.TestCase):
         self.assertIsNone(self.shortfall({str(Path.home()): 0}, worker_disk_floor_gib=0))
         self.assertIn("50 GiB", self.shortfall({str(Path.home()): 30}, worker_disk_floor_gib=50))
 
+    def test_fleet_data_and_the_worker_data_beneath_it_are_checked(self):
+        data = self.store.parent / "data"
+        (data / "worker-data/root").mkdir(parents=True)
+        with patch.dict(os.environ, TAUCETI_FLEET_DATA=str(data)):
+            self.assertIn(f"at {data},", self.shortfall({str(data): 3}))
+            self.assertIn("worker-data/root", self.shortfall({str(data / "worker-data/root"): 3}))
+
+    def test_a_home_relative_store_is_read_from_the_login_home(self):
+        self.config["worker_env"]["TAUCETI_SHARED_MATHLIB_ROOT"] = "~/mathlib"
+        login = Path(self.store.parent / "login")
+        (login / "mathlib").mkdir(parents=True)
+        with patch.object(host.pwd, "getpwuid", return_value=namedtuple("Entry", "pw_dir")(str(login))):
+            self.assertIn(str(login / "mathlib"), self.shortfall({str(login / "mathlib"): 3}))
+
     def test_a_store_not_yet_created_is_skipped(self):
         self.config["worker_env"]["TAUCETI_SHARED_REPOSITORIES_DIR"] = str(self.store / "absent")
         real = os.stat

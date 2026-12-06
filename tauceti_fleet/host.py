@@ -2,6 +2,7 @@
 
 import json
 import os
+import pwd
 import re
 import shutil
 import signal
@@ -1420,14 +1421,19 @@ def worker_disk_floor(config):
 
 def worker_disk_shortfall(config):
     """Why new worker rounds wait for disk space, or None: the fullest filesystem under the floor
-    among the home directory, Fleet's state and the worker stores the environment places."""
+    among the home directory, Fleet's state and data, and the worker stores the environment places."""
     floor = worker_disk_floor(config)
     if not floor:
         return None
     env = config.get("worker_env") or {}
-    stores = [Path(value) for name in WORKER_STORE_ENV if (value := env.get(name) or os.environ.get(name))]
+    # The worker reads a leading ~/ in a store's path as its login home, whatever HOME says.
+    login = Path(pwd.getpwuid(os.getuid()).pw_dir)
+    stores = [login / value[2:] if value.startswith("~/") else Path(value)
+              for name in WORKER_STORE_ENV if (value := env.get(name) or os.environ.get(name))]
     free = {}
-    for path in (Path.home(), state_dir(), *stores):
+    # worker-data/root is where a Fleet-installed worker keeps state, checkouts and logs; it may
+    # be a link onto another filesystem than the data directory's.
+    for path in (Path.home(), state_dir(), data_dir(), data_dir() / "worker-data/root", *stores):
         try:
             free.setdefault(path.stat().st_dev, (shutil.disk_usage(path).free, path))
         except OSError:

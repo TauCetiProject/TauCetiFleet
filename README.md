@@ -703,7 +703,7 @@ An offline runner that remains registered waits for GitHub's ephemeral-runner
 cleanup; the controller does not infer job completion from lost connectivity.
 
 The controller admits no new worker round while a filesystem its workers write has
-less than 20 GiB free: the home directory, Fleet's state, and the stores that
+less than 20 GiB free: the home directory, Fleet's state and data, and the stores that
 `TAUCETI_LEGACY_DATA_ROOT`, `TAUCETI_BUILD_CACHE_ROOT`, `TAUCETI_SHARED_REPOSITORIES_DIR`
 and `TAUCETI_SHARED_MATHLIB_ROOT` place. Rounds already running finish, and admission
 returns on the first pass that finds the space back. Set the floor with
