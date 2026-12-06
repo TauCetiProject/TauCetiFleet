@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import sys
@@ -1399,6 +1400,46 @@ class Scaler:
         )
 
 
+# Free space the controller keeps on every filesystem its workers write. On 6 Dec 2026 mimir's
+# root reached 0 bytes: publications failed part way through a write and their workers sat out
+# retry waits for hours. The host configuration key worker_disk_floor_gib overrides it; 0 turns
+# the check off.
+WORKER_DISK_FLOOR_GIB = 20
+# Worker stores an operator may place on another filesystem.
+WORKER_STORE_ENV = (
+    "TAUCETI_LEGACY_DATA_ROOT", "TAUCETI_BUILD_CACHE_ROOT", "TAUCETI_SHARED_REPOSITORIES_DIR", "TAUCETI_SHARED_MATHLIB_ROOT",
+)
+
+
+def worker_disk_floor(config):
+    value = config.get("worker_disk_floor_gib", WORKER_DISK_FLOOR_GIB)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return WORKER_DISK_FLOOR_GIB
+    return value
+
+
+def worker_disk_shortfall(config):
+    """Why new worker rounds wait for disk space, or None: the fullest filesystem under the floor
+    among the home directory, Fleet's state and the worker stores the environment places."""
+    floor = worker_disk_floor(config)
+    if not floor:
+        return None
+    env = config.get("worker_env") or {}
+    stores = [Path(value) for name in WORKER_STORE_ENV if (value := env.get(name) or os.environ.get(name))]
+    free = {}
+    for path in (Path.home(), state_dir(), *stores):
+        try:
+            free.setdefault(path.stat().st_dev, (shutil.disk_usage(path).free, path))
+        except OSError:
+            continue  # A store nothing has created yet holds nothing to protect.
+    if not free:
+        return None
+    least, path = min(free.values(), key=lambda item: item[0])
+    if least >= floor * GIB:
+        return None
+    return f"{least / GIB:.1f} GiB free at {path}, under the {floor:g} GiB worker disk floor"
+
+
 # How long the controller keeps AI workers admitted while the CI runner list is unavailable.
 # On 3 Dec 2026 the CI broker returned HTTP 503 in three bursts of one to two minutes, and every
 # pass that failed to fetch the list paused all AI workers on tauchonki and chungus5. The host
@@ -1880,6 +1921,9 @@ def daemon():
                 outside = window.get("reason") if config["workers_enabled"] else None
                 if outside:
                     maximum = 0
+                disk = worker_disk_shortfall(config) if config["workers_enabled"] else None
+                if disk:
+                    maximum = 0
                 memory = worker_memory() if config["workers_enabled"] or any(w.get("alive") for w in worker_statuses()) else None
                 if memory:
                     memory["tasks"] = task_observation(memory.get("tasks") or {}, previous_tasks, time.time())
@@ -1897,7 +1941,7 @@ def daemon():
                 pressure = memory_pressure(memory, caps, recovering=memory_paused, reserve=reserve) if memory else []
                 memory_paused = bool(pressure)
                 pause_reason = (
-                    "; ".join(pressure) if pressure else ("worker admission lease expired" if lease_expired else outside)
+                    "; ".join(pressure) if pressure else ("worker admission lease expired" if lease_expired else outside or disk)
                 )
                 target, reason = scaler.step(
                     now=time.time(),
