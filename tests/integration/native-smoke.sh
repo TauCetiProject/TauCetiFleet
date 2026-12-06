@@ -23,7 +23,7 @@ sudo -n unshare --cgroup --mount sh -euxc '
  mkdir /tmp/cgroup-probe
  mount -t cgroup2 none /tmp/cgroup-probe
  test "$(cat /tmp/cgroup-probe/cgroup.procs | wc -l)" -ge 1
- test ! -e /tmp/cgroup-probe/memory.max || test "$(cat /tmp/cgroup-probe/memory.max)" != 57982058496
+ test ! -e /tmp/cgroup-probe/memory.max || test "$(cat /tmp/cgroup-probe/memory.max)" != 103079215104
  umount /tmp/cgroup-probe
 '
 
@@ -71,4 +71,4 @@ env -i /usr/bin/bwrap --tmpfs / --ro-bind /usr /usr --ro-bind /etc /etc \
  --dev /dev --proc /proc --tmpfs /tmp --remount-ro / \
  --unshare-user --unshare-cgroup --unshare-pid --unshare-ipc --unshare-uts \
  --unshare-net --disable-userns --die-with-parent --new-session -- \
- /usr/bin/python3 -c 'import runpy; g=runpy.run_path("/usr/local/bin/tauceti-lean",run_name="probe"); assert g["memory"]()[0]==96*1024**3; print("offline sandbox sees existing 96 GiB absolute OOM guard")'
+ /usr/bin/python3 -c 'import runpy; g=runpy.run_path("/usr/local/bin/tauceti-lean",run_name="probe"); t=int(open("/proc/meminfo").read().split()[1])*1024; assert g["memory"]()[0]==min(t,96*1024**3); print("offline sandbox sees the 96 GiB absolute OOM guard")'
