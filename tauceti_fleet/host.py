@@ -21,6 +21,7 @@ from . import (
     drive_io,
     focus,
     github,
+    goal,
     lean_pressure,
     native_runner,
     targets,
@@ -493,9 +494,11 @@ def worker_fields(config):
     )
     if config.get("self_tested"):
         fields["self_tested"] = True
-    for key in ("author_model", "author_effort", "github_state_url", "github_state_token_file", "roadmap_targets", "sandbox", "pace"):
+    for key in ("author_model", "author_effort", "github_state_url", "github_state_token_file", "roadmap_targets", "goal", "sandbox", "pace"):
         if config.get(key):
             fields[key] = config[key]
+    if config.get("goal") and config.get("goal_only"):
+        fields["goal_only"] = True
     if config.get("worker_env"):
         fields["env"] = dict(sorted(config["worker_env"].items()))
     return fields
@@ -539,7 +542,7 @@ def worker_config(config):
         config = dict(config)
         for field in ("self_tested", "forgejo_workers", "maintenance_workers", "both_forge_workers",
                       "github_first_workers", "review_first_workers", "forgejo_first_workers", "worker_env",
-                      "roadmap_targets"):
+                      "roadmap_targets", "goal", "goal_only"):
             if field in current:
                 config[field] = current[field]
         return _worker_config(config)
@@ -582,6 +585,8 @@ MAINTENANCE_STAGES = ("rebase", "bump", "lint-repair", "progress", "fix-ci", "fi
 def _worker_config(config):
     if config.get("roadmap_targets"):
         targets.require_support()
+    if config.get("goal"):
+        goal.support()
     # Existing worker definitions and the operator's manager are never rewritten.
     fields = worker_fields(config)
     import tomllib
@@ -1070,6 +1075,8 @@ def set_worker_policy(payload):
     growing = maximum is not None and maximum > current["max_workers"]
     if current.get("roadmap_targets") and (spec_changes or growing):
         targets.require_support()  # Admission-only decreases need no definition change.
+    if current.get("goal") and (spec_changes or growing):
+        goal.support()
     changes = {}
     if local is not None:
         changes["self_tested"] = local
@@ -1864,7 +1871,7 @@ def daemon():
                 # Without a fresh list an idle guest may have taken a job unobserved: count it busy.
                 busy = any(v.get("busy") for v in values) or (stale and bool(values))
                 if config["workers_enabled"]:
-                    listed = config.get("roadmap_targets")
+                    listed = (config.get("roadmap_targets"), config.get("goal"), bool(config.get("goal_only")))
                     if not ids or len(ids) < config["max_workers"] or listed != applied_targets:
                         ids, applied_targets = worker_config(config), listed
                         start_workers()
@@ -1946,6 +1953,7 @@ def daemon():
                         roadmap_focus=roadmap_focus,
                         roadmap_focus_error=roadmap_focus.get("error"),
                         roadmap_targets=targets.status(config, statuses),
+                        goal=goal.status(config, statuses),
                         scaling_reason=reason,
                         worker_admission=scaler.decision,
                         worker_schedule=window,
@@ -2161,6 +2169,8 @@ def rpc(payload):
         return focus.configure(payload)
     if action == "targets":
         return targets.configure(payload, worker_statuses())
+    if action == "goal":
+        return goal.configure(payload, worker_statuses())
     if action == "workers":
         return set_worker_policy(payload)
     if action == "schedule":
