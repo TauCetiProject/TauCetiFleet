@@ -1406,12 +1406,6 @@ class Scaler:
 # retry waits for hours. The host configuration key worker_disk_floor_gib overrides it; 0 turns
 # the check off.
 WORKER_DISK_FLOOR_GIB = 20
-# Worker stores an operator may place on another filesystem.
-WORKER_STORE_ENV = (
-    "TAUCETI_LEGACY_DATA_ROOT", "TAUCETI_BUILD_CACHE_ROOT", "TAUCETI_SHARED_REPOSITORIES_DIR", "TAUCETI_SHARED_MATHLIB_ROOT",
-)
-
-
 def worker_disk_floor(config):
     value = config.get("worker_disk_floor_gib", WORKER_DISK_FLOOR_GIB)
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
@@ -1419,25 +1413,58 @@ def worker_disk_floor(config):
     return value
 
 
+def worker_store_paths(config):
+    """Where this host's workers keep data. Each line follows the worker's own rule for that store,
+    read from the environment its manager builds: the host's worker_env laid over the controller's,
+    where a name set to the empty string selects the default."""
+    env = {**os.environ, **(config.get("worker_env") or {})}
+    # The worker anchors its defaults, and a leading ~/, at the login home, whatever HOME says.
+    login = Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+    def placed(name, default):
+        value = env.get(name)
+        if not value:
+            return default
+        return login / value[2:] if value.startswith("~/") else Path(value)
+
+    xdg = Path(env.get("XDG_DATA_HOME") or "")
+    if xdg.is_absolute():
+        user = xdg / "tauceti"
+    elif sys.platform == "darwin":
+        user = login / "Library/Application Support/tauceti/data"
+    else:
+        user = login / ".local/share/tauceti"
+    fleet = data_dir() / "worker-data/root"
+    # A worker that already has state under its user data root keeps it there until Fleet's root has some.
+    data = user if (user / "state").is_dir() and not (fleet / "state").exists() else fleet
+    shared = placed("TAUCETI_GITHUB_SHARED_DIR",
+                    Path(env.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "tauceti/github-shared")
+    return [
+        placed("TAUCETI_LEGACY_DATA_ROOT", data),
+        placed("TAUCETI_BUILD_CACHE_ROOT", login / ".cache/tauceti/builds"),
+        placed("TAUCETI_SHARED_MATHLIB_ROOT", login / ".cache/tauceti/mathlib-builds"),
+        placed("TAUCETI_SHARED_REPOSITORIES_DIR", shared / "repositories"),
+        shared,
+    ]
+
+
 def worker_disk_shortfall(config):
     """Why new worker rounds wait for disk space, or None: the fullest filesystem under the floor
-    among the home directory, Fleet's state and data, and the worker stores the environment places."""
+    among the home directory, Fleet's state and data, and the workers' stores."""
     floor = worker_disk_floor(config)
     if not floor:
         return None
-    env = config.get("worker_env") or {}
-    # The worker reads a leading ~/ in a store's path as its login home, whatever HOME says.
-    login = Path(pwd.getpwuid(os.getuid()).pw_dir)
-    stores = [login / value[2:] if value.startswith("~/") else Path(value)
-              for name in WORKER_STORE_ENV if (value := env.get(name) or os.environ.get(name))]
     free = {}
-    # worker-data/root is where a Fleet-installed worker keeps state, checkouts and logs; it may
-    # be a link onto another filesystem than the data directory's.
-    for path in (Path.home(), state_dir(), data_dir(), data_dir() / "worker-data/root", *stores):
-        try:
-            free.setdefault(path.stat().st_dev, (shutil.disk_usage(path).free, path))
-        except OSError:
-            continue  # A store nothing has created yet holds nothing to protect.
+    for path in (Path.home(), state_dir(), data_dir(), *worker_store_paths(config)):
+        # A store nothing has created yet will be written on its nearest existing ancestor's filesystem.
+        for present in (path, *path.parents):
+            try:
+                free.setdefault(present.stat().st_dev, (shutil.disk_usage(present).free, path))
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                pass
+            break
     if not free:
         return None
     least, path = min(free.values(), key=lambda item: item[0])

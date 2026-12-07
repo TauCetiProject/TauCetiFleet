@@ -24,7 +24,14 @@ class Shortfall(unittest.TestCase):
         self.store.mkdir()
         self.config = dict(worker_env={"TAUCETI_BUILD_CACHE_ROOT": str(self.store)})
         # Every path here shares one device; give each store its own.
-        devices = patch.object(Path, "stat", lambda path, **_: os.stat_result((0, 0, hash(str(path)), *[0] * 7)))
+        self.absent = None
+
+        def stat(path, **_):
+            if self.absent in (path, *path.parents):
+                raise FileNotFoundError(path)
+            return os.stat_result((0, 0, hash(str(path)), *[0] * 7))
+
+        devices = patch.object(Path, "stat", stat)
         devices.start()
         self.addCleanup(devices.stop)
 
@@ -61,11 +68,41 @@ class Shortfall(unittest.TestCase):
         with patch.object(host.pwd, "getpwuid", return_value=namedtuple("Entry", "pw_dir")(str(login))):
             self.assertIn(str(login / "mathlib"), self.shortfall({str(login / "mathlib"): 3}))
 
-    def test_a_store_not_yet_created_is_skipped(self):
-        self.config["worker_env"]["TAUCETI_SHARED_REPOSITORIES_DIR"] = str(self.store / "absent")
-        real = os.stat
-        with patch.object(Path, "stat", lambda path, **_: real(path)):
-            self.assertIsNone(self.shortfall({}))
+    def test_a_store_not_yet_created_is_measured_where_it_will_be_made(self):
+        self.absent = self.store / "pool"
+        new = self.absent / "new-store"
+        self.config["worker_env"] = {"TAUCETI_SHARED_REPOSITORIES_DIR": str(new)}
+        self.assertIn(f"3.0 GiB free at {new},", self.shortfall({str(self.store): 3}))
+        self.assertIsNone(self.shortfall({}))
+
+    def test_an_empty_worker_setting_selects_the_default_over_the_inherited_one(self):
+        old = self.store.parent / "old-pool"
+        self.config["worker_env"]["TAUCETI_SHARED_MATHLIB_ROOT"] = ""
+        with patch.dict(os.environ, TAUCETI_SHARED_MATHLIB_ROOT=str(old)):
+            self.assertIsNone(self.shortfall({str(old): 3}))
+            del self.config["worker_env"]["TAUCETI_SHARED_MATHLIB_ROOT"]
+            self.assertIn(str(old), self.shortfall({str(old): 3}))
+
+    def test_default_stores_are_checked_at_the_login_home(self):
+        login = self.store.parent / "login"
+        self.config["worker_env"] = {}
+        with patch.object(host.pwd, "getpwuid", return_value=namedtuple("Entry", "pw_dir")(str(login))):
+            for store in (".cache/tauceti/builds", ".cache/tauceti/mathlib-builds"):
+                self.assertIn(str(login / store), self.shortfall({str(login / store): 3}))
+        shared = Path(os.environ["XDG_STATE_HOME"]) / "tauceti/github-shared"
+        self.assertIn(f"at {shared},", self.shortfall({str(shared): 3}))
+        self.assertIn("github-shared/repositories", self.shortfall({str(shared / "repositories"): 3}))
+
+    def test_workers_with_state_under_the_user_data_root_are_checked_there(self):
+        old = self.store.parent / "old-data"
+        fleet = self.store.parent / "data"
+        (old / "tauceti/state").mkdir(parents=True)
+        with patch.dict(os.environ, XDG_DATA_HOME=str(old), TAUCETI_FLEET_DATA=str(fleet)), \
+                patch.object(Path, "is_dir", lambda path: os.path.isdir(path)), \
+                patch.object(Path, "exists", lambda path: os.path.exists(path)):
+            self.assertIn(str(old / "tauceti"), self.shortfall({str(old / "tauceti"): 3}))
+            (fleet / "worker-data/root/state").mkdir(parents=True)
+            self.assertIsNone(self.shortfall({str(old / "tauceti"): 3}))
 
 
 class ControllerPass(unittest.TestCase):
