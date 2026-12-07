@@ -316,11 +316,13 @@ class BusyCIWorkerCap(unittest.TestCase):
             self.assertEqual(len(record["admission"]["workers"]), 6)
         self.assertEqual([call["margin"] for call in calls], [True, True])
 
-    def test_a_null_cap_restores_the_margin_while_ci_is_busy(self):
-        store.update_host(max_workers=6, ci_busy_max_workers=None)
-        passes, calls = self.run_with_pressure([RUNNERS], busy=True)
-        self.assertEqual(len(passes[0]["admission"]["workers"]), 6)
-        self.assertEqual(calls[0]["margin"], True)
+    def test_without_a_cap_busy_ci_keeps_the_margin_and_the_full_ceiling(self):
+        for setting in ({}, dict(ci_busy_max_workers=None)):
+            store.update_host(max_workers=6, **setting)
+            passes, calls = self.run_with_pressure([RUNNERS], busy=True)
+            self.assertTrue(passes[0]["ci_busy"])
+            self.assertEqual(len(passes[0]["admission"]["workers"]), 6)
+            self.assertEqual(calls[0]["margin"], True)
 
     def test_a_memory_ramp_while_ci_is_busy_climbs_to_the_cap(self):
         store.update_host(max_workers=6, ci_busy_max_workers=3)
@@ -329,12 +331,11 @@ class BusyCIWorkerCap(unittest.TestCase):
         self.assertEqual([len(record["admission"]["workers"]) for record in passes], [1, 2, 3, 3])
         self.assertEqual(passes[3]["status"]["worker_admission"]["state"], "at_ceiling")
 
-    def test_cap_defaults_to_thirty_and_falls_back_when_invalid(self):
-        self.assertEqual(host.ci_busy_worker_cap({}), host.CI_BUSY_MAX_WORKERS)
-        self.assertEqual(host.CI_BUSY_MAX_WORKERS, 30)
-        for value in (-1, True, "30", 2.5):
-            self.assertEqual(host.ci_busy_worker_cap(dict(ci_busy_max_workers=value)), host.CI_BUSY_MAX_WORKERS)
-        self.assertIsNone(host.ci_busy_worker_cap(dict(ci_busy_max_workers=None)))
+    def test_cap_is_unset_by_default_and_when_invalid(self):
+        self.assertIsNone(host.ci_busy_worker_cap({}))
+        for value in (None, -1, True, "30", 2.5):
+            self.assertIsNone(host.ci_busy_worker_cap(dict(ci_busy_max_workers=value)))
+        self.assertEqual(host.ci_busy_worker_cap(dict(ci_busy_max_workers=30)), 30)
         self.assertEqual(host.ci_busy_worker_cap(dict(ci_busy_max_workers=0)), 0)
 
 

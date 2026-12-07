@@ -255,22 +255,19 @@ def worker_headroom(caps, *, ci_busy=False):
     return reserve
 
 
-# While CI is busy, admit at most this many workers and resume after a memory pause without
-# memory_pressure's recovery margin. Hidden memory (XFS buffers outside MemAvailable) holds
-# tauchonki's MemAvailable near 20 GiB, so the CI reserve plus the margin (about 26 GiB) was met in
-# 2 of 78 samples over two nightlies and admission stayed shut for most of each run. The cap, not
-# the margin, keeps a resume from starting every worker during a CI memory peak. The host
-# configuration key ci_busy_max_workers overrides it; null restores the margin and removes the cap.
-CI_BUSY_MAX_WORKERS = 30
-
-
 def ci_busy_worker_cap(config):
-    """Worker ceiling while CI is busy, or None for no cap (and the full recovery margin)."""
-    value = config.get("ci_busy_max_workers", CI_BUSY_MAX_WORKERS)
-    if value is None:
-        return None
+    """Worker ceiling while CI is busy (host.json ci_busy_max_workers), or None for no cap.
+
+    Where a cap is set, a resume after a memory pause while CI is busy also skips
+    memory_pressure's recovery margin: the cap, not the margin, keeps the resume from starting
+    every worker during a CI memory peak. Hidden memory (XFS buffers outside MemAvailable) holds
+    tauchonki's MemAvailable near 20 GiB, so the CI reserve plus the margin (about 26 GiB) was
+    met in 2 of 78 samples over two nightlies and admission stayed shut for most of each run.
+    Unset, null or invalid keeps today's behaviour: no cap and the full margin.
+    """
+    value = config.get("ci_busy_max_workers")
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return CI_BUSY_MAX_WORKERS
+        return None
     return value
 
 
