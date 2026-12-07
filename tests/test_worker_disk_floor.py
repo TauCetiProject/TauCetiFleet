@@ -15,12 +15,13 @@ Usage = namedtuple("Usage", "total used free")
 
 def free_space(by_path, default=500):
     """shutil.disk_usage reporting `by_path[path]` GiB free, `default` elsewhere."""
-    return lambda path: Usage(0, 0, by_path.get(str(path), default) * GIB)
+    by_path = {os.path.realpath(path): free for path, free in by_path.items()}
+    return lambda path: Usage(0, 0, by_path.get(os.path.realpath(path), default) * GIB)
 
 
 class Shortfall(unittest.TestCase):
     def setUp(self):
-        self.store = Path(self.enterContext(passes.tempfile.TemporaryDirectory())) / "builds"
+        self.store = Path(self.enterContext(passes.tempfile.TemporaryDirectory())).resolve() / "builds"
         self.store.mkdir()
         self.config = dict(worker_env={"TAUCETI_BUILD_CACHE_ROOT": str(self.store)})
         # Every path here shares one device; give each store its own.
@@ -75,6 +76,14 @@ class Shortfall(unittest.TestCase):
         self.assertIn(f"3.0 GiB free at {new},", self.shortfall({str(self.store): 3}))
         self.assertIsNone(self.shortfall({}))
 
+    def test_a_link_to_a_store_not_yet_created_is_measured_at_its_target(self):
+        self.absent = self.store / "pool"
+        link = self.store.parent / "mathlib-pool"
+        link.symlink_to(self.absent / "new-pool")
+        self.config["worker_env"] = {"TAUCETI_SHARED_MATHLIB_ROOT": str(link)}
+        self.assertIn(f"3.0 GiB free at {link},", self.shortfall({str(self.store): 3}))
+        self.assertIsNone(self.shortfall({str(link.parent): 3}))
+
     def test_an_empty_worker_setting_selects_the_default_over_the_inherited_one(self):
         old = self.store.parent / "old-pool"
         self.config["worker_env"]["TAUCETI_SHARED_MATHLIB_ROOT"] = ""
@@ -94,13 +103,19 @@ class Shortfall(unittest.TestCase):
         self.assertIn("github-shared/repositories", self.shortfall({str(shared / "repositories"): 3}))
 
     def test_workers_with_state_under_the_user_data_root_are_checked_there(self):
-        old = self.store.parent / "old-data"
         fleet = self.store.parent / "data"
-        (old / "tauceti/state").mkdir(parents=True)
-        with patch.dict(os.environ, XDG_DATA_HOME=str(old), TAUCETI_FLEET_DATA=str(fleet)), \
+        home = self.store.parent / "home"
+        for setting, old in ((str(self.store.parent / "old-data"), self.store.parent / "old-data"),
+                             ("~/legacy", home / "legacy")):
+            (old / "tauceti/state").mkdir(parents=True)
+            with self.subTest(setting), \
+                    patch.dict(os.environ, XDG_DATA_HOME=setting, HOME=str(home), TAUCETI_FLEET_DATA=str(fleet)), \
+                    patch.object(Path, "is_dir", lambda path: os.path.isdir(path)), \
+                    patch.object(Path, "exists", lambda path: os.path.exists(path)):
+                self.assertIn(str(old / "tauceti"), self.shortfall({str(old / "tauceti"): 3}))
+        with patch.dict(os.environ, XDG_DATA_HOME=setting, HOME=str(home), TAUCETI_FLEET_DATA=str(fleet)), \
                 patch.object(Path, "is_dir", lambda path: os.path.isdir(path)), \
                 patch.object(Path, "exists", lambda path: os.path.exists(path)):
-            self.assertIn(str(old / "tauceti"), self.shortfall({str(old / "tauceti"): 3}))
             (fleet / "worker-data/root/state").mkdir(parents=True)
             self.assertIsNone(self.shortfall({str(old / "tauceti"): 3}))
 

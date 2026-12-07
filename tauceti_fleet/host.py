@@ -1427,7 +1427,7 @@ def worker_store_paths(config):
             return default
         return login / value[2:] if value.startswith("~/") else Path(value)
 
-    xdg = Path(env.get("XDG_DATA_HOME") or "")
+    xdg = Path(env.get("XDG_DATA_HOME") or "").expanduser()
     if xdg.is_absolute():
         user = xdg / "tauceti"
     elif sys.platform == "darwin":
@@ -1456,8 +1456,10 @@ def worker_disk_shortfall(config):
         return None
     free = {}
     for path in (Path.home(), state_dir(), data_dir(), *worker_store_paths(config)):
-        # A store nothing has created yet will be written on its nearest existing ancestor's filesystem.
-        for present in (path, *path.parents):
+        # A store nothing has created yet will be written on its nearest existing ancestor's filesystem,
+        # and a link to one is created at the link's target.
+        target = Path(os.path.realpath(path))
+        for present in (target, *target.parents):
             try:
                 free.setdefault(present.stat().st_dev, (shutil.disk_usage(present).free, path))
             except (FileNotFoundError, NotADirectoryError):
