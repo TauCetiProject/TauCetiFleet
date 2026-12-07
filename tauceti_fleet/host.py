@@ -255,6 +255,25 @@ def worker_headroom(caps, *, ci_busy=False):
     return reserve
 
 
+# While CI is busy, admit at most this many workers and resume after a memory pause without
+# memory_pressure's recovery margin. Hidden memory (XFS buffers outside MemAvailable) holds
+# tauchonki's MemAvailable near 20 GiB, so the CI reserve plus the margin (about 26 GiB) was met in
+# 2 of 78 samples over two nightlies and admission stayed shut for most of each run. The cap, not
+# the margin, keeps a resume from starting every worker during a CI memory peak. The host
+# configuration key ci_busy_max_workers overrides it; null restores the margin and removes the cap.
+CI_BUSY_MAX_WORKERS = 30
+
+
+def ci_busy_worker_cap(config):
+    """Worker ceiling while CI is busy, or None for no cap (and the full recovery margin)."""
+    value = config.get("ci_busy_max_workers", CI_BUSY_MAX_WORKERS)
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return CI_BUSY_MAX_WORKERS
+    return value
+
+
 def worker_cache_headroom(caps, *, ci_busy=False):
     """Headroom the worker slice's memory.high leaves for active CI: one worst-case Lean file.
 
@@ -1880,6 +1899,10 @@ def daemon():
                 outside = window.get("reason") if config["workers_enabled"] else None
                 if outside:
                     maximum = 0
+                busy_cap = ci_busy_worker_cap(config) if busy else None
+                capped = busy_cap is not None and busy_cap < maximum
+                if capped:
+                    maximum = busy_cap
                 memory = worker_memory() if config["workers_enabled"] or any(w.get("alive") for w in worker_statuses()) else None
                 if memory:
                     memory["tasks"] = task_observation(memory.get("tasks") or {}, previous_tasks, time.time())
@@ -1894,7 +1917,7 @@ def daemon():
                     repair_memory = refresh_repair_memory()
                 except (OSError, ValueError, KeyError) as exc:
                     repair_memory = dict(error=f"repair memory.high refresh failed: {exc}")
-                pressure = memory_pressure(memory, caps, recovering=memory_paused, reserve=reserve) if memory else []
+                pressure = memory_pressure(memory, caps, recovering=memory_paused, reserve=reserve, margin=busy_cap is None) if memory else []
                 memory_paused = bool(pressure)
                 pause_reason = (
                     "; ".join(pressure) if pressure else ("worker admission lease expired" if lease_expired else outside)
@@ -1910,6 +1933,8 @@ def daemon():
                     pause_reason=pause_reason,
                     memory_pause=bool(pressure),
                 )
+                if capped and scaler.decision["state"] == "at_ceiling":
+                    reason = f"CI busy: at most {busy_cap} of {config['max_workers']} workers allowed"
                 # Capped after the scaler, so a memory ramp it is part way through keeps its pace.
                 if grace.limit(target) < target:
                     target = grace.limit(target)

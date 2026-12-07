@@ -671,7 +671,12 @@ the estimated working set. This bounds zram use outside resident accounting.
 New work pauses when host available memory falls below the OS reserve or worker
 working memory reaches 90% of its hard RAM limit. After a memory pause, working
 memory must fall below 85% and host available memory must exceed the reserve by
-max(2 GiB, 5% of host RAM) before resuming, preventing repeated start/pause cycles. Missing
+max(2 GiB, 5% of host RAM) before resuming, preventing repeated start/pause cycles. While
+CI is busy the controller drops that margin and instead admits at most 30 workers, set by
+`ci_busy_max_workers` in `host.json` (`null` removes the cap and restores the margin):
+hidden memory outside MemAvailable kept the CI reserve plus the margin out of reach for
+most of tauchonki's nightly CI run, while the cap bounds what a resume can start during a
+CI memory peak. Missing
 memory evidence fails closed. Existing paid sessions finish. When safe memory
 returns, the configured allowance comes back in six steps 30 seconds apart, so the
 surveys of newly admitted rounds cannot push headroom back below the reserve at once;
