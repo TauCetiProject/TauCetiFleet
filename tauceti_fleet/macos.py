@@ -45,20 +45,27 @@ def agent(label):
 
 
 def write_agent(label, arguments, environment, **keys):
+    """Write the label's plist; True when that changed what the file held."""
     log = state_dir() / "logs" / (label + ".log")
     log.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = agent(label)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(plistlib.dumps(dict(
+    content = plistlib.dumps(dict(
         Label=label,
         ProgramArguments=[str(a) for a in arguments],
         EnvironmentVariables=environment,
         StandardOutPath=str(log),
         StandardErrorPath=str(log),
         **keys,
-    )))
+    ))
+    try:
+        changed = path.read_bytes() != content
+    except FileNotFoundError:
+        changed = True
+    path.write_bytes(content)
     # launchd refuses an agent that group or others can write.
     path.chmod(0o600)
+    return changed
 
 
 def loaded_from(label):
@@ -109,9 +116,14 @@ def install_service(*, restart=True):
     environment = service_environment()
     write_agent(CONTROLLER, [launcher(), "host-daemon"], environment,
                 RunAtLoad=True, KeepAlive=dict(SuccessfulExit=False), ThrottleInterval=5)
-    write_agent(OBSERVER, [launcher(), "collect-status"], environment, RunAtLoad=True, StartInterval=300, Nice=10)
+    observer = write_agent(OBSERVER, [launcher(), "collect-status"], environment,
+                           RunAtLoad=True, StartInterval=300, Nice=10)
+    # launchd runs the definition it loaded, where systemd's timer runs the
+    # rewritten unit next time. The observer holds no work, so reload it when
+    # its plist changed. It goes first: were the controller to fail to load,
+    # the next install would find this plist unchanged and keep the old one.
+    start(OBSERVER, restart=restart or observer)
     start(CONTROLLER, restart=restart)
-    start(OBSERVER)
 
 
 def install_pressure_service():

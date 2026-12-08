@@ -1,6 +1,7 @@
 import ast
 import inspect
 import io
+import itertools
 import os
 import plistlib
 import subprocess
@@ -38,6 +39,8 @@ class MacOS(unittest.TestCase):
         self.calls = []
         self.loaded = {}
         self.loaded_paths = {}
+        # What launchd keeps from bootstrap until bootout, whatever later happens to the plist.
+        self.definitions = {}
         self.refusals = 0
         for context in (
             patch.dict(os.environ, dict(HOME=str(self.home), **{
@@ -70,14 +73,17 @@ class MacOS(unittest.TestCase):
             if label in self.loaded_paths:
                 output = f"\tpath = {self.loaded_paths[label]}\n" + output
         elif args[1] == "bootstrap":
-            label = plistlib.loads(Path(args[3]).read_bytes())["Label"]
+            definition = plistlib.loads(Path(args[3]).read_bytes())
+            label = definition["Label"]
             if self.refusals or label in self.loaded:
                 self.refusals = max(0, self.refusals - 1)
                 code = 5
             else:
                 self.loaded[label] = 4242
+                self.definitions[label] = definition
         elif args[1] == "bootout":
             self.loaded.pop(args[2].split("/")[-1], None)
+            self.definitions.pop(args[2].split("/")[-1], None)
         if check and code:
             raise store.FleetError(f"{args[0]} exited {code}")
         return subprocess.CompletedProcess(args, code, stdout=output, stderr="")
@@ -116,7 +122,7 @@ class MacOS(unittest.TestCase):
         del self.loaded[macos.CONTROLLER]
         self.assertEqual(update.service()["MainPID"], "0")
 
-    def test_install_loads_two_agents_and_restarts_only_the_controller(self):
+    def test_install_loads_two_agents_and_a_restart_reloads_both(self):
         host.install_service()
         agents = self.home / "Library/LaunchAgents"
         controller = plistlib.loads((agents / "org.tauceti.fleet.plist").read_bytes())
@@ -136,8 +142,50 @@ class MacOS(unittest.TestCase):
 
         self.calls.clear()
         host.install_service()
-        self.assertEqual(self.launchctl("bootout"), [[f"{self.domain}/org.tauceti.fleet"]])
-        self.assertEqual(self.launchctl("kickstart"), [[f"{self.domain}/org.tauceti.fleet.observe"]])
+        self.assertEqual(self.launchctl("bootout"),
+                         [[f"{self.domain}/org.tauceti.fleet.observe"], [f"{self.domain}/org.tauceti.fleet"]])
+        self.assertEqual(len(self.launchctl("bootstrap")), 2)
+        self.assertEqual(self.launchctl("kickstart"), [])
+
+    def test_reinstalling_with_other_directories_reloads_the_observer_from_the_same_plist(self):
+        host.install_service()
+        observer = self.home / "Library/LaunchAgents/org.tauceti.fleet.observe.plist"
+
+        def directories(name):
+            return {"TAUCETI_FLEET_" + d.upper(): str(self.home / name / d) for d in ("config", "state", "data")}
+
+        def fleet(label):
+            return self.definitions[label]["EnvironmentVariables"]["TAUCETI_FLEET_STATE"]
+
+        # An inactive host's install restarts: both agents load the new directories.
+        with patch.dict(os.environ, directories("moved")):
+            self.calls.clear()
+            host.install_service()
+        self.assertEqual([c[-1] for c in self.launchctl("bootstrap")],
+                         [str(observer), str(observer.with_name("org.tauceti.fleet.plist"))])
+        self.assertEqual((fleet(macos.OBSERVER), fleet(macos.CONTROLLER)), (str(self.home / "moved/state"),) * 2)
+
+        # An active host keeps its running controller, as on Linux; the observer still follows its plist.
+        with patch.dict(os.environ, directories("again")):
+            self.calls.clear()
+            host.install_service(restart=False)
+        self.assertEqual(self.launchctl("bootout"), [[f"{self.domain}/org.tauceti.fleet.observe"]])
+        self.assertEqual(self.launchctl("bootstrap"), [[self.domain, str(observer)]])
+        self.assertEqual(self.launchctl("kickstart"), [[f"{self.domain}/org.tauceti.fleet"]])
+        self.assertEqual(fleet(macos.OBSERVER), str(self.home / "again/state"))
+
+        # A controller that does not load leaves the observer already on the new definition.
+        def controller_refused(args, **kwargs):
+            if [str(a) for a in args[:2]] == ["launchctl", "bootstrap"] and Path(args[3]).name == "org.tauceti.fleet.plist":
+                self.calls.append([str(a) for a in args])
+                return subprocess.CompletedProcess(args, 5, stdout="", stderr="")
+            return self.command(args, **kwargs)
+
+        with patch.dict(os.environ, directories("third")), patch.object(macos, "run", controller_refused), \
+                patch.object(macos.time, "sleep"), patch.object(macos.time, "monotonic", side_effect=itertools.count(0, 11)):
+            with self.assertRaisesRegex(store.FleetError, "did not load org.tauceti.fleet;"):
+                host.install_service()
+        self.assertEqual(fleet(macos.OBSERVER), str(self.home / "third/state"))
 
     def test_agents_are_writable_only_by_their_owner_whatever_the_umask(self):
         agents = self.home / "Library/LaunchAgents"
