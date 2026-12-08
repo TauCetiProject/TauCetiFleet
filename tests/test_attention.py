@@ -123,7 +123,8 @@ class Attention(unittest.TestCase):
             host.configure(dict(hold_declined=False))
             host.worker_config(store.host_config())
             workers = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
-            self.assertEqual(workers[0]["env"], {"TAUCETI_INCIDENTS_DIR": str(self.root / "state/incidents"), **shared})
+            self.assertEqual(workers[0]["env"], {"TAUCETI_INCIDENTS_DIR": str(self.root / "state/incidents"),
+                                                 "TAUCETI_HOLD_DECLINED": "0", **shared})
             with self.assertRaisesRegex(store.FleetError, "incidents must be true or false"):
                 host.configure(dict(incidents="yes"))
             store.update_host(workers_enabled=True)
@@ -135,6 +136,26 @@ class Attention(unittest.TestCase):
             run.return_value.returncode = 1
             sent = remote.profile("p")
         self.assertEqual((sent["incidents"], sent["hold_declined"]), (True, False))
+
+    def test_the_reported_hold_is_the_one_the_rendered_definitions_give_the_worker(self):
+        # As in Worker #677: a hold needs TAUCETI_INCIDENTS_DIR and a TAUCETI_HOLD_DECLINED of 1, true, yes or on,
+        # in the environment the worker manager gives a worker: its own, with the definition's env laid over it.
+        def holds(environment):
+            return bool(environment.get("TAUCETI_INCIDENTS_DIR", "").strip()) and (
+                environment.get("TAUCETI_HOLD_DECLINED", "").strip().lower() in ("1", "true", "yes", "on"))
+
+        manager = {"TAUCETI_INCIDENTS_DIR": "/elsewhere", "TAUCETI_HOLD_DECLINED": "1"}
+        for setting in (None, True, False):
+            for configured in ({}, {"TAUCETI_HOLD_DECLINED": "1"}, {"TAUCETI_HOLD_DECLINED": "0"},
+                               {"TAUCETI_HOLD_DECLINED": "yes"}):
+                with self.subTest(hold_declined=setting, worker_env=configured):
+                    store.update_host(incidents=True, hold_declined=setting, worker_env=configured)
+                    host.worker_config(store.host_config())
+                    env = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"][0]["env"]
+                    reported = self.listed()["hold_declined"]
+                    self.assertEqual(reported, setting is not False)
+                    for inherited in ({}, manager):
+                        self.assertEqual(holds({**inherited, **env}), reported)
 
     def test_the_worker_env_limit_counts_the_incident_variables(self):
         def sized(total):

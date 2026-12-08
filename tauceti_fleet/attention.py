@@ -42,12 +42,12 @@ def incidents_dir():
 
 
 def worker_env(config):
+    """The variables Fleet adds to each worker definition. The hold is written either way, "0" for off, so
+    neither `worker_env` nor the worker manager's own environment can turn it on behind the setting."""
     if not enabled(config):
         return {}
-    env = {"TAUCETI_INCIDENTS_DIR": str(incidents_dir())}
-    if config.get("hold_declined") is not False:
-        env["TAUCETI_HOLD_DECLINED"] = "1"
-    return env
+    hold = config.get("hold_declined") is not False
+    return {"TAUCETI_INCIDENTS_DIR": str(incidents_dir()), "TAUCETI_HOLD_DECLINED": "1" if hold else "0"}
 
 
 def printable(value, limit):
@@ -428,7 +428,7 @@ def listing(config):
     items = gather(config)
     return dict(
         incidents=enabled(config),
-        hold_declined="TAUCETI_HOLD_DECLINED" in worker_env(config),
+        hold_declined=worker_env(config).get("TAUCETI_HOLD_DECLINED") == "1",
         items=[i for i in items if not i.get("cleared")],
         cleared=[{k: i.get(k) for k in ("source", "id", "kind", "record", "cleared")} for i in items if i.get("cleared")],
     )
