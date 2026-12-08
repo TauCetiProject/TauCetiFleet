@@ -1433,9 +1433,11 @@ before enabling native slots: an owned file of mode 0600 at `~/.config/tauceti-f
 or at the absolute path the worker environment's `TAUCETI_FORGEJO_TOKEN_FILE` names. Raising a
 Forgejo, maintenance or both-forge count, or changing the worker environment while one is nonzero,
 refuses what the worker would refuse when those slots start: `TAUCETI_PR` with maintenance or
-both-forge slots (it targets one forge), and, for a `TAUCETI_REPO` other than TauCeti or a
-`TAUCETI_FORGEJO_ORIGIN` other than `https://git.taucetiproject.org`, a missing origin, native
-repository ID (`TAUCETI_FORGEJO_REPOSITORY_ID`) or `TAUCETI_FORGEJO_TOKEN_FILE`. Setting a count to `0`
+both-forge slots (it targets one forge), and, for a `TAUCETI_REPO` other than TauCeti or another
+Forgejo server, a missing origin or native repository ID (`TAUCETI_FORGEJO_REPOSITORY_ID`). The
+default credential file is used only while `TAUCETI_FORGEJO_ORIGIN` is unset or exactly
+`https://git.taucetiproject.org`: the worker resolves it under each slot's own home for any other
+spelling of the same server, so those need `TAUCETI_FORGEJO_TOKEN_FILE`. Setting a count to `0`
 is never refused. `doctor` reports both as `worker-forgejo-slots` and `forgejo-token`, which block
 `enable --workers`. Increase the count only after checking useful
 work, queue admission, Forgejo latency and server resource pressure.

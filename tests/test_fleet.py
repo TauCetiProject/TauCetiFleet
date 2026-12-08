@@ -500,6 +500,19 @@ class Isolated(unittest.TestCase):
             token.symlink_to("missing-token")
             with self.assertRaises(store.FleetError):
                 host.require_forgejo_credential()
+            token.unlink()
+            token.write_text("test-token\n")
+            token.chmod(0o600)
+            # A token path moved by a concurrent command after the early check is checked under the lock.
+            real_update = store.update_host
+            def moved_meanwhile(**changes):
+                real_update(worker_env={"TAUCETI_FORGEJO_TOKEN_FILE": str(self.root / "moved-token")})
+                return real_update(**changes)
+            with (patch.object(host, "require_source_selection_support"),
+                  patch.object(host, "update_host", side_effect=moved_meanwhile)):
+                with self.assertRaisesRegex(store.FleetError, "moved-token"):
+                    host.set_worker_policy(dict(forgejo_workers=1))
+            self.assertEqual(store.host_config().get("forgejo_workers", 0), 0)
 
     def test_forgejo_slots_refuse_the_environment_the_worker_refuses(self):
         store.update_host(max_workers=6, workers_enabled=True)
@@ -523,6 +536,10 @@ class Isolated(unittest.TestCase):
                 ({"TAUCETI_FORGEJO_ORIGIN": "https://forge.example", "TAUCETI_FORGEJO_REPOSITORY_ID": "7"}, "TOKEN_FILE"),
                 ({"TAUCETI_FORGEJO_REPO": "Owner/.."}, "OWNER/NAME"),
                 ({"TAUCETI_FORGEJO_TOKEN_FILE": "worker-token"}, "absolute"),
+                # The worker resolves the default file under each slot's own home for these spellings.
+                ({"TAUCETI_FORGEJO_ORIGIN": "https://GIT.taucetiproject.org/"}, "TOKEN_FILE"),
+                ({"TAUCETI_FORGEJO_ORIGIN": "https://git.taucetiproject.org:443"}, "TOKEN_FILE"),
+                ({"TAUCETI_FORGEJO_ORIGIN": ""}, "TOKEN_FILE"),
             ):
                 with self.assertRaisesRegex(store.FleetError, message):
                     host.set_worker_policy(dict(worker_env=changes))
@@ -531,10 +548,13 @@ class Isolated(unittest.TestCase):
                 "TAUCETI_REPO": "Other/Repo", "TAUCETI_FORGEJO_ORIGIN": "https://Forge.example:443/",
                 "TAUCETI_FORGEJO_REPOSITORY_ID": "7", "TAUCETI_FORGEJO_TOKEN_FILE": "/srv/forgejo-token"}))
             credential.assert_called_with(Path("/srv/forgejo-token"))
-            # TauCeti's own Forgejo, however its origin is spelled, needs neither an ID nor a token path.
+            # TauCeti's own Forgejo, however its origin is spelled, needs no repository ID.
             host.set_worker_policy(dict(worker_env={
-                "TAUCETI_REPO": None, "TAUCETI_FORGEJO_REPOSITORY_ID": None, "TAUCETI_FORGEJO_TOKEN_FILE": None,
+                "TAUCETI_REPO": None, "TAUCETI_FORGEJO_REPOSITORY_ID": None,
                 "TAUCETI_FORGEJO_ORIGIN": "https://GIT.taucetiproject.org/"}))
+            credential.assert_called_with(Path("/srv/forgejo-token"))
+            host.set_worker_policy(dict(worker_env={
+                "TAUCETI_FORGEJO_TOKEN_FILE": None, "TAUCETI_FORGEJO_ORIGIN": "https://git.taucetiproject.org"}))
             credential.assert_called_with(default)
             # Leaving Forgejo is never refused, however wrong the stored environment is.
             store.update_host(maintenance_workers=1, worker_env={"TAUCETI_PR": "12", "TAUCETI_REPO": "Other/Repo"})

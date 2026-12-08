@@ -998,9 +998,12 @@ def forgejo_credential_path(config):
         raise FleetError("TAUCETI_FORGEJO_REPOSITORY_ID must be the Forgejo repository's positive native ID; the "
                          "worker environment needs it for any repository but TauCeti's own")
     path = env.get("TAUCETI_FORGEJO_TOKEN_FILE")
-    if path is None and not (canonical and origin == CANONICAL_FORGEJO_ORIGIN):
-        raise FleetError("Forgejo slots need TAUCETI_FORGEJO_TOKEN_FILE in the worker environment for any "
-                         "repository or Forgejo server but TauCeti's own")
+    # The worker pins the default file before it moves each slot's $HOME only for this exact origin
+    # spelling; any other resolves it under the slot's own home, where no credential is provisioned.
+    pinned = canonical and env.get("TAUCETI_FORGEJO_ORIGIN", CANONICAL_FORGEJO_ORIGIN) == CANONICAL_FORGEJO_ORIGIN
+    if path is None and not pinned:
+        raise FleetError("Forgejo slots need TAUCETI_FORGEJO_TOKEN_FILE in the worker environment unless the "
+                         f"repository is TauCeti and TAUCETI_FORGEJO_ORIGIN is unset or exactly {CANONICAL_FORGEJO_ORIGIN}")
     if path is not None and not os.path.isabs(path):
         raise FleetError("TAUCETI_FORGEJO_TOKEN_FILE must be an absolute path")
     return Path(path) if path is not None else Path.home() / ".config/tauceti-forgejo/worker-token"
@@ -1169,7 +1172,9 @@ def set_worker_policy(payload):
         if tending_checked:
             _both_forge_within_maximum(config)
         if sources_checked:
-            forgejo_credential_path(config)
+            locked = forgejo_credential_path(config)
+            if locked is not None and locked != credential:
+                require_forgejo_credential(locked)
 
     # The maximum is written first, already checked against the policy changes that follow it.
     result = set_worker_maximum(maximum, validate=validate) if maximum is not None else {}
