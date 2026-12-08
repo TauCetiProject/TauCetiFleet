@@ -601,11 +601,18 @@ def worker_plan(config, statuses=None):
     routed = set(order[config["max_workers"] - config.get("forgejo_workers", 0) : config["max_workers"]])
     definitions = []
     # The both-forge and preference counts skip the positions outside every group. One of
-    # those goes by its own number, so its definition stays as written under a round in flight.
+    # those keeps the routing it was written with, so a round in flight sees no change:
+    # an earlier shrink may have counted it at a lower number than its position.
     placed = 0
     for position, (wid, (fields, group)) in enumerate(zip(ids, plan, strict=True)):
-        n = position if wid in outside else placed
+        n = placed
         slot = dict(fields)
+        if wid in outside:
+            slot.update((key, old[position][key]) for key in ROUTING_KEYS if key in old[position])
+            if wid in disabled:
+                slot["enabled"] = False
+            definitions.append((wid, slot, group))
+            continue
         # Not capped by this snapshot's maximum: a stale controller snapshot must not drop the
         # policy from slots it preserves, and set_worker_policy keeps the count within the maximum.
         maintenance = config.get("maintenance_workers", 0)
@@ -635,7 +642,7 @@ def worker_plan(config, statuses=None):
             slot.update(github=False, forgejo=True, new_pr_forge="forgejo")
         if wid in disabled:
             slot["enabled"] = False
-        placed += wid not in outside
+        placed += 1
         definitions.append((wid, slot, group))
     return definitions, order
 
@@ -657,7 +664,8 @@ _manifest = dict(signature=None, workers=[], roles={}, shared_attempts=False)
 _written = dict(key=None, ids=[], shared=False, finishing=[])
 # What a later layout reads back from a written definition: its place, agent, whether
 # it is disabled, and each slot-group key.
-SUMMARY_KEYS = ("id", "agent", "enabled", *(name for name, *_ in slot_groups.KEYS.values()))
+ROUTING_KEYS = ("github", "forgejo", "new_pr_forge", "prefer_forge", "review_first")
+SUMMARY_KEYS = ("id", "agent", "enabled", *ROUTING_KEYS, *(name for name, *_ in slot_groups.KEYS.values()))
 
 
 def written_workers():
@@ -678,7 +686,8 @@ def written_workers():
         summary = {}
     workers = summary.get("workers")
     shared = summary.get("shared_attempts")
-    if summary.get("signature") == list(signature) and isinstance(workers, list) and isinstance(shared, bool) and all(
+    current = summary.get("signature") == list(signature) and summary.get("keys") == list(SUMMARY_KEYS)
+    if current and isinstance(workers, list) and isinstance(shared, bool) and all(
         isinstance(w, dict) and isinstance(w.get("id"), str) and set(w) <= set(SUMMARY_KEYS) for w in workers
     ):
         remember_manifest(signature, workers, share=False, shared_attempts=shared)
@@ -698,7 +707,7 @@ def remember_manifest(signature, workers, share=True, shared_attempts=None):
     _manifest.update(signature=signature, workers=workers, roles=roles, shared_attempts=shared_attempts)
     if share:
         atomic(state_dir() / "worker-summary.json",
-               dict(signature=list(signature), workers=workers, shared_attempts=shared_attempts))
+               dict(signature=list(signature), keys=list(SUMMARY_KEYS), workers=workers, shared_attempts=shared_attempts))
 
 
 def written_roles():

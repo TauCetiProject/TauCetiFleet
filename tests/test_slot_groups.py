@@ -314,6 +314,46 @@ class SlotGroups(unittest.TestCase):
         self.assertEqual(self.shape(self.definitions()[1])[5], ("auto", ""))
         self.assertNotIn("outside", host.rpc(dict(action="slots")))
 
+    def test_a_worker_finishing_after_a_second_shrink_keeps_the_routing_it_was_written_with(self):
+        store.update_host(workers_enabled=True, max_workers=5)
+        with patch.object(host, "require_source_selection_support"), patch.object(host, "require_forgejo_credential"):
+            host.rpc(dict(action="workers", both_forge_workers=3))
+        prefix = "fleet-" + store.host_config()["machine_id"][:8] + "-"
+        path = store.config_dir() / "workers.toml"
+
+        def groups(first, second):
+            host.rpc(dict(action="slots", groups=[slot_groups.parse(group) for group in (
+                f"{first}:auto", f"{second}:claude:review", "1:claude:fix")]))
+
+        def report(n, state="waiting-capacity"):
+            worker = self.definitions()[1][n]
+            store.atomic(store.state_dir() / "workers" / f"{prefix}{n}.json", dict(
+                id=f"{prefix}{n}", alive=True, state=state,
+                applied_spec=dict(agent=worker["agent"], only=worker.get("only", []))))
+
+        def written():
+            workers = tomllib.loads(path.read_text())["workers"]
+            return ({n + 1 for n, w in enumerate(workers) if w.get("enabled") is False},
+                    {n + 1 for n, w in enumerate(workers) if w.get("github") and w.get("forgejo")})
+
+        groups(2, 2)
+        for n in range(1, 6):
+            report(n)
+        report(4, state="running")
+        self.daemon_pass()
+        self.assertEqual(written(), (set(), {1, 2, 3}))
+        # Worker 2 leaves the first group and rests, so worker 4 is counted third.
+        groups(1, 2)
+        self.daemon_passes(lambda: None, lambda: None)
+        self.assertEqual(written(), ({2}, {1, 2, 3, 4}))
+        # Worker 4 leaves the second group in a round: it is outside now, past the third position.
+        groups(1, 1)
+        self.daemon_passes(lambda: None, lambda: None)
+        self.assertEqual(written(), ({2}, {1, 2, 3, 4, 5}))
+        report(4)
+        self.daemon_passes(lambda: None, lambda: None)
+        self.assertEqual(written(), ({2, 4}, {1, 2, 3, 4, 5}))
+
     def test_only_a_position_outside_every_group_is_disabled(self):
         store.update_host(workers_enabled=True, max_workers=2)
         host.rpc(dict(action="slots", groups=[slot_groups.parse(group) for group in ("2:claude:review", "2:codex:progress")]))

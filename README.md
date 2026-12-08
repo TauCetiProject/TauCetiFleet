@@ -1164,7 +1164,8 @@ Groups and `--maintenance-workers` both set work phases, so a host takes one or
 the other: give the maintenance slots a group with their roles instead. The
 both-forge and forge-preference counts still apply to the lowest-numbered slots,
 whatever group holds them, and pass over the definitions outside every group:
-`--both-forge-workers 12` means twelve workers that a group holds.
+`--both-forge-workers 12` means twelve workers that a group holds. A definition
+outside every group keeps the forge settings it was last written with.
 
 ## Target lists
 
