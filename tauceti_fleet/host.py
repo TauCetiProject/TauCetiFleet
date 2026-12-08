@@ -472,7 +472,7 @@ def pace_curve(spec):
     return True
 
 
-def worker_fields(config):
+def worker_fields(config, shared_attempts=True):
     """Keys shared by every worker definition; unset profile keys give API-billed Claude workers.
 
     Rejects what the worker's own parser rejects: one invalid definition stops
@@ -494,14 +494,6 @@ def worker_fields(config):
         raise FleetError("sandbox must be host or bubble")
     if pace and not (isinstance(pace, str) and pace_curve(pace)):
         raise FleetError("pace must list time%:budget% points, for example 0:10,50:70,90:90")
-    env = dict(config.get("worker_env") or {})
-    for key, (name, form, description) in PROGRESS_SOURCE.items():
-        if config.get(key) is not None:
-            if not (isinstance(config[key], str) and re.fullmatch(form, config[key])):
-                raise FleetError(f"{key} must be {description}")
-            if name in env:
-                raise FleetError(f"{key} sets {name}; remove it from the worker environment")
-            env[name] = config[key]
     fields = dict(
         agent=agent,
         max_open_prs=config.get("max_open_prs", 128 if config.get("profile") == "ai-for-science" else 8),
@@ -516,7 +508,7 @@ def worker_fields(config):
     for key in ("author_model", "author_effort", "github_state_url", "github_state_token_file", "roadmap_targets", "sandbox", "pace"):
         if config.get(key):
             fields[key] = config[key]
-    if env:
+    if env := definition_env(config, shared_attempts):
         fields["env"] = dict(sorted(env.items()))
     return fields
 
@@ -576,23 +568,45 @@ def shared_attempts_ready():
         return False
 
 
+def definition_env(config, shared_attempts=True):
+    """The env table of each worker definition: worker_env with the variables Fleet adds to it."""
+    env = dict(config.get("worker_env") or {})
+    if shared_attempts and SHARED_ATTEMPTS_ENV not in env:
+        env[SHARED_ATTEMPTS_ENV] = str(state_dir() / "worker-attempts")
+    for key, (name, form, description) in PROGRESS_SOURCE.items():
+        if config.get(key) is not None:
+            if not (isinstance(config[key], str) and re.fullmatch(form, config[key])):
+                raise FleetError(f"{key} must be {description}")
+            if name in env:
+                raise FleetError(f"{key} sets {name}; remove it from the worker environment")
+            env[name] = config[key]
+    # The worker refuses to load a definition whose env table is larger than this.
+    if sum(len(k) + len(v) + 2 for k, v in env.items()) > 16 * 1024:
+        raise FleetError("worker_env and the variables Fleet adds to it exceed 16 KB; shorten worker_env")
+    return env
+
+
 # TauCetiWorker's unrestricted stages, without roadmap authoring: `progress` stays, since its globally
 # paced TauCetiRoadmap reports are not new mathematics. The overlap stages are left out:
 # overlap-fix opens repair PRs, and either one keeps a round off the worker's both-forge discovery.
 MAINTENANCE_STAGES = ("rebase", "bump", "lint-repair", "progress", "fix-ci", "fix", "review")
 
 
-def worker_plan(config):
+def worker_plan(config, shared_attempts=True):
     """(id, definition keys, slot group or None) per worker, and the ids in admission order."""
     # Keep existing definitions when reducing admissions: removing a definition
     # makes the manager terminate its worker, including an admitted paid session.
     preserve = config["workers_enabled"] or any(w.get("alive") for w in worker_statuses())
     old = written_workers() if preserve else []
+
+    def fields(config):
+        return worker_fields(config, shared_attempts)
+
     if config.get("slots"):
-        plan = slot_groups.layout(config, old, worker_fields)
+        plan = slot_groups.layout(config, old, fields)
         admission = slot_groups.order([group for _, group in plan])
     else:
-        plan = [(worker_fields(config), None)] * max(1, config["max_workers"], len(old))
+        plan = [(fields(config), None)] * max(1, config["max_workers"], len(old))
         admission = range(len(plan))
     ids = ["fleet-" + config["machine_id"][:8] + f"-{n + 1}" for n in range(len(plan))]
     order = [ids[n] for n in admission]
@@ -721,18 +735,16 @@ def write_worker_config(config):
     # lives in each definition, not the manager's environment, so the changed spec replaces workers
     # that outlive a manager restart. worker_env overrides it; an empty value turns sharing off.
     # Definitions written without it are asked again on every call, until the manager can take it.
-    env = dict(config.get("worker_env") or {})
+    env = config.get("worker_env") or {}
     shared = SHARED_ATTEMPTS_ENV in env or shared_attempts_ready()
     if current and not shared:
         return list(_written["ids"])
     if shared and SHARED_ATTEMPTS_ENV not in env:
-        attempts = state_dir() / "worker-attempts"
-        attempts.mkdir(parents=True, exist_ok=True, mode=0o700)
-        env[SHARED_ATTEMPTS_ENV] = str(attempts)
-    config = dict(config, worker_env=env)
+        # definition_env names it in each definition.
+        (state_dir() / "worker-attempts").mkdir(parents=True, exist_ok=True, mode=0o700)
     if config.get("roadmap_targets"):
         targets.require_support()
-    definitions, ids = worker_plan(config)
+    definitions, ids = worker_plan(config, shared)
     before = written_roles()
     changed = {wid for wid, fields, _ in definitions
                if wid in before and before[wid] != (fields["agent"], fields.get("only", []))}

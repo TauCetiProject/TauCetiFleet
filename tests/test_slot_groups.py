@@ -349,6 +349,32 @@ class SlotGroups(unittest.TestCase):
         self.assertEqual(slot_groups.parse("1::progress_strategy=threshold:progress_max_open=x"),
                          dict(count=1, progress_strategy="threshold", progress_max_open="x"))
 
+    def test_a_progress_source_that_takes_the_worker_environment_over_its_limit_is_refused(self):
+        # The worker refuses a definition whose env table, each name and value plus two, is over 16 KiB.
+        # Fleet adds the shared attempt directory and the progress source to worker_env.
+        def size(env):
+            return sum(len(k) + len(v) + 2 for k, v in env.items())
+
+        ref = "0123456789abcdef" * 2 + "01234567"
+        added = size({host.SHARED_ATTEMPTS_ENV: str(store.state_dir() / "worker-attempts"), "TAUCETI_PROGRESS_REF": ref})
+        env = {f"E{n}": "x" * 4000 for n in range(4)}
+        # One byte over with the ref, and within the limit without it.
+        env["F"] = "x" * (16 * 1024 + 1 - size(env) - added - size({"F": ""}))
+        host.set_worker_policy(dict(worker_env=env))
+        _, workers = self.definitions()
+        self.assertEqual(size(workers[1]["env"]), 16 * 1024 + 1 - size({"TAUCETI_PROGRESS_REF": ref}))
+        with self.assertRaisesRegex(store.FleetError, "exceed 16 KB"):
+            host.configure(dict(progress_ref=ref))
+        self.assertNotIn("progress_ref", store.host_config())
+        host.set_worker_policy(dict(worker_env={"F": env["F"][1:]}))
+        host.configure(dict(progress_ref=ref))
+        _, workers = self.definitions()
+        self.assertEqual(size(workers[1]["env"]), 16 * 1024)
+        # With the ref saved, the worker_env change that crosses the limit is the one refused.
+        with self.assertRaisesRegex(store.FleetError, "exceed 16 KB"):
+            host.set_worker_policy(dict(worker_env={"F": env["F"]}))
+        self.assertEqual(store.host_config()["worker_env"]["F"], env["F"][1:])
+
     def test_a_reassigned_worker_waits_for_its_new_definition_before_admission(self):
         store.update_host(workers_enabled=True, max_workers=2)
         prefix = "fleet-" + store.host_config()["machine_id"][:8] + "-"
