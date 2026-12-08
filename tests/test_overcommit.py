@@ -73,19 +73,29 @@ class Overcommit(unittest.TestCase):
             checks = self.checks(config, free=48 * GIB)
             self.assertEqual(checks["native-pr-isolation"]["status"], "ok")
             self.assertEqual(checks["storage"]["status"], "ok")
-            self.assertIn("capped at 54 GiB", checks["ci-shape"]["evidence"])
+            self.assertIn("capped at 96 GiB", checks["ci-shape"]["evidence"])
             self.assertEqual(self.checks(config, free=47 * GIB)["storage"]["status"], "blocked")
         with patch.object(host.native_runner, "prerequisites", side_effect=store.FleetError("namespaces unavailable")):
             self.assertEqual(self.checks(config)["native-pr-isolation"]["status"], "blocked")
 
     def test_native_caps_fitting_explicit_budget_do_not_reserve_that_budget(self):
-        config = dict(self.config, ci_kinds=["pr"], ci_max_jobs=2, ci_memory_budget_gib=110)
-        # Two 54 GiB caps fit the 110 GiB ceiling; the host currently has 30 GiB
-        # available. Starting a job needs startup headroom, not 110 GiB free.
+        config = dict(self.config, ci_kinds=["pr"], ci_max_jobs=1, ci_memory_budget_gib=110)
+        # One 96 GiB cap fits the 110 GiB ceiling; the host currently has 30 GiB
+        # available. Starting a job needs startup headroom, not 96 or 110 GiB free.
         with patch.object(host.native_runner, "prerequisites", return_value=None):
             checks = self.checks(config)
         self.assertEqual(checks["ci-shape"]["status"], "ok")
         self.assertNotIn("ci-memory-overcommit", checks)
+        self.assertEqual(checks["available-memory-headroom"]["status"], "ok")
+
+    def test_native_caps_overcommitting_the_budget_only_warn(self):
+        config = dict(self.config, ci_kinds=["pr"], ci_max_jobs=15)
+        # Fifteen 96 GiB limits share a 111.5 GiB ceiling: a warning, never a
+        # reservation, so startup headroom is unchanged.
+        with patch.object(host.native_runner, "prerequisites", return_value=None):
+            checks = self.checks(config)
+        self.assertEqual(checks["ci-shape"]["status"], "ok")
+        self.assertEqual(checks["ci-memory-overcommit"]["status"], "warning")
         self.assertEqual(checks["available-memory-headroom"]["status"], "ok")
 
     def test_overlay_filesystem_is_independent_of_image_storage(self):
