@@ -478,11 +478,13 @@ tauceti-fleet clear-halt big-server fleet-1a2b3c4d-2   # one worker
 ```
 
 For each worker this runs `tauceti workers clear-halt ID` (`tauceti work
---worker-id ID --clear-halt` with a worker release that lacks it, in the
-manager's environment under the worker definition's `env`, so a data root set in
-`worker_env` names the same `halt.json` the worker reads) and `tauceti
+--worker-id ID --clear-halt` with a worker release that lacks it) and `tauceti
 workers restart ID` on the host, with the worker runtime the running manager was
-started from; it requires that manager to be running. A restarted worker gets its
+started from and, where its process shows it, that manager's environment in place
+of Fleet's own; it requires that manager to be running. The fallback adds the
+worker definition's `env`, so a data root set in `worker_env`, or only in the
+manager's environment, names the same `halt.json` the worker reads; it refuses
+when the manager's environment cannot be read. A restarted worker gets its
 GitHub token from the manager, which reads `github_token_file` when it starts, so
 after that file is replaced `clear-halt` refuses for a GitHub halt until
 `systemctl --user restart tauceti-fleet-workers.service` has run on the host. That

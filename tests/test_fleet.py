@@ -797,15 +797,14 @@ class Isolated(unittest.TestCase):
                 return subprocess.CompletedProcess(args, active)
             self.assertEqual(kwargs["env"]["TAUCETI_WORKERS_STATE_DIR"], str(store.state_dir() / "workers"))
             self.assertEqual(kwargs["env"]["TAUCETI_RUNTIME_DIR"], str(store.state_dir() / "worker-runtime"))
-            # A worker without `workers clear-halt` rejects the subcommand.
-            return subprocess.CompletedProcess(args, 2 if args[-1] == "--help" else 0)
+            return subprocess.CompletedProcess(args, 0)
 
         def commands(*workers):
             config = str(store.config_dir() / "workers.toml")
             return [
-                ["/runtime/old/bin/tauceti", *tail]
+                ["/runtime/old/bin/tauceti", "workers", "--config", config, command, w]
                 for w in workers
-                for tail in (["work", "--worker-id", w, "--clear-halt"], ["workers", "--config", config, "restart", w])
+                for command in ("clear-halt", "restart")
             ]
 
         with (
@@ -869,6 +868,38 @@ class Isolated(unittest.TestCase):
             with self.assertRaisesRegex(store.FleetError, f"{wid} has no definition"):
                 host.rpc(dict(action="clear-halt"))
         self.assertNotIn(("work", "--worker-id", wid, "--clear-halt"), envs)
+
+    def test_clear_halt_without_the_workers_own_clear_ignores_a_data_root_set_only_for_fleet(self):
+        # The Fleet process answering the RPC has its own data roots; the manager and the definition have none.
+        self.write_workers(w1="halted")
+        argv = ["/runtime/old/bin/python", "/runtime/old/bin/tauceti", "workers", "--config", "w.toml", "manager"]
+        manager = dict(TAUCETI_DATA_HOME="/manager/data", PATH="/manager/bin")
+        calls = {}
+
+        def fake(args, **kwargs):
+            calls[tuple(str(a) for a in args[1:])] = kwargs.get("env")
+            return subprocess.CompletedProcess(args, 2 if args[-1] == "--help" else 0)
+
+        with (
+            patch.dict(os.environ, TAUCETI_LEGACY_DATA_ROOT="/fleet/legacy", XDG_DATA_HOME="/fleet/xdg"),
+            patch.object(host, "run", side_effect=fake),
+        ):
+            with patch.object(host, "manager_process", return_value=(argv, manager)):
+                self.assertEqual(host.rpc(dict(action="clear-halt"))["cleared"], ["w1"])
+            clear = calls[("work", "--worker-id", "w1", "--clear-halt")]
+            self.assertNotIn("TAUCETI_LEGACY_DATA_ROOT", clear)
+            self.assertNotIn("XDG_DATA_HOME", clear)
+            self.assertEqual((clear["TAUCETI_DATA_HOME"], clear["PATH"]), ("/manager/data", "/manager/bin"))
+            # Without the manager's environment, from its process or (never) its record, the
+            # fallback refuses before it clears or restarts anything.
+            store.atomic(store.state_dir() / "worker-manager.json", dict(binary="/runtime/old/bin/tauceti"))
+            for process in ((argv, None), None):
+                calls.clear()
+                with patch.object(host, "manager_process", return_value=process):
+                    with self.assertRaisesRegex(store.FleetError, "Cannot read the running manager's environment.*for w1$"):
+                        host.rpc(dict(action="clear-halt"))
+                self.assertEqual(list(calls), [("--user", "is-active", "--quiet", "tauceti-fleet-workers.service"),
+                                               ("workers", "clear-halt", "--help")])
 
     def test_clear_halt_uses_the_workers_own_clear_when_the_worker_offers_it(self):
         self.write_workers(w1="halted")
@@ -946,6 +977,15 @@ class Isolated(unittest.TestCase):
             argv, environ = host.manager_process()
         self.assertEqual(argv[1:], ["-c", "import time; time.sleep(30)", "workers"])
         self.assertEqual(environ["GH_TOKEN"], "token-a")
+        read_bytes = Path.read_bytes
+
+        def hidden_environ(path):
+            if path.name == "environ":
+                raise PermissionError(path)
+            return read_bytes(path)
+
+        with patch.object(host, "run", return_value=shown), patch.object(Path, "read_bytes", hidden_environ):
+            self.assertEqual(host.manager_process(), (argv, None))
         with patch.object(host, "run", return_value=subprocess.CompletedProcess([], 0, "0\n")):
             self.assertIsNone(host.manager_process())
 
@@ -961,7 +1001,7 @@ class Isolated(unittest.TestCase):
 
         def fake(args, **kwargs):
             calls.append([str(a) for a in args])
-            return subprocess.CompletedProcess(args, 2 if args[-1] == "--help" else 0)
+            return subprocess.CompletedProcess(args, 0)
 
         with patch.object(host, "run", side_effect=fake), patch.object(host, "manager_process", return_value=None):
             with self.assertRaisesRegex(store.FleetError, "differs from the token the worker manager started with.*"
