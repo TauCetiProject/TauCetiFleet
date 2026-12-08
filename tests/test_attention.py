@@ -1134,19 +1134,55 @@ class Attention(unittest.TestCase):
         self.record("declined", "fix", 1, acked=True, summary="earlier")
         self.observe(1, "MERGED", "a" * 40, at + 60)
         judged = [i for i in attention.incident_items(config) if i.get("cleared")]
-        write = store.atomic
+        move = attention.archive
 
-        def worker_writes_first(path, value):
+        def worker_writes_after_the_move(name):
+            aside = move(name)
             self.record("declined", "fix", 1, head="b" * 40, at="2026-01-15T09:32:00Z", summary="new")
-            write(path, value)
+            return aside
 
-        with patch.object(attention, "atomic", worker_writes_first):
+        with patch.object(attention, "archive", worker_writes_after_the_move):
             attention.incident_sweep(config, judged)
         acked = attention.incidents_dir() / "acked"
         live = json.loads((attention.incidents_dir() / "declined-fix-1.json").read_text())
         self.assertEqual((live["summary"], live["head"]), ("new", "b" * 40))
         self.assertEqual(json.loads((acked / "declined-fix-1.json").read_text())["overtaken"]["by"], "merged")
         self.assertEqual(json.loads((acked / "declined-fix-1.json.1").read_text())["summary"], "earlier")
+
+    def test_a_sweep_that_fails_before_the_record_is_marked_leaves_it_and_the_earlier_archive_for_the_next_pass(self):
+        config = self.on()
+        at = attention.epoch("2026-01-15T09:30:00Z")
+        live = self.record("declined", "fix", 1, summary="old")
+        earlier = self.record("declined", "fix", 1, acked=True, summary="earlier")
+        texts = (live.read_text(), earlier.read_text())
+        self.observe(1, "MERGED", "a" * 40, at + 60)
+        store.atomic(attention.notes_path(live.name), dict(version=1, prs={}))
+        rename = os.replace
+
+        def no_space(path, value):
+            raise OSError("No space left on device")
+
+        def marking_fails(source, target):
+            # The marked copy's rename onto the archived name, after the record itself has moved.
+            if Path(source).name.endswith(".overtaken"):
+                raise OSError("Input/output error")
+            rename(source, target)
+
+        for failure in (patch.object(attention, "atomic", no_space), patch.object(attention.os, "replace", marking_fails)):
+            with failure:
+                attention.prepare(config)
+            self.assertEqual((live.read_text(), earlier.read_text()), texts)
+            self.assertEqual([p.name for p in earlier.parent.iterdir()], [earlier.name])
+            self.assertTrue(attention.notes_path(live.name).exists())
+            self.assertEqual([c["cleared"] for c in self.listed()["cleared"]], ["merged"])
+        attention.prepare(config)
+        self.assertFalse(live.exists())
+        swept = json.loads(earlier.read_text())
+        self.assertEqual(dict(swept, overtaken=None), dict(json.loads(texts[0]), overtaken=None))
+        self.assertEqual(swept["overtaken"]["by"], "merged")
+        self.assertEqual(earlier.with_name(earlier.name + ".1").read_text(), texts[1])
+        self.assertEqual(sorted(p.name for p in earlier.parent.iterdir()), [earlier.name, earlier.name + ".1"])
+        self.assertFalse(attention.notes_path(live.name).exists())
 
     def test_a_closed_record_stays_live_through_the_sweep_and_is_listed_when_it_reopens(self):
         config = self.on()
@@ -1166,8 +1202,14 @@ class Attention(unittest.TestCase):
         self.record("declined", "fix", 1, acked=True, summary="earlier")
         self.observe(1, "MERGED", "a" * 40, at + 60)
         judged = [i for i in attention.incident_items(config) if i.get("cleared")]
-        self.record("declined", "fix", 1, head="b" * 40, at="2026-01-15T09:32:00Z", summary="new")
-        attention.incident_sweep(config, judged)
+        move = attention.archive
+
+        def worker_writes_first(name):
+            self.record("declined", "fix", 1, head="b" * 40, at="2026-01-15T09:32:00Z", summary="new")
+            return move(name)
+
+        with patch.object(attention, "archive", worker_writes_first):
+            attention.incident_sweep(config, judged)
         acked = attention.incidents_dir() / "acked"
         self.assertEqual(json.loads((attention.incidents_dir() / "declined-fix-1.json").read_text())["summary"], "new")
         self.assertEqual(sorted(p.name for p in acked.iterdir()), ["declined-fix-1.json"])

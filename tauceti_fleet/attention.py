@@ -293,26 +293,38 @@ def incident_sweep(config, items):
 
 
 def sweep_one(item):
-    source, target = incidents_dir() / item["record"], incidents_dir() / "acked" / item["record"]
+    """Move one merged record into `acked/` marked as overtaken, or leave it live for the next pass.
+    The marked copy is written beside the archive before the record moves, so after the move only renames
+    remain, which need no new space; if one fails, the live record and any earlier archive are put back."""
+    name = item["record"]
+    source, target = incidents_dir() / name, incidents_dir() / "acked" / name
+    marked = target.with_name(f".{name}.overtaken")  # a name the worker does not read
     try:
-        aside = archive(item["record"])
-    except OSError:
-        return
-    try:
-        record = json.loads(target.read_text())
-        unchanged = (printable(record.get("last_at"), 20), printable(record.get("head"), 64)) == (item["at"], item["head"])
-    except (OSError, ValueError):
-        record, unchanged = None, False
-    if unchanged:
-        record["overtaken"] = dict(at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), by=item["cleared"])
         try:
-            atomic(target, record)
+            raw = source.read_bytes()
+            record = json.loads(raw)
+            if not isinstance(record, dict) or (
+                    (printable(record.get("last_at"), 20), printable(record.get("head"), 64)) != (item["at"], item["head"])):
+                return  # rewritten since it was judged; the next pass judges it again
+            atomic(marked, dict(record, overtaken=dict(
+                at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), by=item["cleared"])))
+            aside = archive(name)
         except (OSError, ValueError):
-            pass
-        notes_path(item["record"]).unlink(missing_ok=True)
-        return
-    # The worker rewrote the record for a later round since it was judged: put it back unless an
-    # even later write has taken the live name, which supersedes it as the worker's own replace would.
+            return
+        # A worker write between the read and the move is what moved: that later round goes back.
+        try:
+            published = target.read_bytes() == raw
+            if published:
+                os.replace(marked, target)
+        except OSError:
+            published = False
+        if published:
+            notes_path(name).unlink(missing_ok=True)
+            return
+    finally:
+        marked.unlink(missing_ok=True)
+    # Put what moved back unless an even later write has taken the live name, which supersedes it as the
+    # worker's own replace would, and restore the earlier archive.
     try:
         try:
             os.link(target, source)

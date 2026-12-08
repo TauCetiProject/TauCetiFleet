@@ -1353,9 +1353,11 @@ already dropped.
 
 Once a minute the host controller moves the records whose pull request has
 merged into `incidents/acked/`, each with an `overtaken` field giving the time
-and `merged`; a record a person acknowledged has no such field. A record dropped
-because its pull request closed or moved to a new head stays live, since the
-pull request can come back to that head, and `--lookup` asks about it again.
+and `merged`; a record a person acknowledged has no such field. A record the
+controller cannot both move and mark is left live, with any earlier archive as
+it was, for the next pass. A record dropped because its pull request closed or
+moved to a new head stays live, since the pull request can come back to that
+head, and `--lookup` asks about it again.
 The controller makes no forge request for this: a record judged from a
 `--lookup` answer is moved on the next pass.
 
