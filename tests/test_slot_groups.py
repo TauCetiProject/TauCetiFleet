@@ -698,6 +698,30 @@ print(loads.call_count, [group for _, _, group in plan])
             own = {k: worker[k] for k in ("progress_strategy", "progress_skip") if k in worker}
             self.assertEqual(own, dict(progress_strategy="threshold", progress_skip=["Drafts"]) if n > 2 else {})
 
+    def test_forgejo_routing_counts_back_from_the_last_worker_the_ceiling_admits(self):
+        def routed():
+            order, workers = self.definitions()
+            return order, {n for n, w in workers.items() if w.get("forgejo")}, len(workers)
+
+        # Four grouped positions under the default ceiling of eight: the last two of those four.
+        host.configure(dict(slots=[dict(count=2, agent="claude"), dict(count=2, agent="codex", roles=["progress"])]))
+        store.update_host(forgejo_workers=2)
+        self.assertEqual(routed(), ([1, 3, 2, 4], {2, 4}, 4))
+        store.update_host(forgejo_workers=0)
+        self.assertEqual(routed()[1], set())
+        # A group that shrinks under the same ceiling parks its definitions; the routing follows the admissions.
+        host.configure(dict(slots=[dict(count=8, agent="claude")]))
+        store.update_host(workers_enabled=True, forgejo_workers=2)
+        self.assertEqual(routed()[1:], ({7, 8}, 8))
+        host.rpc(dict(action="slots", groups=[dict(count=4, agent="claude")]))
+        self.assertEqual(routed(), ([1, 2, 3, 4], {3, 4}, 8))
+        # Without groups a ceiling lowered below the count routes every slot under it, as by slot number.
+        host.rpc(dict(action="slots", clear=True))
+        store.update_host(forgejo_workers=3)
+        self.assertEqual(routed()[1:], ({6, 7, 8}, 8))
+        host.set_worker_maximum(2)
+        self.assertEqual(routed()[1:], ({1, 2}, 8))
+
     def test_cli_sends_groups_clears_and_queries(self):
         entry = dict(target="machine", machine_id="one")
         with (

@@ -596,8 +596,11 @@ def worker_plan(config):
         admission = range(len(plan))
     ids = ["fleet-" + config["machine_id"][:8] + f"-{n + 1}" for n in range(len(plan))]
     order = [ids[n] for n in admission]
-    # The last forgejo_workers admissions under the ceiling are routed to Forgejo.
-    routed = set(order[config["max_workers"] - config.get("forgejo_workers", 0) : config["max_workers"]])
+    # The last forgejo_workers admissions under the ceiling are routed to Forgejo. Slot groups may
+    # total fewer workers than the ceiling, and a pause may lower it below the count, so the tail
+    # is taken from the workers the ceiling admits.
+    eligible = order[: config["max_workers"]]
+    routed = set(eligible[max(0, len(eligible) - config.get("forgejo_workers", 0)) :])
     definitions = []
     for n, (wid, (fields, group)) in enumerate(zip(ids, plan, strict=True)):
         slot = dict(fields)
