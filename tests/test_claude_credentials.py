@@ -301,6 +301,33 @@ class ClaudeCredentials(unittest.TestCase):
                 host.rpc(dict(action="workers", worker_env=environment))
             self.assertFalse(store.host_config().get("worker_env"))
 
+    def test_the_worker_env_limit_counts_the_credential_paths_and_shared_attempts(self):
+        def sized(total):
+            # Four variables A0..A3 whose name=value entries take `total` bytes in all.
+            values = [(total - 16) // 4 + (n < (total - 16) % 4) for n in range(4)]
+            return {f"A{n}": "x" * v for n, v in enumerate(values)}
+
+        secrets = store.config_dir() / "secrets"
+        added = {host.SHARED_ATTEMPTS_ENV: str(store.state_dir() / "worker-attempts"),
+                 "CLAUDE_CONFIG_DIR": str(secrets / "claude"),
+                 "TAUCETI_CLAUDE_USAGE_CREDENTIALS": str(secrets / "claude-usage/.credentials.json")}
+        room = 16 * 1024 - sum(len(k) + len(v) + 2 for k, v in added.items())
+        with patch.object(host, "shared_attempts_ready", return_value=True):
+            # Fits beside the shared attempts entry alone, and is one byte over once the credential paths join it.
+            host.set_worker_policy(dict(worker_env=sized(room + 1)))
+            with self.assertRaisesRegex(store.FleetError, "variables Fleet adds to it exceed 16 KB"):
+                self.add()
+            self.assertFalse(secrets.exists())
+            self.assertFalse(set(claude_credentials.KINDS) & set(store.host_config()))
+            host.set_worker_policy(dict(worker_env=sized(room)))
+            self.add()
+            env = self.workers()[1][0]["env"]
+            self.assertEqual({k: env[k] for k in added}, added)
+            self.assertEqual(sum(len(k) + len(v) + 2 for k, v in env.items()), 16 * 1024)
+            with self.assertRaisesRegex(store.FleetError, "exceed 16 KB"):
+                host.set_worker_policy(dict(worker_env={"B": "x"}))
+            self.assertEqual(store.host_config()["worker_env"], sized(room))
+
     def test_rejected_profiles_store_nothing(self):
         store.host_config()
         cases = [
