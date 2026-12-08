@@ -951,8 +951,14 @@ limit reached, the line says so before the percentages, and the JSON reading has
 `limit_reached`. Claude readings are looked for beside `~/.claude` and beside
 every login a worker recorded as the source of its isolated copy, which is where
 a worker started with `CLAUDE_CONFIG_DIR` in its launcher's environment keeps
-them. The caches are kept per access token. Where a login's `.credentials.json`
-names its token (not on macOS, where the worker reads the Keychain first), Fleet
+them. Workers whose agents run on a setup-token read usage with a separate login
+named by `TAUCETI_CLAUDE_USAGE_CREDENTIALS`, a login directory or its credentials
+file, and keep their readings beside it; when the host's `workers --env` or else
+the worker manager's own environment names one as an absolute or `~/` path,
+Fleet looks beside that login instead. The caches are kept per access token.
+Where the login's credentials file names its token (`.credentials.json`, or the
+file `TAUCETI_CLAUDE_USAGE_CREDENTIALS` names; not on macOS for the agents' own
+login, where the worker reads the Keychain first), Fleet
 hashes it to pick that login's reading: readings under the login's earlier tokens
 are left out, and until a worker reads usage under a renewed token the login shows
 `no reading under the current token yet` (`"awaiting_reading": true`). Otherwise Fleet cannot tell which credential is

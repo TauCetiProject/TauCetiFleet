@@ -324,8 +324,102 @@ class SubscriptionUsage(unittest.TestCase):
         self.cache(other / ".tauceti-quota/usage/quota-claude-0123456789abcdef.json", payload, 30)
         self.assertEqual(subscription_usage.readings(dict(claude_billing="subscription"), NOW)["claude"]["fetched_at"], NOW - 30)
         marker.write_text("relative/login")
-        self.assertEqual(subscription_usage.claude_logins(dict(claude_billing="subscription")),
+        self.assertEqual(list(subscription_usage.claude_logins(dict(claude_billing="subscription"))),
                          [self.root / "home/.claude", chosen])
+
+    def hold(self, path, token):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(dict(claudeAiOauth=dict(accessToken=token))))
+
+    def claude_token(self, usage, token, used, age):
+        """A Claude reading cached as the worker caches it under this access token."""
+        fp = hashlib.sha256(token.encode()).hexdigest()[:16]
+        self.cache(usage / f"quota-claude-{hashlib.sha256(fp.encode()).hexdigest()[:16]}.json",
+                   flat(dict(utilization=used, resets_at=iso(NOW + 3600)), None), age, fp=fp)
+
+    @staticmethod
+    def token_label(token):
+        return hashlib.sha256(hashlib.sha256(token.encode()).hexdigest()[:16].encode()).hexdigest()[:8]
+
+    def test_a_separate_usage_login_replaces_the_setup_token_login_the_agents_launch_from(self):
+        config, label = dict(claude_billing="subscription"), self.token_label
+
+        def usage(setting):
+            return subscription_usage.readings(dict(config, worker_env={subscription_usage.USAGE_LOGIN: str(setting)}), NOW)["claude"]
+
+        # Agents launch from a setup-token login, which a worker recorded as its source and which
+        # still holds a reading from the OAuth token it had before.
+        agents = self.root / "home/.claude"
+        self.hold(agents / ".credentials.json", "setup-token")
+        self.claude_token(self.login, "earlier-oauth", 70, 600)
+        self.claude_token(self.runtime("a" * 40) / "state/.quota-usage/0011223344556677", "earlier-oauth", 70, 30)
+        marker = self.runtime("a" * 40) / "state/fleet-1/home/.claude/.tauceti-creds-source"
+        marker.parent.mkdir(parents=True)
+        marker.write_text(f"{agents}\n")
+        # The pacer reads usage with a login in another directory, named by the directory or by a file in it.
+        login = self.root / "srv/claude/usage"
+        self.hold(login / ".credentials.json", "usage-token")
+        self.hold(login / "named.json", "named-token")
+        for token, used, age in (("usage-token", 20, 60), ("named-token", 35, 120), ("earlier-usage-token", 90, 900)):
+            self.claude_token(login / ".tauceti-quota/usage", token, used, age)
+        link = self.root / "links/usage.json"
+        link.parent.mkdir()
+        link.symlink_to(login / "named.json")
+        with patch.object(subscription_usage, "KEYCHAIN", False):
+            # Read beside the agents' login, the setup token has no reading of its own.
+            self.assertEqual(subscription_usage.readings(config, NOW)["claude"],
+                             dict(credential=label("setup-token"), awaiting_reading=True, other_credentials=0))
+            for setting, token, left in ((login, "usage-token", 80.0), (login / "named.json", "named-token", 65.0),
+                                         (link, "named-token", 65.0)):
+                value = usage(setting)
+                self.assertEqual((value["credential"], value["other_credentials"], value["windows"]["session"]["left"]),
+                                 (label(token), 0, left), setting)
+            self.assertEqual(list(subscription_usage.claude_logins(dict(config, worker_env={subscription_usage.USAGE_LOGIN: str(link)}))),
+                             [login.resolve()])
+        # The worker reads the usage login from its file on macOS too, and a renewed token is awaited as for any login.
+        with patch.object(subscription_usage, "KEYCHAIN", True):
+            self.assertEqual(usage(login)["credential"], label("usage-token"))
+            self.hold(login / ".credentials.json", "renewed-usage-token")
+            self.assertEqual(usage(login), dict(credential=label("renewed-usage-token"), awaiting_reading=True, other_credentials=0))
+        # A relative path depends on the worker's working directory; the agents' login is still not the one read.
+        self.assertIsNone(usage("srv/claude/usage"))
+
+    def test_usage_login_in_the_manager_environment_is_recorded_at_launch_and_for_a_kept_manager(self):
+        token = self.root / "token"
+        token.write_text("synthetic-token")
+        store.update_host(github_token_file=str(token), claude_billing="subscription")
+        login = self.root / "home/usage-login"
+        self.hold(login / ".credentials.json", "usage-token")
+        self.claude_token(login / ".tauceti-quota/usage", "usage-token", 20, 60)
+        self.assertIsNone(subscription_usage.readings(store.host_config(), NOW)["claude"])
+        with (
+            patch.dict(os.environ, {subscription_usage.USAGE_LOGIN: "~/usage-login"}),
+            patch.object(host, "executable", return_value="/fake/tauceti"),
+            patch.object(host.os, "execv"),
+        ):
+            host.run_workers()
+        self.assertNotIn(subscription_usage.USAGE_LOGIN, os.environ)
+        self.assertEqual(subscription_usage.readings(store.host_config(), NOW)["claude"]["windows"]["session"]["left"], 80.0)
+        # The host's worker environment is laid over the manager's; an empty value leaves the workers on the agents' login.
+        store.update_host(worker_env={subscription_usage.USAGE_LOGIN: ""})
+        self.assertIsNone(subscription_usage.readings(store.host_config(), NOW)["claude"])
+        store.update_host(worker_env={})
+
+        # A manager kept across a live update was launched before the usage login was recorded.
+        kept = self.root / "durable"
+        subscription_usage.record_launch_environment({"TAUCETI_LEGACY_DATA_ROOT": str(kept)})
+        self.assertIsNone(subscription_usage.readings(store.host_config(), NOW)["claude"])
+        proc = self.root / "proc"
+        (proc / "4242").mkdir(parents=True)
+        (proc / "4242/environ").write_bytes(
+            b"GH_TOKEN=synthetic\0TAUCETI_CLAUDE_USAGE_CREDENTIALS=" + os.fsencode(login / ".credentials.json") + b"\0LANG=C\0")
+        units = self.root / "units"
+        units.mkdir()
+        manager = subprocess.CompletedProcess([], 0, "4242\n", "")
+        with patch.object(host, "units", return_value=units), patch.object(host, "run", return_value=manager), patch.object(host, "PROC", proc):
+            host.start_workers()
+        self.assertEqual(subscription_usage.readings(store.host_config(), NOW)["claude"]["windows"]["session"]["left"], 80.0)
+        self.assertEqual(subscription_usage.recorded_source(subscription_usage.launched_data_root()), kept)
 
     def test_worker_data_root_inherited_by_the_worker_launcher_is_searched_by_a_later_status(self):
         hour = 3600

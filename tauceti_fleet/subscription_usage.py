@@ -34,19 +34,30 @@ def claude_login(config):
     return Path.home() / ".claude"
 
 
+USAGE_LOGIN = "TAUCETI_CLAUDE_USAGE_CREDENTIALS"
+# Settings in the manager's environment that move the workers' readings, and the file under
+# Fleet's state that keeps each as the manager inherited it: status runs without that environment.
+LAUNCH_RECORDS = {"TAUCETI_LEGACY_DATA_ROOT": "worker-data-root", USAGE_LOGIN: "worker-claude-usage-credentials"}
+
+
+def launch_record(name):
+    return state_dir() / LAUNCH_RECORDS[name]
+
+
 def launched_data_root():
-    return state_dir() / "worker-data-root"
+    return launch_record("TAUCETI_LEGACY_DATA_ROOT")
 
 
-def record_data_root(environment=None):
-    """Keep the worker data root the manager inherited; worker_roots adds the host's worker_env override."""
+def record_launch_environment(environment=None, names=tuple(LAUNCH_RECORDS)):
+    """Keep these LAUNCH_RECORDS settings as the manager inherited them; the readers add the host's worker_env."""
     environment = os.environ if environment is None else environment
-    value = environment.get("TAUCETI_LEGACY_DATA_ROOT")
-    if value:
-        launched_data_root().parent.mkdir(parents=True, exist_ok=True)
-        launched_data_root().write_text(value + "\n")
-    else:
-        launched_data_root().unlink(missing_ok=True)
+    for name in names:
+        value = environment.get(name)
+        if value:
+            launch_record(name).parent.mkdir(parents=True, exist_ok=True)
+            launch_record(name).write_text(value + "\n")
+        else:
+            launch_record(name).unlink(missing_ok=True)
 
 
 def worker_roots(config):
@@ -60,35 +71,80 @@ def worker_roots(config):
     return roots
 
 
-def recorded_source(marker):
+def recorded_value(marker):
     try:
         with marker.open() as stream:
             value = stream.read(4097).strip()
     except (OSError, UnicodeError):
         return None
-    return Path(value) if value and len(value) <= 4096 and Path(value).is_absolute() else None
+    return value if value and len(value) <= 4096 else None
+
+
+def recorded_source(marker):
+    value = recorded_value(marker)
+    return Path(value) if value and Path(value).is_absolute() else None
+
+
+def usage_setting(config):
+    """TAUCETI_CLAUDE_USAGE_CREDENTIALS as the workers see it, or "" when they read usage with the agents' login.
+
+    The host's worker_env is laid over the manager's environment, which the
+    launcher recorded.
+    """
+    environment = config.get("worker_env") or {}
+    raw = environment[USAGE_LOGIN] if USAGE_LOGIN in environment else recorded_value(launch_record(USAGE_LOGIN))
+    return raw.strip() if isinstance(raw, str) else ""
+
+
+def usage_login(raw):
+    """The credentials file a usage_setting names, as the worker takes it, or None when it cannot be followed.
+
+    `~` is the login home, a directory stands for its .credentials.json, and links
+    are resolved. A relative path depends on the worker's working directory.
+    """
+    try:
+        path = Path.home() / raw[1:].lstrip("/") if raw == "~" or raw.startswith("~/") else Path(raw).expanduser()
+    except RuntimeError:
+        return None
+    if not path.is_absolute():
+        return None
+    path = Path(os.path.abspath(path))
+    try:
+        if path.is_dir():
+            path /= ".credentials.json"
+    except OSError:
+        pass
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return path
 
 
 def claude_logins(config):
-    """claude_login, then each login a worker recorded as the source of its isolated copy.
+    """Each Claude login the pacer keeps readings beside, with the file whose token names its current reading.
 
-    A worker launched with CLAUDE_CONFIG_DIR in the launcher's environment copies
-    that login instead and keeps its Claude usage cache beside it.
+    A usage login (usage_setting) replaces the others: the pacer then reads usage
+    with that file alone, on every platform, and keeps its readings beside it; one
+    that cannot be followed leaves no login to read. Otherwise claude_login, then
+    each login a worker recorded as the source of its isolated copy; a worker
+    launched with CLAUDE_CONFIG_DIR in the launcher's environment copies that login
+    instead and keeps its Claude usage cache beside it. The file is None where the
+    worker reads the Keychain first.
     """
+    if setting := usage_setting(config):
+        usage = usage_login(setting)
+        return {usage.parent: usage} if usage else {}
     markers = [path for root in worker_roots(config) for path in root.glob("state/*/home/.claude/.tauceti-creds-source")]
     markers += (Path.home() / ".tauceti").glob("*/.claude/.tauceti-creds-source")
-    logins = [claude_login(config)]
-    for login in map(recorded_source, markers):
-        if login is not None and login not in logins:
-            logins.append(login)
-    return logins
+    logins = dict.fromkeys([claude_login(config), *filter(None, map(recorded_source, markers))])
+    return {login: None if KEYCHAIN else login / ".credentials.json" for login in logins}
 
 
 def reading_files(config, provider):
     """Every place the worker's pacer may have cached this provider's last usage response.
 
     Codex readings are kept per worker. Claude readings are shared beside the
-    login the workers copy, or under the worker state when that is read-only.
+    login the pacer reads (claude_logins), or under the worker state when that is read-only.
     """
     roots = worker_roots(config)
     if provider == "codex":
@@ -176,16 +232,16 @@ def credential(fp):
     return hashlib.sha256(fp.encode()).hexdigest()[:8] if isinstance(fp, str) and fp else None
 
 
-def active_credential(login):
-    """The label of the token a Claude login holds now, as the worker's cache names it; None when a file cannot tell.
+def active_credential(credentials):
+    """The label of the token a Claude credentials file holds now, as the worker's cache names it; None when it cannot tell.
 
     The worker starts a cache file per access token, so a login's renewed token
     leaves the earlier token's reading behind. Only the label leaves this function.
     """
-    if KEYCHAIN:
+    if credentials is None:
         return None
     try:
-        token = json.loads((login / ".credentials.json").read_text())["claudeAiOauth"]["accessToken"]
+        token = json.loads(credentials.read_text())["claudeAiOauth"]["accessToken"]
     except (OSError, ValueError, KeyError, TypeError):
         return None
     return credential(hashlib.sha256(token.encode()).hexdigest()[:16]) if isinstance(token, str) and token else None
@@ -198,7 +254,7 @@ def claude_entries(config, now):
     left out only when every login's token is known and none matches it.
     """
     logins = claude_logins(config)
-    active = {login: active_credential(login) for login in logins}
+    active = {login: active_credential(credentials) for login, credentials in logins.items()}
     known = set(active.values()) if all(active.values()) else None
     entries, awaiting = [], []
     for login in logins:

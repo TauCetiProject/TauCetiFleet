@@ -676,10 +676,11 @@ def start_workers():
     run(["systemctl", "--user", "start", target.name])
     from . import subscription_usage
 
-    # A manager kept running across a live update never reruns run_workers(), so
-    # unless that recorded what it launched with, read the root from the manager's own
+    # A manager kept running across a live update never reruns run_workers(), so read
+    # each setting that did not record what it launched with from the manager's own
     # environment, which also carries unit-level settings and needs no unquoting.
-    if subscription_usage.launched_data_root().exists():
+    names = [name for name in subscription_usage.LAUNCH_RECORDS if not subscription_usage.launch_record(name).exists()]
+    if not names:
         return
     manager = run(["systemctl", "--user", "show", "--property=MainPID", "--value", target.name], check=False)
     pid = manager.stdout.strip() if manager.returncode == 0 and isinstance(manager.stdout, str) else ""
@@ -689,9 +690,12 @@ def start_workers():
         entries = (PROC / pid / "environ").read_bytes().split(b"\0")
     except OSError:
         return
-    name = b"TAUCETI_LEGACY_DATA_ROOT="
-    value = next((os.fsdecode(e[len(name):]) for e in entries if e.startswith(name)), None)
-    subscription_usage.record_data_root({"TAUCETI_LEGACY_DATA_ROOT": value} if value else {})
+    found = {}
+    for entry in entries:
+        name, _, value = map(os.fsdecode, entry.partition(b"="))
+        if name in names:
+            found.setdefault(name, value)
+    subscription_usage.record_launch_environment(found, names)
 
 
 def manager_ping():
@@ -744,7 +748,7 @@ def run_workers():
     os.environ.setdefault("TAUCETI_BUDGET_DIR", str(Path.home() / ".local/state/tauceti/budget"))
     from . import subscription_usage
 
-    subscription_usage.record_data_root()
+    subscription_usage.record_launch_environment()
     binary = executable("tauceti")
     if not binary:
         raise FleetError("Pinned worker runtime is unavailable; run prepare")
