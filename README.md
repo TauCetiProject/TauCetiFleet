@@ -1306,11 +1306,14 @@ With `incidents` true, every worker definition gets
 `TAUCETI_HOLD_DECLINED=1` in its `env` table. The second variable keeps a stage
 off a pull request head that a `declined` record names, so a decline waits for a
 person and is not retried at that head; it also withholds the closure `fix`
-makes after spent attempts on that head. `hold_declined` false leaves it out:
-records are still written, and a declined head is retried until its attempts
-run out, each retry rewriting the record. Both keys change worker definitions,
-and unlike the profile's model keys they still take a drained `add` on an
-active host. Set
+makes after spent attempts on that head. `hold_declined` false writes
+`TAUCETI_HOLD_DECLINED=0` instead, so a value in `worker_env` or in the worker
+manager's own environment cannot turn the hold back on: records are still
+written, and a declined head is retried until its attempts run out, each retry
+rewriting the record. Fleet's two variables replace any of the same name in
+`worker_env`, and `attention --json` reports the hold the definitions carry.
+Both keys change worker definitions, and unlike the profile's model keys they
+still take a drained `add` on an active host. Set
 `incidents` to false to turn the records off; removing the key from the profile
 leaves the host as it was.
 
