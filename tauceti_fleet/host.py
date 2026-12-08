@@ -753,20 +753,21 @@ def token_digest(token):
 
 
 def manager_process():
-    """The running manager's argv and environment, or None when its service process cannot be identified."""
+    """The running manager's argv and environment (None when unreadable), or None when its service
+    process cannot be identified."""
     result = run(["systemctl", "--user", "show", "-p", "MainPID", "--value", "tauceti-fleet-workers.service"], check=False, timeout=2)
     pid = result.stdout.strip() if result.returncode == 0 else ""
     if not pid.isdigit() or pid == "0":
         return None
     try:
-        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        argv = [os.fsdecode(a) for a in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0") if a]
     except OSError:
         return None
     try:
         environ = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
     except OSError:
-        environ = []
-    return [os.fsdecode(a) for a in argv if a], dict(os.fsdecode(e).split("=", 1) for e in environ if b"=" in e)
+        return argv, None
+    return argv, dict(os.fsdecode(e).split("=", 1) for e in environ if b"=" in e)
 
 
 def worker_definition_env(wid):
@@ -784,12 +785,14 @@ def worker_definition_env(wid):
 
 
 def running_manager():
-    """The runtime and token digest of the running manager, read from its process before its start record."""
+    """The runtime, environment and token digest of the running manager, read from its process before
+    its start record. The record holds no environment, so `environ` is None unless the process shows it."""
     recorded = read(state_dir() / "worker-manager.json", {})
-    argv, environ = manager_process() or ([], {})
+    argv, environ = manager_process() or ([], None)
     binary = next((argv[i - 1] for i in range(1, len(argv)) if argv[i] == "workers" and Path(argv[i - 1]).name == "tauceti"), None)
+    token = (environ or {}).get("GH_TOKEN")
     return dict(binary=binary or recorded.get("binary"), environ=environ,
-                github_token_sha256=token_digest(environ["GH_TOKEN"]) if environ.get("GH_TOKEN") else recorded.get("github_token_sha256"))
+                github_token_sha256=token_digest(token) if token else recorded.get("github_token_sha256"))
 
 
 RESTART_MANAGER = (
@@ -852,11 +855,20 @@ def clear_halt(worker=None):
     if current and manager.get("github_token_sha256") != current:
         raise FleetError(f"{token_file} differs from the token the worker manager started with, which "
                          f"{', '.join(github)} would restart with; " + RESTART_MANAGER)
-    # A worker resolves its halt record's data root from the manager's environment under its
-    # definition's `env`, so the direct clear runs in that environment too.
-    env = {**os.environ, **manager_environment(), **manager["environ"]}
+    # A worker resolves its halt record's data root (TAUCETI_LEGACY_DATA_ROOT, XDG_DATA_HOME, ...) from
+    # the manager's environment under its definition's `env`. The commands run in the manager's
+    # environment in place of this process's, so a root set only for Fleet cannot redirect a clear.
+    environ = manager["environ"]
+    env = {**manager_environment(), **environ} if environ is not None else {**os.environ, **manager_environment()}
     workers_config = config_dir() / "workers.toml"
     managed = run([binary, "workers", "clear-halt", "--help"], env=env, check=False).returncode == 0
+    # The worker's own clear removes the record its runner reported; `work --clear-halt` finds the
+    # record from its environment alone, so without the manager's it could clear another root's.
+    if not managed and environ is None:
+        raise FleetError("Cannot read the running manager's environment, which decides where a worker without "
+                         "`tauceti workers clear-halt` keeps its halt record; on the host run `tauceti work "
+                         "--worker-id ID --clear-halt` in the manager's environment, then `tauceti workers restart ID`, "
+                         "for " + ", ".join(cleared))
     definitions = {} if managed else {wid: worker_definition_env(wid) for wid in cleared}
     for wid in cleared:
         if managed:
