@@ -501,6 +501,91 @@ class Isolated(unittest.TestCase):
             with self.assertRaises(store.FleetError):
                 host.require_forgejo_credential()
 
+    def test_forgejo_slots_refuse_the_environment_the_worker_refuses(self):
+        store.update_host(max_workers=6, workers_enabled=True)
+        default = Path.home() / ".config/tauceti-forgejo/worker-token"
+        with (patch.object(host, "require_source_selection_support"),
+              patch.object(host, "require_forgejo_credential") as credential):
+            host.set_worker_policy(dict(worker_env={"TAUCETI_PR": "12"}))
+            for count in (dict(both_forge_workers=2), dict(maintenance_workers=1)):
+                with self.assertRaisesRegex(store.FleetError, "TAUCETI_PR"):
+                    host.set_worker_policy(count)
+            # Forgejo-only slots select one forge, so a numeric PR target is theirs to use.
+            host.set_worker_policy(dict(forgejo_workers=2))
+            credential.assert_called_with(default)
+            for changes, message in (
+                ({"TAUCETI_REPO": "Other/Repo"}, "TAUCETI_FORGEJO_ORIGIN in the worker environment"),
+                ({"TAUCETI_REPO": "Other/Repo", "TAUCETI_FORGEJO_ORIGIN": "https://forge.example/git"}, "HTTPS origin"),
+                ({"TAUCETI_FORGEJO_ORIGIN": "http://forge.example"}, "HTTPS origin"),
+                ({"TAUCETI_FORGEJO_ORIGIN": "https://forge.example"}, "REPOSITORY_ID"),
+                ({"TAUCETI_FORGEJO_REPO": "Other/Repo"}, "REPOSITORY_ID"),
+                ({"TAUCETI_FORGEJO_ORIGIN": "https://forge.example", "TAUCETI_FORGEJO_REPOSITORY_ID": "0"}, "REPOSITORY_ID"),
+                ({"TAUCETI_FORGEJO_ORIGIN": "https://forge.example", "TAUCETI_FORGEJO_REPOSITORY_ID": "7"}, "TOKEN_FILE"),
+                ({"TAUCETI_FORGEJO_REPO": "Owner/.."}, "OWNER/NAME"),
+                ({"TAUCETI_FORGEJO_TOKEN_FILE": "worker-token"}, "absolute"),
+            ):
+                with self.assertRaisesRegex(store.FleetError, message):
+                    host.set_worker_policy(dict(worker_env=changes))
+            self.assertEqual(store.host_config()["worker_env"], {"TAUCETI_PR": "12"})
+            host.set_worker_policy(dict(worker_env={
+                "TAUCETI_REPO": "Other/Repo", "TAUCETI_FORGEJO_ORIGIN": "https://Forge.example:443/",
+                "TAUCETI_FORGEJO_REPOSITORY_ID": "7", "TAUCETI_FORGEJO_TOKEN_FILE": "/srv/forgejo-token"}))
+            credential.assert_called_with(Path("/srv/forgejo-token"))
+            # TauCeti's own Forgejo, however its origin is spelled, needs neither an ID nor a token path.
+            host.set_worker_policy(dict(worker_env={
+                "TAUCETI_REPO": None, "TAUCETI_FORGEJO_REPOSITORY_ID": None, "TAUCETI_FORGEJO_TOKEN_FILE": None,
+                "TAUCETI_FORGEJO_ORIGIN": "https://GIT.taucetiproject.org/"}))
+            credential.assert_called_with(default)
+            # Leaving Forgejo is never refused, however wrong the stored environment is.
+            store.update_host(maintenance_workers=1, worker_env={"TAUCETI_PR": "12", "TAUCETI_REPO": "Other/Repo"})
+            host.set_worker_policy(dict(maintenance_workers=0, forgejo_workers=0))
+            store.update_host(worker_env={})
+            # The environment is rechecked under the host.json lock, against a concurrent command's change.
+            real_update = store.update_host
+            def targeted_meanwhile(**changes):
+                real_update(worker_env={"TAUCETI_PR": "12"})
+                return real_update(**changes)
+            with patch.object(host, "update_host", side_effect=targeted_meanwhile):
+                with self.assertRaisesRegex(store.FleetError, "TAUCETI_PR"):
+                    host.set_worker_policy(dict(both_forge_workers=2))
+        self.assertEqual(store.host_config().get("both_forge_workers", 0), 0)
+
+    def test_doctor_blocks_forgejo_slots_the_worker_would_refuse(self):
+        token = self.root / ".config/tauceti-forgejo/worker-token"
+        real_open = os.open
+
+        def kvm_denied(path, *args, **kwargs):
+            if path == "/dev/kvm":
+                raise PermissionError(path)
+            return real_open(path, *args, **kwargs)
+
+        def checks(protocol, **config):
+            with (
+                patch.object(Path, "home", return_value=self.root),
+                patch.object(capabilities, "worker_protocol", return_value=protocol),
+                patch.object(capabilities, "resources", return_value=dict(cpus=8, memory_total=64 * 1024**3, memory_available=64 * 1024**3)),
+                patch.object(capabilities, "run", return_value=subprocess.CompletedProcess([], 0, stdout="0")),
+                patch.object(capabilities, "executable", return_value=None),
+                patch.object(capabilities.os, "open", side_effect=kvm_denied),
+            ):
+                found = capabilities.doctor(dict(store.host_config(), **config), probe=False)["checks"]
+            return {c["name"]: c for c in found if c["name"] in ("worker-forgejo-slots", "forgejo-token")}
+
+        selecting = dict(version=1, source_selection=1)
+        self.assertEqual(checks(selecting), {})
+        found = checks(selecting, forgejo_workers=1)
+        self.assertEqual({name: (c["status"], c["roles"]) for name, c in found.items()},
+                         {"worker-forgejo-slots": ("ok", ["workers"]), "forgejo-token": ("blocked", ["workers"])})
+        token.parent.mkdir(parents=True)
+        token.write_text("test-token\n")
+        token.chmod(0o600)
+        self.assertEqual(checks(selecting, forgejo_workers=1)["forgejo-token"]["status"], "ok")
+        self.assertEqual(checks(dict(version=1), forgejo_workers=1)["worker-forgejo-slots"]["status"], "blocked")
+        found = checks(selecting, both_forge_workers=1, worker_env={"TAUCETI_PR": "12"})
+        self.assertEqual(list(found), ["worker-forgejo-slots"])
+        self.assertEqual(found["worker-forgejo-slots"]["status"], "blocked")
+        self.assertIn("TAUCETI_PR", found["worker-forgejo-slots"]["evidence"])
+
     def test_budget_set_grant_reaches_the_worker_ledger(self):
         with (patch.object(remote, "inventory", return_value={}),
               patch.object(remote, "resolve", return_value=dict(target="target", machine_id="m")),

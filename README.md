@@ -1428,8 +1428,16 @@ Set the swap the workers slice may use with `tauceti-fleet workers HOST --swap-g
 The host stores it as `workers_swap_gib`, rewrites only that line of its workers slice unit and
 reloads systemd, so the running slice takes it immediately; workers and admissions continue.
 The installed Worker and running manager must advertise source-selection support;
-changes take effect between rounds. Provision the existing private Forgejo worker
-credential before enabling native slots. Increase the count only after checking useful
+changes take effect between rounds. Provision the private Forgejo worker credential
+before enabling native slots: an owned file of mode 0600 at `~/.config/tauceti-forgejo/worker-token`,
+or at the absolute path the worker environment's `TAUCETI_FORGEJO_TOKEN_FILE` names. Raising a
+Forgejo, maintenance or both-forge count, or changing the worker environment while one is nonzero,
+refuses what the worker would refuse when those slots start: `TAUCETI_PR` with maintenance or
+both-forge slots (it targets one forge), and, for a `TAUCETI_REPO` other than TauCeti or a
+`TAUCETI_FORGEJO_ORIGIN` other than `https://git.taucetiproject.org`, a missing origin, native
+repository ID (`TAUCETI_FORGEJO_REPOSITORY_ID`) or `TAUCETI_FORGEJO_TOKEN_FILE`. Setting a count to `0`
+is never refused. `doctor` reports both as `worker-forgejo-slots` and `forgejo-token`, which block
+`enable --workers`. Increase the count only after checking useful
 work, queue admission, Forgejo latency and server resource pressure.
 Before downgrading to a Worker release without source-selection support, set the count
 to `0` and wait for those workers to adopt their GitHub definitions. Keep at least one

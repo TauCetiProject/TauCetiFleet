@@ -947,10 +947,69 @@ def require_source_selection_support():
     require_worker_support("source_selection", "Forgejo source selection")
 
 
-def require_forgejo_credential():
+CANONICAL_REPOSITORY = "taucetiproject/tauceti"
+CANONICAL_FORGEJO_ORIGIN = "https://git.taucetiproject.org"
+FORGEJO_REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+def forgejo_origin(value):
+    """`value` normalised as TauCetiTools' `Forge` normalises it; refuses what `Forge` refuses."""
+    from urllib.parse import urlsplit
+
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        parsed = None
+    loopback = parsed is not None and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+    if not (parsed and parsed.hostname and (parsed.scheme == "https" or (parsed.scheme == "http" and loopback))
+            and parsed.username is None and parsed.password is None and parsed.path in ("", "/")
+            and not parsed.query and not parsed.fragment and not any(c.isspace() for c in value)):
+        raise FleetError(f"TAUCETI_FORGEJO_ORIGIN must be an HTTPS origin with no path, not {value!r}")
+    host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    default = 443 if parsed.scheme == "https" else 80
+    return f"{parsed.scheme}://{host}" + (f":{port}" if port and port != default else "")
+
+
+def forgejo_credential_path(config):
+    """The credential file the host's Forgejo-routed slots read, or None when no slot is routed there.
+
+    Refuses a worker environment that TauCetiWorker's `worker_sources` refuses when such a slot starts.
+    """
+    tending = config.get("maintenance_workers", 0) + config.get("both_forge_workers", 0)
+    if not (tending or config.get("forgejo_workers", 0)):
+        return None
+    env = config.get("worker_env") or {}
+    if tending and env.get("TAUCETI_PR", "").strip():
+        raise FleetError("TAUCETI_PR in the worker environment targets one forge, and maintenance and both-forge "
+                         "slots select two; remove it or set --maintenance-workers and --both-forge-workers to 0")
+    repository = env.get("TAUCETI_REPO", "TauCetiProject/TauCeti")
+    canonical = repository.lower() == CANONICAL_REPOSITORY
+    origin = env.get("TAUCETI_FORGEJO_ORIGIN")
+    if not origin and not canonical:
+        raise FleetError(f"Forgejo slots for {repository} need TAUCETI_FORGEJO_ORIGIN in the worker environment")
+    origin = forgejo_origin(origin) if origin else CANONICAL_FORGEJO_ORIGIN
+    name = env.get("TAUCETI_FORGEJO_REPO", repository)
+    if not FORGEJO_REPOSITORY.fullmatch(name) or {".", ".."} & set(name.split("/")) or name.endswith(".git"):
+        raise FleetError(f"TAUCETI_FORGEJO_REPO must name a repository as OWNER/NAME, not {name!r}")
+    own = origin == CANONICAL_FORGEJO_ORIGIN and name.lower() == CANONICAL_REPOSITORY
+    native_id = env.get("TAUCETI_FORGEJO_REPOSITORY_ID", "1" if own else None)
+    if native_id is None or not (native_id.isascii() and native_id.isdigit() and int(native_id) >= 1):
+        raise FleetError("TAUCETI_FORGEJO_REPOSITORY_ID must be the Forgejo repository's positive native ID; the "
+                         "worker environment needs it for any repository but TauCeti's own")
+    path = env.get("TAUCETI_FORGEJO_TOKEN_FILE")
+    if path is None and not (canonical and origin == CANONICAL_FORGEJO_ORIGIN):
+        raise FleetError("Forgejo slots need TAUCETI_FORGEJO_TOKEN_FILE in the worker environment for any "
+                         "repository or Forgejo server but TauCeti's own")
+    if path is not None and not os.path.isabs(path):
+        raise FleetError("TAUCETI_FORGEJO_TOKEN_FILE must be an absolute path")
+    return Path(path) if path is not None else Path.home() / ".config/tauceti-forgejo/worker-token"
+
+
+def require_forgejo_credential(path=None):
     import stat
 
-    path = Path.home() / ".config/tauceti-forgejo/worker-token"
+    path = path or Path.home() / ".config/tauceti-forgejo/worker-token"
     try:
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
             info = os.fstat(stream.fileno())
@@ -1053,9 +1112,21 @@ def set_worker_policy(payload):
         _both_forge_within_maximum(dict(current, max_workers=ceiling, maintenance_workers=tending,
                                         both_forge_workers=both if both is not None
                                         else current.get("both_forge_workers", 0)))
+    # Setting a count to 0 is not checked, so a host whose environment is already wrong can still
+    # leave Forgejo.
+    sources_checked = bool(native or maintenance or both) or environment is not None
+    credential = None
+    if sources_checked:
+        proposed = dict(host_config())
+        for field, value in (("forgejo_workers", native), ("maintenance_workers", maintenance),
+                             ("both_forge_workers", both), ("worker_env", environment)):
+            if value is not None:
+                proposed[field] = value
+        credential = forgejo_credential_path(proposed)
     if native or maintenance or both:
         require_source_selection_support()
-        require_forgejo_credential()
+    if credential is not None:
+        require_forgejo_credential(credential)
     if github_first:
         require_worker_support("prefer_forge", "--github-first-workers")
     if review_first:
@@ -1097,6 +1168,8 @@ def set_worker_policy(payload):
             raise FleetError("Forgejo worker count exceeds the worker maximum; lower --forgejo-workers with --max")
         if tending_checked:
             _both_forge_within_maximum(config)
+        if sources_checked:
+            forgejo_credential_path(config)
 
     # The maximum is written first, already checked against the policy changes that follow it.
     result = set_worker_maximum(maximum, validate=validate) if maximum is not None else {}
