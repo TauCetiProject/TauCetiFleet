@@ -597,8 +597,11 @@ def worker_plan(config, statuses=None):
     grouped = bool(config.get("slots"))
     outside = {wid for wid, (_, group) in zip(ids, plan, strict=True) if grouped and group is None}
     disabled = {w["id"] for w in old if w.get("enabled") is False} & outside | resting_workers(outside, statuses)
-    # The last forgejo_workers admissions under the ceiling are routed to Forgejo.
-    routed = set(order[config["max_workers"] - config.get("forgejo_workers", 0) : config["max_workers"]])
+    # The last forgejo_workers admissions under the ceiling are routed to Forgejo. Slot groups may
+    # total fewer workers than the ceiling, and a pause may lower it below the count, so the tail
+    # is taken from the workers the ceiling admits.
+    eligible = order[: config["max_workers"]]
+    routed = set(eligible[max(0, len(eligible) - config.get("forgejo_workers", 0)) :])
     definitions = []
     # The both-forge and preference counts skip the positions outside every group. One of
     # those keeps the routing it was written with, so a round in flight sees no change:
