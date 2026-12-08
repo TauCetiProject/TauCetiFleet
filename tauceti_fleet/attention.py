@@ -44,12 +44,12 @@ def incidents_dir():
 
 
 def worker_env(config):
+    """The variables Fleet adds to each worker definition. The hold is written either way, "0" for off, so
+    neither `worker_env` nor the worker manager's own environment can turn it on behind the setting."""
     if not enabled(config):
         return {}
-    env = {"TAUCETI_INCIDENTS_DIR": str(incidents_dir())}
-    if config.get("hold_declined") is not False:
-        env["TAUCETI_HOLD_DECLINED"] = "1"
-    return env
+    hold = config.get("hold_declined") is not False
+    return {"TAUCETI_INCIDENTS_DIR": str(incidents_dir()), "TAUCETI_HOLD_DECLINED": "1" if hold else "0"}
 
 
 def printable(value, limit):
@@ -294,26 +294,38 @@ def incident_sweep(config, items):
 
 
 def sweep_one(item):
-    source, target = incidents_dir() / item["record"], incidents_dir() / "acked" / item["record"]
+    """Move one merged record into `acked/` marked as overtaken, or leave it live for the next pass.
+    The marked copy is written beside the archive before the record moves, so after the move only renames
+    remain, which need no new space; if one fails, the live record and any earlier archive are put back."""
+    name = item["record"]
+    source, target = incidents_dir() / name, incidents_dir() / "acked" / name
+    marked = target.with_name(f".{name}.overtaken")  # a name the worker does not read
     try:
-        aside = archive(item["record"])
-    except OSError:
-        return
-    try:
-        record = json.loads(target.read_text())
-        unchanged = (printable(record.get("last_at"), 20), printable(record.get("head"), 64)) == (item["at"], item["head"])
-    except (OSError, ValueError):
-        record, unchanged = None, False
-    if unchanged:
-        record["overtaken"] = dict(at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), by=item["cleared"])
         try:
-            atomic(target, record)
+            raw = source.read_bytes()
+            record = json.loads(raw)
+            if not isinstance(record, dict) or (
+                    (printable(record.get("last_at"), 20), printable(record.get("head"), 64)) != (item["at"], item["head"])):
+                return  # rewritten since it was judged; the next pass judges it again
+            atomic(marked, dict(record, overtaken=dict(
+                at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), by=item["cleared"])))
+            aside = archive(name)
         except (OSError, ValueError):
-            pass
-        notes_path(item["record"]).unlink(missing_ok=True)
-        return
-    # The worker rewrote the record for a later round since it was judged: put it back unless an
-    # even later write has taken the live name, which supersedes it as the worker's own replace would.
+            return
+        # A worker write between the read and the move is what moved: that later round goes back.
+        try:
+            published = target.read_bytes() == raw
+            if published:
+                os.replace(marked, target)
+        except OSError:
+            published = False
+        if published:
+            notes_path(name).unlink(missing_ok=True)
+            return
+    finally:
+        marked.unlink(missing_ok=True)
+    # Put what moved back unless an even later write has taken the live name, which supersedes it as the
+    # worker's own replace would, and restore the earlier archive.
     try:
         try:
             os.link(target, source)
@@ -514,7 +526,7 @@ def listing(config):
     items = gather(config)
     return dict(
         incidents=enabled(config),
-        hold_declined="TAUCETI_HOLD_DECLINED" in worker_env(config),
+        hold_declined=worker_env(config).get("TAUCETI_HOLD_DECLINED") == "1",
         items=[i for i in items if not i.get("cleared")],
         cleared=[{k: i.get(k) for k in ("source", "id", "kind", "record", "cleared")} for i in items if i.get("cleared")],
     )

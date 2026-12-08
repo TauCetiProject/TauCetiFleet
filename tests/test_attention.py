@@ -125,7 +125,8 @@ class Attention(unittest.TestCase):
             host.configure(dict(hold_declined=False))
             host.worker_config(store.host_config())
             workers = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"]
-            self.assertEqual(workers[0]["env"], {"TAUCETI_INCIDENTS_DIR": str(self.root / "state/incidents"), **shared})
+            self.assertEqual(workers[0]["env"], {"TAUCETI_INCIDENTS_DIR": str(self.root / "state/incidents"),
+                                                 "TAUCETI_HOLD_DECLINED": "0", **shared})
             with self.assertRaisesRegex(store.FleetError, "incidents must be true or false"):
                 host.configure(dict(incidents="yes"))
             store.update_host(workers_enabled=True)
@@ -137,6 +138,26 @@ class Attention(unittest.TestCase):
             run.return_value.returncode = 1
             sent = remote.profile("p")
         self.assertEqual((sent["incidents"], sent["hold_declined"]), (True, False))
+
+    def test_the_reported_hold_is_the_one_the_rendered_definitions_give_the_worker(self):
+        # As in Worker #677: a hold needs TAUCETI_INCIDENTS_DIR and a TAUCETI_HOLD_DECLINED of 1, true, yes or on,
+        # in the environment the worker manager gives a worker: its own, with the definition's env laid over it.
+        def holds(environment):
+            return bool(environment.get("TAUCETI_INCIDENTS_DIR", "").strip()) and (
+                environment.get("TAUCETI_HOLD_DECLINED", "").strip().lower() in ("1", "true", "yes", "on"))
+
+        manager = {"TAUCETI_INCIDENTS_DIR": "/elsewhere", "TAUCETI_HOLD_DECLINED": "1"}
+        for setting in (None, True, False):
+            for configured in ({}, {"TAUCETI_HOLD_DECLINED": "1"}, {"TAUCETI_HOLD_DECLINED": "0"},
+                               {"TAUCETI_HOLD_DECLINED": "yes"}):
+                with self.subTest(hold_declined=setting, worker_env=configured):
+                    store.update_host(incidents=True, hold_declined=setting, worker_env=configured)
+                    host.worker_config(store.host_config())
+                    env = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"][0]["env"]
+                    reported = self.listed()["hold_declined"]
+                    self.assertEqual(reported, setting is not False)
+                    for inherited in ({}, manager):
+                        self.assertEqual(holds({**inherited, **env}), reported)
 
     def test_the_worker_env_limit_counts_the_incident_variables(self):
         def sized(total):
@@ -1157,19 +1178,55 @@ class Attention(unittest.TestCase):
         self.record("declined", "fix", 1, acked=True, summary="earlier")
         self.observe(1, "MERGED", "a" * 40, at + 60)
         judged = [i for i in attention.incident_items(config) if i.get("cleared")]
-        write = store.atomic
+        move = attention.archive
 
-        def worker_writes_first(path, value):
+        def worker_writes_after_the_move(name):
+            aside = move(name)
             self.record("declined", "fix", 1, head="b" * 40, at="2026-01-15T09:32:00Z", summary="new")
-            write(path, value)
+            return aside
 
-        with patch.object(attention, "atomic", worker_writes_first):
+        with patch.object(attention, "archive", worker_writes_after_the_move):
             attention.incident_sweep(config, judged)
         acked = attention.incidents_dir() / "acked"
         live = json.loads((attention.incidents_dir() / "declined-fix-1.json").read_text())
         self.assertEqual((live["summary"], live["head"]), ("new", "b" * 40))
         self.assertEqual(json.loads((acked / "declined-fix-1.json").read_text())["overtaken"]["by"], "merged")
         self.assertEqual(json.loads((acked / "declined-fix-1.json.1").read_text())["summary"], "earlier")
+
+    def test_a_sweep_that_fails_before_the_record_is_marked_leaves_it_and_the_earlier_archive_for_the_next_pass(self):
+        config = self.on()
+        at = attention.epoch("2026-01-15T09:30:00Z")
+        live = self.record("declined", "fix", 1, summary="old")
+        earlier = self.record("declined", "fix", 1, acked=True, summary="earlier")
+        texts = (live.read_text(), earlier.read_text())
+        self.observe(1, "MERGED", "a" * 40, at + 60)
+        store.atomic(attention.notes_path(live.name), dict(version=1, prs={}))
+        rename = os.replace
+
+        def no_space(path, value):
+            raise OSError("No space left on device")
+
+        def marking_fails(source, target):
+            # The marked copy's rename onto the archived name, after the record itself has moved.
+            if Path(source).name.endswith(".overtaken"):
+                raise OSError("Input/output error")
+            rename(source, target)
+
+        for failure in (patch.object(attention, "atomic", no_space), patch.object(attention.os, "replace", marking_fails)):
+            with failure:
+                attention.prepare(config)
+            self.assertEqual((live.read_text(), earlier.read_text()), texts)
+            self.assertEqual([p.name for p in earlier.parent.iterdir()], [earlier.name])
+            self.assertTrue(attention.notes_path(live.name).exists())
+            self.assertEqual([c["cleared"] for c in self.listed()["cleared"]], ["merged"])
+        attention.prepare(config)
+        self.assertFalse(live.exists())
+        swept = json.loads(earlier.read_text())
+        self.assertEqual(dict(swept, overtaken=None), dict(json.loads(texts[0]), overtaken=None))
+        self.assertEqual(swept["overtaken"]["by"], "merged")
+        self.assertEqual(earlier.with_name(earlier.name + ".1").read_text(), texts[1])
+        self.assertEqual(sorted(p.name for p in earlier.parent.iterdir()), [earlier.name, earlier.name + ".1"])
+        self.assertFalse(attention.notes_path(live.name).exists())
 
     def test_a_closed_record_stays_live_through_the_sweep_and_is_listed_when_it_reopens(self):
         config = self.on()
@@ -1189,8 +1246,14 @@ class Attention(unittest.TestCase):
         self.record("declined", "fix", 1, acked=True, summary="earlier")
         self.observe(1, "MERGED", "a" * 40, at + 60)
         judged = [i for i in attention.incident_items(config) if i.get("cleared")]
-        self.record("declined", "fix", 1, head="b" * 40, at="2026-01-15T09:32:00Z", summary="new")
-        attention.incident_sweep(config, judged)
+        move = attention.archive
+
+        def worker_writes_first(name):
+            self.record("declined", "fix", 1, head="b" * 40, at="2026-01-15T09:32:00Z", summary="new")
+            return move(name)
+
+        with patch.object(attention, "archive", worker_writes_first):
+            attention.incident_sweep(config, judged)
         acked = attention.incidents_dir() / "acked"
         self.assertEqual(json.loads((attention.incidents_dir() / "declined-fix-1.json").read_text())["summary"], "new")
         self.assertEqual(sorted(p.name for p in acked.iterdir()), ["declined-fix-1.json"])

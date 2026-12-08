@@ -559,11 +559,13 @@ tauceti-fleet clear-halt big-server fleet-1a2b3c4d-2   # one worker
 ```
 
 For each worker this runs `tauceti workers clear-halt ID` (`tauceti work
---worker-id ID --clear-halt` with a worker release that lacks it, in the
-manager's environment under the worker definition's `env`, so a data root set in
-`worker_env` names the same `halt.json` the worker reads) and `tauceti
+--worker-id ID --clear-halt` with a worker release that lacks it) and `tauceti
 workers restart ID` on the host, with the worker runtime the running manager was
-started from; it requires that manager to be running. A restarted worker gets its
+started from and, where its process shows it, that manager's environment in place
+of Fleet's own; it requires that manager to be running. The fallback adds the
+worker definition's `env`, so a data root set in `worker_env`, or only in the
+manager's environment, names the same `halt.json` the worker reads; it refuses
+when the manager's environment cannot be read. A restarted worker gets its
 GitHub token from the manager, which reads `github_token_file` when it starts, so
 after that file is replaced `clear-halt` refuses for a GitHub halt until
 `systemctl --user restart tauceti-fleet-workers.service` has run on the host. That
@@ -1358,11 +1360,14 @@ With `incidents` true, every worker definition gets
 `TAUCETI_HOLD_DECLINED=1` in its `env` table. The second variable keeps a stage
 off a pull request head that a `declined` record names, so a decline waits for a
 person and is not retried at that head; it also withholds the closure `fix`
-makes after spent attempts on that head. `hold_declined` false leaves it out:
-records are still written, and a declined head is retried until its attempts
-run out, each retry rewriting the record. Both keys change worker definitions,
-and unlike the profile's model keys they still take a drained `add` on an
-active host. Set
+makes after spent attempts on that head. `hold_declined` false writes
+`TAUCETI_HOLD_DECLINED=0` instead, so a value in `worker_env` or in the worker
+manager's own environment cannot turn the hold back on: records are still
+written, and a declined head is retried until its attempts run out, each retry
+rewriting the record. Fleet's two variables replace any of the same name in
+`worker_env`, and `attention --json` reports the hold the definitions carry.
+Both keys change worker definitions, and unlike the profile's model keys they
+still take a drained `add` on an active host. Set
 `incidents` to false to turn the records off; removing the key from the profile
 leaves the host as it was.
 
@@ -1400,9 +1405,11 @@ already dropped.
 
 Once a minute the host controller moves the records whose pull request has
 merged into `incidents/acked/`, each with an `overtaken` field giving the time
-and `merged`; a record a person acknowledged has no such field. A record dropped
-because its pull request closed or moved to a new head stays live, since the
-pull request can come back to that head, and `--lookup` asks about it again.
+and `merged`; a record a person acknowledged has no such field. A record the
+controller cannot both move and mark is left live, with any earlier archive as
+it was, for the next pass. A record dropped because its pull request closed or
+moved to a new head stays live, since the pull request can come back to that
+head, and `--lookup` asks about it again.
 The controller makes no forge request for this: a record judged from a
 `--lookup` answer is moved on the next pass.
 
