@@ -514,8 +514,10 @@ workers restart ID` on the host, with the worker runtime the running manager was
 started from and, where its process shows it, that manager's environment in place
 of Fleet's own; it requires that manager to be running. The fallback adds the
 worker definition's `env`, so a data root set in `worker_env`, or only in the
-manager's environment, names the same `halt.json` the worker reads; it refuses
-when the manager's environment cannot be read. A restarted worker gets its
+manager's environment, names the same `halt.json` the worker reads. When the
+manager's environment cannot be read, `clear-halt` refuses unless every worker
+it clears uses the worker's own clear and its runner reported the `halt.json` it
+stopped on, which that clear removes whatever its environment. A restarted worker gets its
 GitHub token from the manager, which reads `github_token_file` when it starts, so
 after that file is replaced `clear-halt` refuses for a GitHub halt until
 `systemctl --user restart tauceti-fleet-workers.service` has run on the host. That

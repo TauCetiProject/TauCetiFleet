@@ -827,6 +827,16 @@ def halt_forge(reason):
     return forge or "github", verdict
 
 
+def reported_halt_file(wid, workers_config):
+    """Whether the worker's runner, launched from this configuration, reported the halt record it
+    stopped on. `tauceti workers clear-halt` removes that file whatever its caller's environment,
+    and otherwise falls back to `work --clear-halt` in that environment."""
+    status = read(state_dir() / "workers" / f"{wid}.json", {})
+    path = status.get("halt_file")
+    return (isinstance(path, str) and status.get("workers_config") == str(Path(workers_config).expanduser().resolve())
+            and Path(path).is_absolute() and Path(path).name == "halt.json" and Path(path).parent.name == wid)
+
+
 def clear_halt(worker=None):
     reasons = {w["id"]: w.get("halt_reason") for w in worker_statuses() if w.get("state") == "halted"}
     halted = list(reasons)
@@ -862,13 +872,15 @@ def clear_halt(worker=None):
     env = {**manager_environment(), **environ} if environ is not None else {**os.environ, **manager_environment()}
     workers_config = config_dir() / "workers.toml"
     managed = run([binary, "workers", "clear-halt", "--help"], env=env, check=False).returncode == 0
-    # The worker's own clear removes the record its runner reported; `work --clear-halt` finds the
-    # record from its environment alone, so without the manager's it could clear another root's.
-    if not managed and environ is None:
-        raise FleetError("Cannot read the running manager's environment, which decides where a worker without "
-                         "`tauceti workers clear-halt` keeps its halt record; on the host run `tauceti work "
+    # The worker's own clear removes the record its runner reported; `work --clear-halt`, and the
+    # worker's own clear for a runner that reported none, find the record from the environment
+    # alone, so without the manager's they could clear another root's.
+    unreported = [wid for wid in cleared if not (managed and reported_halt_file(wid, workers_config))]
+    if unreported and environ is None:
+        raise FleetError("Cannot read the running manager's environment, which decides where a worker keeps "
+                         "its halt record unless its runner reported the record; on the host run `tauceti work "
                          "--worker-id ID --clear-halt` in the manager's environment, then `tauceti workers restart ID`, "
-                         "for " + ", ".join(cleared))
+                         "for " + ", ".join(sorted(unreported)))
     definitions = {} if managed else {wid: worker_definition_env(wid) for wid in cleared}
     for wid in cleared:
         if managed:
