@@ -1032,7 +1032,7 @@ checkouts record absolute paths, so to move an installed host's directory, drain
 its roles, move it, and leave a symlink to it at the old path; repeating `add`
 with the variable then records the new path. While a role is enabled or a CI
 guest is outstanding, `add` refuses a `TAUCETI_FLEET_DATA` that is not the
-directory already in use. `prepare` and `update` rebuild a worker runtime they
+directory already in use, before it switches the release or the launcher. `prepare` and `update` rebuild a worker runtime they
 find away from the path it was built at. Those overrides do not cover systemd user units, which Fleet
 writes under `~/.config/systemd/user` and drives with `systemctl --user`, so every
 test module (and `tests/__init__.py`, for `python -m unittest tests.test_x`)

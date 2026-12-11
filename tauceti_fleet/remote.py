@@ -91,6 +91,14 @@ if len(sys.argv)>1 and sys.argv[1]=='live':
         result=dict(installed=False,error=str(exc))
     print(json.dumps(result))
     raise SystemExit(0)
+sys.path.insert(0,str(release))
+from tauceti_fleet.host import preflight_deploy
+from tauceti_fleet.store import FleetError
+try:
+    preflight_deploy()
+except FleetError as exc:
+    print(json.dumps(dict(installed=False,error=str(exc))))
+    raise SystemExit(0)
 current=base/'current'
 temporary=base/('.current-'+str(os.getpid()))
 temporary.symlink_to(release)

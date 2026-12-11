@@ -609,6 +609,29 @@ class Isolated(unittest.TestCase):
             host.configure({})
         self.assertEqual(store.host_config()["data_dir"], str(self.root / "elsewhere"))
 
+    def test_add_refuses_an_active_hosts_move_before_switching_the_launcher_or_release(self):
+        used, other = store.data_dir(), self.root / "scratch/fleet"
+        launcher = Path.home() / ".local/bin/tauceti-fleet"
+        release = remote.deploy("local")["release"]
+        before = launcher.read_text()
+        self.assertIn(str(used / "current"), before)
+        store.update_host(data_dir=str(used), workers_enabled=True)
+        with patch.dict(os.environ, TAUCETI_FLEET_DATA=str(other)), \
+                patch.object(remote, "call", side_effect=AssertionError("configure reached")):
+            with self.assertRaisesRegex(store.FleetError, "Drain active roles before moving the data directory from "
+                                        + re.escape(f"{used} to {other}")):
+                remote.add("local", preserve_profile=True)
+        self.assertEqual(launcher.read_text(), before)
+        self.assertEqual((used / "current").resolve(), (used / "releases" / release).resolve())
+        self.assertFalse((other / "current").exists())
+        self.assertFalse((other / "release.json").exists())
+        self.assertEqual(store.host_config()["data_dir"], str(used))
+        # Drained, the same add moves it.
+        store.update_host(workers_enabled=False)
+        with patch.dict(os.environ, TAUCETI_FLEET_DATA=str(other)):
+            remote.deploy("local")
+        self.assertIn(str(other / "current"), launcher.read_text())
+
     def test_moved_data_directory_keeps_a_prepared_worker_runtime_through_a_symlink_and_rebuilds_it_without(self):
         import venv
         revision = "e" * 40

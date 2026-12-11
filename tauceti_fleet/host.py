@@ -153,6 +153,24 @@ def data_dir_in_use(config):
     return recorded_data_dir()
 
 
+def require_data_dir_kept(config):
+    """Refuse moving an active host to the data directory this process's TAUCETI_FLEET_DATA names."""
+    in_use = data_dir_in_use(config)
+    # Resolved, so another spelling of the directory or a symlink left at its old path is no move.
+    if (config.get("ci_enabled") or config.get("workers_enabled") or vm.outstanding()) and data_dir().resolve() != in_use.resolve():
+        raise FleetError(f"Drain active roles before moving the data directory from {in_use} to {data_dir()}")
+
+
+def preflight_deploy():
+    """Run by the bootstrap from the release it has just unpacked, before it switches `current` and the
+    launcher to that directory: an active host's move is refused there, not after the switch."""
+    if "TAUCETI_FLEET_DATA" not in os.environ:
+        return
+    config = read(config_dir() / "host.json")
+    if config:
+        require_data_dir_kept(config)
+
+
 def configure(payload):
     allowed = {
         "profile",
@@ -207,10 +225,7 @@ def configure(payload):
     if "TAUCETI_FLEET_DATA" in os.environ:
         # `add` is the one call an operator makes with the variable set; later callers (the launcher,
         # units written by the controller, `update`) have no such environment and read this key.
-        # Resolved, so another spelling of the directory or a symlink left at its old path is no move.
-        in_use = data_dir_in_use(current)
-        if (current["ci_enabled"] or current["workers_enabled"] or vm.outstanding()) and data_dir().resolve() != in_use.resolve():
-            raise FleetError(f"Drain active roles before moving the data directory from {in_use} to {data_dir()}")
+        require_data_dir_kept(current)
         updates["data_dir"] = str(data_dir())
     for key, secret in credentials.items():
         if key not in ("anthropic_api_key_file", "github_token_file", "ci_token_file", "github_state_token_file", "ci_broker_token_file"):
