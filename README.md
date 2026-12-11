@@ -212,7 +212,9 @@ credential directory it first ran with, so give a host these keys before its
 workers first start. On a host whose workers have already run, `add` with
 `claude_token_file` refuses and names the slots that ran with another
 directory, as does an `add` that removes both keys from a subscription host
-whose slots ran with the stored token. To move them, keep the workers role stopped and, for each named slot,
+whose slots ran with the stored token. Fleet keeps the directory each slot was
+given in `claude-sources.json` in its state directory, so this holds across a
+spell of API billing in between, which keeps a slot's source. To move them, keep the workers role stopped and, for each named slot,
 delete `.credentials.json` and `.tauceti-creds-source` from its isolated Claude
 config directory (`state/<slot>/home/.claude` under the worker's data root,
 `worker-data/root` in Fleet's data directory by default) and its status file
