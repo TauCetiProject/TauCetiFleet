@@ -1,5 +1,6 @@
 """Measured, role-specific readiness without making administrator changes."""
 
+import errno
 import fcntl
 import json
 import os
@@ -266,6 +267,15 @@ def login_home():
         return Path.home()
 
 
+def expanded(value):
+    """`value` with a leading ~ or ~user expanded, raising OSError rather than RuntimeError when the
+    home it names cannot be found, so worker_build_cache reports it as a blocked check."""
+    try:
+        return Path(value).expanduser()
+    except RuntimeError:
+        raise OSError(errno.ENOENT, "the home directory it starts with cannot be found", str(value)) from None
+
+
 def worker_data_root(worker_env):
     """Where a Fleet-staged worker keeps `checkouts/` and `state/`. Raises OSError when it cannot tell.
 
@@ -277,10 +287,10 @@ def worker_data_root(worker_env):
     that with a home under this root.
     """
     if worker_env.get("TAUCETI_LEGACY_DATA_ROOT"):
-        return Path(worker_env["TAUCETI_LEGACY_DATA_ROOT"]).expanduser()
+        return expanded(worker_env["TAUCETI_LEGACY_DATA_ROOT"])
     fixed = data_dir() / "worker-data/root"
     shared = worker_env["XDG_DATA_HOME"] if "XDG_DATA_HOME" in worker_env else os.environ.get("XDG_DATA_HOME")
-    user = (Path(shared).expanduser() if shared and Path(shared).expanduser().is_absolute()
+    user = (expanded(shared) if shared and expanded(shared).is_absolute()
             else login_home() / ".local/share") / "tauceti"
     established = inspect(user / "state")
     return user if established and stat.S_ISDIR(established.st_mode) and not inspect(fixed / "state") else fixed
@@ -299,6 +309,9 @@ def worker_build_cache(worker_env):
     """
     if worker_env.get("TAUCETI_SHARED_ARTIFACTS", "1") == "0":
         return "ok", "worker_env sets TAUCETI_SHARED_ARTIFACTS=0; workers link no shared build outputs", ""
+    # The worker defaults LAKE_CACHE_DIR only when it is unset, and prepares no shared outputs when it is empty.
+    if worker_env.get("LAKE_CACHE_DIR") == "":
+        return "ok", "worker_env sets LAKE_CACHE_DIR empty; workers link no shared build outputs", ""
     try:
         root = worker_data_root(worker_env)
         linked = {"build cache": Path(worker_env.get("TAUCETI_BUILD_CACHE_ROOT") or login_home() / ".cache/tauceti/builds"),

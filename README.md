@@ -1422,7 +1422,7 @@ root: `worker-data/root` in Fleet's data directory, or `TAUCETI_LEGACY_DATA_ROOT
 `LAKE_CACHE_DIR` set with `--env` in place of `state`, must be on one filesystem. `doctor` reports `worker-build-cache`
 as blocked, which also refuses `enable --workers`, when they are not or when one cannot be
 inspected; point the cache at the data filesystem with `--env TAUCETI_BUILD_CACHE_ROOT=PATH`.
-`--env TAUCETI_SHARED_ARTIFACTS=0` turns the sharing, and with it the requirement, off; a `bubble`
+`--env TAUCETI_SHARED_ARTIFACTS=0`, or an empty `LAKE_CACHE_DIR`, turns the sharing, and with it the requirement, off; a `bubble`
 profile's rounds prepare no host cache, so the check does not apply to them.
 
 Set an environment variable for every worker with `tauceti-fleet workers HOST --env NAME=VALUE`,

@@ -590,6 +590,14 @@ class Isolated(unittest.TestCase):
         self.assertIn(f"Lake cache {lake}", private["evidence"])
         self.assertIn("Lake cache not on the filesystem of the worker checkouts", private["evidence"])
         self.assertIn("--unset-env LAKE_CACHE_DIR", private["remedy"])
+        # Unset, each worker's Lake cache defaults to its home under state/; set empty, the worker
+        # prepares no shared build outputs at all.
+        apart = check(config, other_disk=[fixed / "state"])
+        self.assertEqual(apart["status"], "blocked")
+        self.assertIn("worker state not on the filesystem of the worker checkouts", apart["evidence"])
+        empty = check(dict(config, worker_env=dict(LAKE_CACHE_DIR="")), other_disk=[fixed / "state"])
+        self.assertEqual(empty["status"], "ok")
+        self.assertIn("LAKE_CACHE_DIR empty", empty["evidence"])
         # The worker's data root, not Fleet's nominal worker-data, is what the pool links into.
         scratch = self.root / "scratch"
         legacy = dict(TAUCETI_LEGACY_DATA_ROOT=str(scratch / "worker"))
@@ -678,6 +686,25 @@ class Isolated(unittest.TestCase):
                   patch.object(vm, "start", return_value={}), patch.object(host, "install_service"),
                   patch.object(host.native_runner, "prepare_for_ci", return_value=None)):
                 self.assertTrue(host.enable(ci="pr")["ci_enabled"])
+
+    def test_a_worker_path_under_an_unknown_accounts_home_blocks_workers_and_still_reports_ci(self):
+        with (
+            patch.object(capabilities, "resources", return_value=dict(cpus=8, memory_total=64 * 1024**3, memory_available=64 * 1024**3)),
+            patch.object(capabilities, "run", return_value=subprocess.CompletedProcess([], 0, stdout="0")),
+            patch.object(capabilities, "executable", return_value=None),
+        ):
+            for name, value in (("XDG_DATA_HOME", "~missing_fleet_account_91/cache"),
+                                ("TAUCETI_LEGACY_DATA_ROOT", "~missing_fleet_account_91/root")):
+                with self.subTest(name):
+                    host.set_worker_policy(dict(worker_env={name: value}))
+                    report = capabilities.doctor(store.host_config(), probe=False)
+                    check = next(c for c in report["checks"] if c["name"] == "worker-build-cache")
+                    self.assertEqual((check["status"], check["roles"]), ("blocked", ["workers"]))
+                    self.assertIn(f"cannot inspect {value}: the home directory it starts with cannot be found", check["evidence"])
+                    self.assertEqual(report["readiness"]["workers"], "blocked")
+                    self.assertIn("ci", report["readiness"])
+                    self.assertTrue(any("ci" in c["roles"] for c in report["checks"]))
+                    host.set_worker_policy(dict(worker_env={name: None}))
 
     def test_funding_requires_explicit_host(self):
         with patch("sys.stderr", new=io.StringIO()), patch.object(remote, "inventory", return_value={}):
