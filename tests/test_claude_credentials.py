@@ -112,7 +112,18 @@ class ClaudeCredentials(unittest.TestCase):
         self.workers()
         ran.write_text(json.dumps(dict(id=first)))
         self.add()
+        # Removing the keys from a subscription host would leave the slot on the transferred login.
+        with self.assertRaisesRegex(store.FleetError, f"Worker slots {first} have run.*tauceti-creds-source") as refused:
+            self.add(claude_token_file=None, claude_usage_credentials_file=None)
+        self.assertNotIn(second, str(refused.exception))
+        self.assertTrue(store.host_config().get("claude_token_file"))
+        # An API-billed worker authenticates with its key, whatever its slot ran with.
         self.add(claude_billing=None, claude_token_file=None, claude_usage_credentials_file=None)
+        self.add()
+        ran.unlink()
+        self.add(claude_token_file=None, claude_usage_credentials_file=None)
+        self.assertIsNone(store.host_config().get("claude_token_file"))
+        self.assertNotIn("CLAUDE_CONFIG_DIR", self.workers()[1][0].get("env", {}))
 
     def test_repeated_add_keeps_a_login_the_host_has_renewed(self):
         self.add()
@@ -327,6 +338,29 @@ class ClaudeCredentials(unittest.TestCase):
             with self.assertRaisesRegex(store.FleetError, "exceed 16 KB"):
                 host.set_worker_policy(dict(worker_env={"B": "x"}))
             self.assertEqual(store.host_config()["worker_env"], sized(room))
+            # Each command rechecks under the host.json lock: a `workers --env` or profile saved
+            # after the other's early check still refuses the combination.
+            real_update = store.update_host
+            stored = {k: str(claude_credentials.path(k)) for k in claude_credentials.KINDS}
+
+            def meanwhile(key, **saved):
+                def update(**changes):
+                    if key in changes:
+                        real_update(**saved)
+                    return real_update(**changes)
+                return update
+
+            real_update(worker_env={}, **dict.fromkeys(claude_credentials.KINDS))
+            with patch.object(host, "update_host", side_effect=meanwhile(claude_credentials.TOKEN, worker_env=sized(room + 1))):
+                with self.assertRaisesRegex(store.FleetError, "variables Fleet adds to it exceed 16 KB"):
+                    self.add()
+            self.assertEqual(store.host_config()["worker_env"], sized(room + 1))
+            self.assertFalse(any(store.host_config().get(k) for k in claude_credentials.KINDS))
+            real_update(worker_env={})
+            with patch.object(host, "update_host", side_effect=meanwhile("worker_env", **stored)):
+                with self.assertRaisesRegex(store.FleetError, "variables Fleet adds to it exceed 16 KB"):
+                    host.set_worker_policy(dict(worker_env=sized(room + 1)))
+            self.assertEqual(store.host_config()["worker_env"], {})
 
     def test_rejected_profiles_store_nothing(self):
         store.host_config()

@@ -533,14 +533,17 @@ def worker_fields(config, shared_attempts=True):
 
 
 def claude_source_pinned(fields):
-    """Slots that have run with a Claude credential directory other than the one `fields` names.
+    """Slots that have run with a Claude credential directory other than the one `fields` names,
+    or, for a subscription without transferred credentials, with one at all.
 
     The worker seeds a slot's isolated config from the directory it first runs with and keeps
-    that source for the slot id, so a slot that has run never reads a newly named one.
+    that source for the slot id, so a slot that has run never reads a newly named one, nor
+    returns to the host's own login when the definitions stop naming one. API-billed workers
+    authenticate with their key instead.
     """
     source = fields.get("env", {}).get("CLAUDE_CONFIG_DIR")
     prior = config_dir() / "workers.toml"
-    if not source or not prior.exists():
+    if not (source or fields.get("claude_billing") == "subscription") or not prior.exists():
         return []
     import tomllib
 
