@@ -1083,6 +1083,15 @@ class Attention(unittest.TestCase):
         self.assertIn("   Next step: tauceti-fleet clear-halt box w1\n", text)
         self.assertNotIn("gh auth", text)
 
+    def test_a_host_with_incidents_on_and_none_recorded_yet_counts_its_halted_workers(self):
+        config = self.on()
+        store.atomic(store.state_dir() / "workers/w1.json",
+                     dict(id="w1", state="halted", alive=False, halt_reason="account-halt"))
+        self.assertFalse(attention.incidents_dir().exists())
+        attention.prepare(config)
+        self.assertEqual(attention.prepared(), dict(at=ANY, count=1, kinds={"halted": 1}))
+        self.assertFalse(attention.incidents_dir().exists())
+
     def test_a_halted_worker_is_listed_with_its_reason_and_command_on_a_host_with_nothing_set(self):
         store.update_host(workers_enabled=True, max_workers=2)
         halted = dict(id="w2", state="halted", alive=False, detail="rc=84", halt_reason="account-halt",
