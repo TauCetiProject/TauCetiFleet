@@ -179,6 +179,21 @@ class Attention(unittest.TestCase):
             host.set_worker_policy(dict(worker_env=sized(room)))
             env = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"][0]["env"]
             self.assertEqual(sum(len(k) + len(v) + 2 for k, v in env.items()), 16 * 1024)
+            # `configure` rechecks under the host.json lock: a `workers --env` saved after its early
+            # check, which fits while incidents are off, still refuses turning them on.
+            store.update_host(incidents=False, worker_env={})
+            real_update = store.update_host
+
+            def env_grown_meanwhile(**changes):
+                if "incidents" in changes:
+                    host.set_worker_policy(dict(worker_env=sized(room + 1)))
+                return real_update(**changes)
+
+            with patch.object(host, "update_host", side_effect=env_grown_meanwhile):
+                with self.assertRaisesRegex(store.FleetError, "incident variables Fleet adds to it exceed 16 KB"):
+                    host.configure(dict(incidents=True))
+            self.assertIsNot(store.host_config().get("incidents"), True)
+            self.assertEqual(store.host_config()["worker_env"], sized(room + 1))
 
     def test_list_shows_live_records_oldest_first_with_the_agents_words(self):
         self.on()
