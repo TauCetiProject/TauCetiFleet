@@ -187,6 +187,43 @@ class MacOS(unittest.TestCase):
                 host.install_service()
         self.assertEqual(fleet(macos.OBSERVER), str(self.home / "third/state"))
 
+    def test_a_loaded_worker_manager_refuses_other_directories_until_it_is_unloaded(self):
+        host.install_service()
+        host.start_workers()
+        manager = self.home / "config/launchd/org.tauceti.fleet.workers.plist"
+        agents = self.home / "Library/LaunchAgents"
+        plists = {path: path.read_bytes() for path in (manager, agents / "org.tauceti.fleet.plist",
+                                                        agents / "org.tauceti.fleet.observe.plist")}
+
+        def fleet(label):
+            return self.definitions[label]["EnvironmentVariables"]["TAUCETI_FLEET_STATE"]
+
+        # A drained host's reinstall with only its state directory moved, then enabling workers:
+        # neither may leave the manager polling the old directory's admission.
+        moved = dict(TAUCETI_FLEET_STATE=str(self.home / "moved/state"))
+        refusal = f"TAUCETI_FLEET_STATE={self.home / 'state'}.*launchctl bootout {self.domain}/org.tauceti.fleet.workers"
+        with patch.dict(os.environ, moved):
+            self.calls.clear()
+            with self.assertRaisesRegex(store.FleetError, refusal):
+                host.install_service()
+            with self.assertRaisesRegex(store.FleetError, refusal):
+                host.start_workers()
+            self.assertEqual(self.launchctl("bootout") + self.launchctl("bootstrap") + self.launchctl("kickstart"), [])
+            self.assertEqual({path: path.read_bytes() for path in plists}, plists)
+            self.assertEqual(fleet(macos.WORKERS), str(self.home / "state"))
+        # An ordinary change keeps the running manager.
+        with patch.dict(os.environ, PATH="/opt/homebrew/bin:/usr/bin:/bin"):
+            self.calls.clear()
+            host.install_service(restart=False)
+            host.start_workers()
+            self.assertEqual(self.launchctl("kickstart")[-1], [f"{self.domain}/org.tauceti.fleet.workers"])
+        # Once the operator has unloaded the manager, both follow the new directory.
+        with patch.dict(os.environ, moved):
+            self.command(["launchctl", "bootout", f"{self.domain}/{macos.WORKERS}"])
+            host.install_service()
+            host.start_workers()
+        self.assertEqual((fleet(macos.CONTROLLER), fleet(macos.WORKERS)), (str(self.home / "moved/state"),) * 2)
+
     def test_agents_are_writable_only_by_their_owner_whatever_the_umask(self):
         agents = self.home / "Library/LaunchAgents"
         agents.mkdir(parents=True)

@@ -100,12 +100,41 @@ def start(label, *, restart=False):
         run(["launchctl", "kickstart", f"{domain()}/{label}"])
 
 
+DIRECTORIES = ("TAUCETI_FLEET_CONFIG", "TAUCETI_FLEET_STATE", "TAUCETI_FLEET_DATA")
+
+
 def service_environment():
     environment = dict(PATH=os.environ.get("PATH", "/usr/bin:/bin"))
-    for name in ("TAUCETI_FLEET_CONFIG", "TAUCETI_FLEET_STATE", "TAUCETI_FLEET_DATA"):
+    for name in DIRECTORIES:
         if name in os.environ:
             environment[name] = os.environ[name]
     return environment
+
+
+def require_manager_directories(environment):
+    """Refuse Fleet directories other than those the loaded worker manager runs with.
+
+    launchd keeps the manager's loaded definition until bootout, and start_workers keeps the
+    manager loaded, since reloading it ends its rounds; its workers would go on following the
+    old state directory while the controller publishes to the new one. A manager loaded from
+    another install's plist is replaced by start() and needs no check.
+    """
+    path = loaded_from(WORKERS)
+    if path is None or path and os.path.realpath(path) != os.path.realpath(agent(WORKERS)):
+        return
+    try:
+        loaded = plistlib.loads(agent(WORKERS).read_bytes()).get("EnvironmentVariables", {})
+    except FileNotFoundError:
+        return
+    except (OSError, plistlib.InvalidFileException) as exc:
+        raise FleetError(f"Cannot read {agent(WORKERS)}: {type(exc).__name__}") from None
+    for name in DIRECTORIES:
+        if loaded.get(name) != environment.get(name):
+            raise FleetError(
+                f"The worker manager is loaded with {name}={loaded.get(name) or '(unset)'}, and launchd keeps that "
+                f"until it is unloaded. Drain the host, wait until no worker round is running, run `launchctl bootout "
+                f"{domain()}/{WORKERS}` on it, then repeat"
+            )
 
 
 def launcher():
@@ -114,6 +143,7 @@ def launcher():
 
 def install_service(*, restart=True):
     environment = service_environment()
+    require_manager_directories(environment)
     write_agent(CONTROLLER, [launcher(), "host-daemon"], environment,
                 RunAtLoad=True, KeepAlive=dict(SuccessfulExit=False), ThrottleInterval=5)
     observer = write_agent(OBSERVER, [launcher(), "collect-status"], environment,
@@ -134,7 +164,9 @@ def start_workers():
     # launchd keeps the definition it loaded until bootout, which would stop
     # the running manager, so the agent names the launcher that follows the
     # installed release rather than this controller's release.
-    write_agent(WORKERS, [launcher(), "run-workers"], service_environment(),
+    environment = service_environment()
+    require_manager_directories(environment)
+    write_agent(WORKERS, [launcher(), "run-workers"], environment,
                 RunAtLoad=True, KeepAlive=dict(SuccessfulExit=False), ExitTimeOut=30)
     start(WORKERS)
 

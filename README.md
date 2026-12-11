@@ -146,6 +146,12 @@ tauceti-fleet enable mac-studio --workers
   new round starts while available memory is below the reserve. `status` shows
   the count and its reason and has no worker memory section.
 - **Sandbox.** Rounds run on the host, the worker's default `host` sandbox.
+- **Moving Fleet's directories.** launchd keeps the worker manager's loaded
+  definition, which names the `TAUCETI_FLEET_*` directories, until it is
+  unloaded, and Fleet keeps it loaded so that rounds survive `drain` and
+  `update`. While it is loaded, `add` and the controller refuse other
+  directories: drain the host, wait for its rounds to end, run `launchctl
+  bootout gui/$(id -u)/org.tauceti.fleet.workers` on it, then repeat `add`.
 - **PATH.** The agents inherit the PATH of the SSH session that installed them.
   That non-interactive PATH (zsh reads `~/.zshenv`) must provide Python 3.11+,
   `uv`, and the worker tools `doctor` lists.
