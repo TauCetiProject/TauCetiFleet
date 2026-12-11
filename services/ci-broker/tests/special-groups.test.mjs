@@ -87,9 +87,10 @@ test('nightly requires exactly the nightly caller and its harness job at main, o
     {workflows:nightly,repositories:['TauCetiProject/TauCeti','TauCetiProject/TauCetiTools']},{workflows:nightly,repositories:[]}])
     await assert.rejects(client(NIGHTLY_GROUP,settings).policy({group:NIGHTLY_GROUP,fresh:true}),PolicyError);
 });
-test('infra admits any workflow of exactly the four infrastructure repositories',async()=>{
+test('infra admits any workflow of exactly the five infrastructure repositories',async()=>{
   const infra=INFRA_REPOSITORIES;
-  assert.equal(infra.length,4);
+  assert.equal(infra.length,5);
+  assert.ok(infra.includes('TauCetiProject/embeddings'));
   assert.deepEqual(groupFor(['infra']),INFRA_GROUP);
   assert.ok(runnerKinds(['infra']));
   for (const kinds of [['pr','infra'],['infra','pr-status']]) assert.ok(!runnerKinds(kinds));
