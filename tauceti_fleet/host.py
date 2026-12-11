@@ -218,7 +218,13 @@ def configure(payload):
             os.fsync(stream.fileno())
         os.replace(temporary, path)
         updates[key] = str(path)
-    value = update_host(validate=capacity.staging_slots, **updates)
+    def validate(config):
+        # The checks above read an unlocked snapshot; a concurrent `workers --env` may have changed
+        # worker_env since. Recheck under the host.json lock.
+        capacity.staging_slots(config)
+        definition_env(config)
+
+    value = update_host(validate=validate, **updates)
     if not value["ci_allowed"]:
         value = update_host(ci_enabled=False)
     if value["workers_enabled"]:
@@ -522,14 +528,17 @@ def worker_fields(config, shared_attempts=True):
 
 
 def claude_source_pinned(fields):
-    """Slots that have run with a Claude credential directory other than the one `fields` names.
+    """Slots that have run with a Claude credential directory other than the one `fields` names,
+    or, for a subscription without transferred credentials, with one at all.
 
     The worker seeds a slot's isolated config from the directory it first runs with and keeps
-    that source for the slot id, so a slot that has run never reads a newly named one.
+    that source for the slot id, so a slot that has run never reads a newly named one, nor
+    returns to the host's own login when the definitions stop naming one. API-billed workers
+    authenticate with their key instead.
     """
     source = fields.get("env", {}).get("CLAUDE_CONFIG_DIR")
     prior = config_dir() / "workers.toml"
-    if not source or not prior.exists():
+    if not (source or fields.get("claude_billing") == "subscription") or not prior.exists():
         return []
     import tomllib
 
@@ -1139,6 +1148,7 @@ def set_worker_policy(payload):
         # the counts since. Recheck under the host.json lock, against this command's own changes.
         config = {**config, **changes}
         _preferences_within_maintenance(config)
+        definition_env(config)
         if forgejo_checked and config.get("forgejo_workers", 0) > config["max_workers"]:
             raise FleetError("Forgejo worker count exceeds the worker maximum; lower --forgejo-workers with --max")
         if tending_checked:
