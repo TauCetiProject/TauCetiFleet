@@ -532,6 +532,40 @@ def worker_fields(config, shared_attempts=True):
     return fields
 
 
+def claude_sources_path():
+    return state_dir() / "claude-sources.json"
+
+
+def has_run(wid):
+    return (state_dir() / "workers" / f"{wid}.json").exists()
+
+
+def claude_sources():
+    """The Claude credential directory (None for the host's own) each slot last ran, or will first run,
+    with: its definition's when it last rendered, except that an API-billed render of a slot that has
+    run keeps the earlier one, since the slot keeps the source it was seeded from. A slot the record
+    does not name yet (written before it existed) falls back to the current definitions."""
+    import tomllib
+
+    try:
+        specs = tomllib.loads((config_dir() / "workers.toml").read_text(encoding="utf-8")).get("workers", [])
+    except FileNotFoundError:
+        specs = []
+    known = {w["id"]: (w.get("env") or {}).get("CLAUDE_CONFIG_DIR") for w in specs}
+    known.update(read(claude_sources_path(), {}))
+    return known
+
+
+def record_claude_sources(fields, ids):
+    """Called with the definitions about to be written, before workers.toml changes."""
+    sources = claude_sources()
+    source = fields.get("env", {}).get("CLAUDE_CONFIG_DIR")
+    for wid in ids:
+        if fields.get("claude_billing") == "subscription" or not has_run(wid):
+            sources[wid] = source
+    atomic(claude_sources_path(), sources)
+
+
 def claude_source_pinned(fields):
     """Slots that have run with a Claude credential directory other than the one `fields` names,
     or, for a subscription without transferred credentials, with one at all.
@@ -539,18 +573,12 @@ def claude_source_pinned(fields):
     The worker seeds a slot's isolated config from the directory it first runs with and keeps
     that source for the slot id, so a slot that has run never reads a newly named one, nor
     returns to the host's own login when the definitions stop naming one. API-billed workers
-    authenticate with their key instead.
+    authenticate with their key instead, and keep the source a subscription seeded.
     """
     source = fields.get("env", {}).get("CLAUDE_CONFIG_DIR")
-    prior = config_dir() / "workers.toml"
-    if not (source or fields.get("claude_billing") == "subscription") or not prior.exists():
+    if not (source or fields.get("claude_billing") == "subscription"):
         return []
-    import tomllib
-
-    return [
-        w["id"] for w in tomllib.loads(prior.read_text(encoding="utf-8")).get("workers", [])
-        if (w.get("env") or {}).get("CLAUDE_CONFIG_DIR") != source and (state_dir() / "workers" / f"{w['id']}.json").exists()
-    ]
+    return [wid for wid, known in claude_sources().items() if known != source and has_run(wid)]
 
 
 def workers_swap_bytes(config):
@@ -705,6 +733,7 @@ def _worker_config(config):
                 lines.append(key + " = [" + ", ".join(toml_value(v) for v in value) + "]")
             elif value is not None:
                 lines.append(key + " = " + (str(value).lower() if isinstance(value, bool) else toml_value(value)))
+    record_claude_sources(fields, ids)
     path = config_dir() / "workers.toml"
     temporary = path.with_suffix(".tmp")
     temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")

@@ -117,8 +117,21 @@ class ClaudeCredentials(unittest.TestCase):
             self.add(claude_token_file=None, claude_usage_credentials_file=None)
         self.assertNotIn(second, str(refused.exception))
         self.assertTrue(store.host_config().get("claude_token_file"))
-        # An API-billed worker authenticates with its key, whatever its slot ran with.
+        # An API-billed worker authenticates with its key, whatever its slot ran with, and keeps that source:
+        # rendered and run under API billing, the slot still refuses a subscription without the keys.
         self.add(claude_billing=None, claude_token_file=None, claude_usage_credentials_file=None)
+        self.workers()
+        with self.assertRaisesRegex(store.FleetError, f"Worker slots {first} have run") as refused:
+            self.add(claude_token_file=None, claude_usage_credentials_file=None)
+        self.assertNotIn(second, str(refused.exception))
+        self.add()
+        # A slot that has not run yet under an API render first runs with the host's own login.
+        self.add(claude_billing=None, claude_token_file=None, claude_usage_credentials_file=None)
+        self.workers()
+        (ran.parent / f"{second}.json").write_text(json.dumps(dict(id=second)))
+        with self.assertRaisesRegex(store.FleetError, f"Worker slots {second} have run"):
+            self.add()
+        (ran.parent / f"{second}.json").unlink()
         self.add()
         ran.unlink()
         self.add(claude_token_file=None, claude_usage_credentials_file=None)
