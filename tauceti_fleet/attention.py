@@ -298,11 +298,15 @@ def incident_recover(config):
     if not enabled(config):
         return
     acked = incidents_dir() / "acked"
+    # A host with no incident yet has no directory, nor one to lock. A copy listed here may belong to a
+    # sweep still running, which removes its own; each is read again under the lock.
+    try:
+        staged = sorted(p for p in acked.iterdir() if p.name.startswith(".") and p.name.endswith(".json.overtaken"))
+    except FileNotFoundError:
+        return
+    if not staged:
+        return
     with records_lock():
-        try:
-            staged = sorted(p for p in acked.iterdir() if p.name.startswith(".") and p.name.endswith(".json.overtaken"))
-        except FileNotFoundError:
-            return
         for marked in staged:
             name = marked.name[1:-len(".overtaken")]
             try:
