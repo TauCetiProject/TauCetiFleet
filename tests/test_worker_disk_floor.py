@@ -102,6 +102,33 @@ class Shortfall(unittest.TestCase):
         self.assertIn(f"at {shared},", self.shortfall({str(shared): 3}))
         self.assertIn("github-shared/repositories", self.shortfall({str(shared / "repositories"): 3}))
 
+    def test_parts_of_the_data_root_moved_to_another_filesystem_are_checked_there(self):
+        # Worker's per-part migration: each part renamed into the new root, a link left at the old name.
+        data = self.store.parent / "data"
+        root, moved = data / "worker-data/root", self.store.parent / "other"
+        root.mkdir(parents=True)
+        for part in ("state", "checkouts", "logs", "host-repositories"):
+            (moved / part).mkdir(parents=True)
+            (root / part).symlink_to(moved / part)
+        probed = []
+        usage = free_space({str(moved / "state"): 3})
+
+        def counted(path):
+            probed.append(os.path.realpath(path))
+            return usage(path)
+
+        with patch.dict(os.environ, TAUCETI_FLEET_DATA=str(data)), patch.object(host.shutil, "disk_usage", counted), \
+                patch.object(Path, "is_dir", lambda path: os.path.isdir(path)):
+            reason = host.worker_disk_shortfall(self.config)
+        self.assertEqual(reason, f"3.0 GiB free at {root / 'state'}, under the 20 GiB worker disk floor")
+        # One probe per filesystem, however many stores share it.
+        self.assertEqual(len(probed), len(set(probed)))
+        self.config["worker_env"]["TAUCETI_SHARED_MATHLIB_ROOT"] = str(self.store)
+        probed.clear()
+        with patch.dict(os.environ, TAUCETI_FLEET_DATA=str(data)), patch.object(host.shutil, "disk_usage", counted):
+            host.worker_disk_shortfall(self.config)
+        self.assertEqual(probed.count(str(self.store)), 1)
+
     def test_workers_with_state_under_the_user_data_root_are_checked_there(self):
         fleet = self.store.parent / "data"
         home = self.store.parent / "home"

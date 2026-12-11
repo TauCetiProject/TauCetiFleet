@@ -1439,8 +1439,16 @@ def worker_store_paths(config):
     data = user if (user / "state").is_dir() and not (fleet / "state").exists() else fleet
     shared = placed("TAUCETI_GITHUB_SHARED_DIR",
                     Path(env.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "tauceti/github-shared")
+    root = placed("TAUCETI_LEGACY_DATA_ROOT", data)
+    # Worker's migration moves each part of a root (state, checkouts, logs, ...) on its own, leaving a
+    # link at the old name, so a part can sit on another filesystem than its root.
+    try:
+        parts = sorted(part for part in root.iterdir() if part.is_dir())
+    except OSError:
+        parts = []
     return [
-        placed("TAUCETI_LEGACY_DATA_ROOT", data),
+        root,
+        *parts,
         placed("TAUCETI_BUILD_CACHE_ROOT", login / ".cache/tauceti/builds"),
         placed("TAUCETI_SHARED_MATHLIB_ROOT", login / ".cache/tauceti/mathlib-builds"),
         placed("TAUCETI_SHARED_REPOSITORIES_DIR", shared / "repositories"),
@@ -1461,7 +1469,9 @@ def worker_disk_shortfall(config):
         target = Path(os.path.realpath(path))
         for present in (target, *target.parents):
             try:
-                free.setdefault(present.stat().st_dev, (shutil.disk_usage(present).free, path))
+                device = present.stat().st_dev
+                if device not in free:
+                    free[device] = (shutil.disk_usage(present).free, path)
             except (FileNotFoundError, NotADirectoryError):
                 continue
             except OSError:

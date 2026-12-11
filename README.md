@@ -707,7 +707,8 @@ less than 20 GiB free: the home directory, Fleet's state and data, and the worke
 cache, Mathlib pool, repository snapshots and GitHub gateway cache, each where the worker's
 environment places it (`TAUCETI_LEGACY_DATA_ROOT`, `TAUCETI_BUILD_CACHE_ROOT`,
 `TAUCETI_SHARED_MATHLIB_ROOT`, `TAUCETI_SHARED_REPOSITORIES_DIR`) or at its default. A store
-not yet created counts as the filesystem it will be created on. Rounds already running finish, and admission
+not yet created counts as the filesystem it will be created on, and each directory directly under
+the data root counts too, since a part moved elsewhere leaves a link there. Rounds already running finish, and admission
 returns on the first pass that finds the space back. Set the floor with
 `worker_disk_floor_gib` in `host.json` (0 turns the check off); `status` shows the
 filesystem and its free space as the admission reason.
