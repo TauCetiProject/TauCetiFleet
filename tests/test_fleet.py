@@ -844,16 +844,20 @@ class Isolated(unittest.TestCase):
     FORGEJO_HALT = dict(halt_reason="forgejo:invalid-credentials",
                         failure_reason="Forgejo https://git.example.org rejected the credential for user 3 (HTTP 401)")
 
-    def write_workers(self, forgejo=(), **states):
+    def write_workers(self, forgejo=(), unreported=(), **states):
         # A halt without `forgejo` uses the unqualified reason of a worker release before Forgejo checks.
+        # A halted runner reports its record and configuration unless it is in `unreported`.
+        definitions = store.config_dir() / "workers.toml"
         for name, state in states.items():
             row = dict(id=name, state=state, alive=state != "halted", detail="authoring", halt_reason=None)
             if state == "halted":
                 row.update(halt_reason="account-halt", failure_reason="GitHub reports the account suspended", detail="rc=84")
                 if name in forgejo:
                     row.update(self.FORGEJO_HALT)
+                if name not in unreported:
+                    row.update(halt_file=str(self.root / "data/state" / name / "halt.json"),
+                               workers_config=str(definitions.resolve()))
             store.atomic(store.state_dir() / "workers" / f"{name}.json", row)
-        definitions = store.config_dir() / "workers.toml"
         definitions.parent.mkdir(parents=True, exist_ok=True)
         definitions.write_text("version = 1\n" + "".join(f'\n[[workers]]\nid = "{w}"\n' for w in ("w1", "w2", "w3")))
 
@@ -1023,6 +1027,43 @@ class Isolated(unittest.TestCase):
             ["/runtime/old/bin/tauceti", "workers", "--config", config, "clear-halt", "w1"],
             ["/runtime/old/bin/tauceti", "workers", "--config", config, "restart", "w1"],
         ])
+
+    def test_clear_halt_without_the_managers_environment_clears_only_records_the_runner_reported(self):
+        # `workers clear-halt` falls back to `work --clear-halt` in its caller's environment for a
+        # runner that reported no record, or reported it under another configuration; this
+        # process's data root is not the manager's.
+        self.write_workers(w1="halted", w2="halted", w3="halted", unreported=("w2",))
+        w3 = store.state_dir() / "workers/w3.json"
+        store.atomic(w3, dict(store.read(w3), workers_config=str(self.root / "other/workers.toml")))
+        store.atomic(store.state_dir() / "worker-manager.json", dict(binary="/runtime/old/bin/tauceti"))
+        config = str(store.config_dir() / "workers.toml")
+        calls = []
+
+        def fake(args, **kwargs):
+            calls.append([str(a) for a in args])
+            return subprocess.CompletedProcess(args, 0)
+
+        with (
+            patch.dict(os.environ, TAUCETI_LEGACY_DATA_ROOT="/fleet/legacy"),
+            patch.object(host, "run", side_effect=fake),
+        ):
+            for process in (None, (["/runtime/old/bin/tauceti", "workers"], None)):
+                for worker, refused in ((None, "w2, w3"), ("w2", "w2"), ("w3", "w3")):
+                    del calls[:]
+                    with patch.object(host, "manager_process", return_value=process):
+                        with self.assertRaisesRegex(store.FleetError, f"Cannot read the running manager's environment.*for {refused}$"):
+                            host.rpc(dict(action="clear-halt", worker=worker))
+                    self.assertEqual(calls[1:], [["/runtime/old/bin/tauceti", "workers", "clear-halt", "--help"]])
+                del calls[:]
+                with patch.object(host, "manager_process", return_value=process):
+                    self.assertEqual(host.rpc(dict(action="clear-halt", worker="w1"))["cleared"], ["w1"])
+                self.assertEqual(calls[2:], [["/runtime/old/bin/tauceti", "workers", "--config", config, command, "w1"]
+                                             for command in ("clear-halt", "restart")])
+            # With the manager's environment the worker's own clear runs in it, reported record or not.
+            del calls[:]
+            with patch.object(host, "manager_process", return_value=(["/runtime/old/bin/tauceti", "workers"], {})):
+                self.assertEqual(host.rpc(dict(action="clear-halt", worker="w2"))["cleared"], ["w2"])
+            self.assertIn(["/runtime/old/bin/tauceti", "workers", "--config", config, "clear-halt", "w2"], calls)
 
     def test_clear_halt_without_a_record_uses_the_runtime_the_manager_process_runs(self):
         # The manager started before Fleet recorded its runtime, and a live update has since moved

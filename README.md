@@ -564,8 +564,10 @@ workers restart ID` on the host, with the worker runtime the running manager was
 started from and, where its process shows it, that manager's environment in place
 of Fleet's own; it requires that manager to be running. The fallback adds the
 worker definition's `env`, so a data root set in `worker_env`, or only in the
-manager's environment, names the same `halt.json` the worker reads; it refuses
-when the manager's environment cannot be read. A restarted worker gets its
+manager's environment, names the same `halt.json` the worker reads. When the
+manager's environment cannot be read, `clear-halt` refuses unless every worker
+it clears uses the worker's own clear and its runner reported the `halt.json` it
+stopped on, which that clear removes whatever its environment. A restarted worker gets its
 GitHub token from the manager, which reads `github_token_file` when it starts, so
 after that file is replaced `clear-halt` refuses for a GitHub halt until
 `systemctl --user restart tauceti-fleet-workers.service` has run on the host. That
@@ -1407,7 +1409,8 @@ Once a minute the host controller moves the records whose pull request has
 merged into `incidents/acked/`, each with an `overtaken` field giving the time
 and `merged`; a record a person acknowledged has no such field. A record the
 controller cannot both move and mark is left live, with any earlier archive as
-it was, for the next pass. A record dropped because its pull request closed or
+it was, for the next pass; one a stopped controller left moved but unmarked is
+marked by the next pass. A record dropped because its pull request closed or
 moved to a new head stays live, since the pull request can come back to that
 head, and `--lookup` asks about it again.
 The controller makes no forge request for this: a record judged from a
