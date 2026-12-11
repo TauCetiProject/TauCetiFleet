@@ -1199,6 +1199,59 @@ class Attention(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in earlier.parent.iterdir()), [earlier.name, earlier.name + ".1"])
         self.assertFalse(attention.notes_path(live.name).exists())
 
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    def test_a_controller_stopped_between_the_moves_has_its_sweep_finished_by_the_next_pass(self):
+        config = self.on()
+        at = attention.epoch("2026-01-15T09:30:00Z")
+        acked = attention.incidents_dir() / "acked"
+        move = attention.archive
+
+        def stopped(when):
+            # A controller process that dies (no cleanup, no `finally`) right before or after the record moves.
+            def archive(name):
+                if when == "before":
+                    os._exit(77)
+                move(name)
+                os._exit(77)
+
+            pid = os.fork()
+            if pid == 0:
+                with patch.object(attention, "archive", archive):
+                    attention.prepare(config)
+                os._exit(1)
+            self.assertEqual(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]), 77)
+
+        for when, later in (("after", False), ("after", True), ("before", False)):
+            with self.subTest(stopped=when, worker_writes_again=later):
+                shutil.rmtree(attention.incidents_dir(), ignore_errors=True)
+                live = self.record("declined", "fix", 1, summary="old")
+                earlier = self.record("declined", "fix", 1, acked=True, summary="earlier")
+                texts = (live.read_text(), earlier.read_text())
+                self.observe(1, "MERGED", "a" * 40, at + 60)
+                store.atomic(attention.notes_path(live.name), dict(version=1, prs={}))
+                stopped(when)
+                marked = acked / f".{live.name}.overtaken"
+                self.assertTrue(marked.exists())
+                if when == "after":
+                    self.assertFalse(live.exists())
+                    self.assertEqual(earlier.read_text(), texts[0])
+                    self.assertEqual(self.listed()["items"], [])
+                if later:
+                    self.record("declined", "fix", 1, head="b" * 40, at="2026-01-15T09:32:00Z", summary="new")
+                attention.prepare(config)
+                self.assertFalse(marked.exists())
+                swept = json.loads(earlier.read_text())
+                self.assertEqual(dict(swept, overtaken=None), dict(json.loads(texts[0]), overtaken=None))
+                self.assertEqual(swept["overtaken"]["by"], "merged")
+                self.assertEqual(earlier.with_name(earlier.name + ".1").read_text(), texts[1])
+                self.assertEqual(sorted(p.name for p in acked.iterdir()), [earlier.name, earlier.name + ".1"])
+                if later:
+                    self.assertEqual(json.loads(live.read_text())["summary"], "new")
+                    self.assertEqual([i["id"] for i in self.listed()["items"]], ["1"])
+                else:
+                    self.assertFalse(live.exists())
+                    self.assertFalse(attention.notes_path(live.name).exists())
+
     def test_a_closed_record_stays_live_through_the_sweep_and_is_listed_when_it_reopens(self):
         config = self.on()
         self.record("declined", "fix", 7, summary="no")

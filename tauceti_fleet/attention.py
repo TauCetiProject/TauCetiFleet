@@ -292,6 +292,38 @@ def incident_sweep(config, items):
             sweep_one(item)
 
 
+def incident_recover(config):
+    """Finish the sweeps a stopped controller left between moving a record into `acked/` and publishing
+    its marked copy there, before the live scan: once the record has moved, no pass would see it again."""
+    if not enabled(config):
+        return
+    acked = incidents_dir() / "acked"
+    with records_lock():
+        try:
+            staged = sorted(p for p in acked.iterdir() if p.name.startswith(".") and p.name.endswith(".json.overtaken"))
+        except FileNotFoundError:
+            return
+        for marked in staged:
+            name = marked.name[1:-len(".overtaken")]
+            try:
+                copy = json.loads(marked.read_bytes())
+                try:
+                    moved = json.loads((acked / name).read_bytes())
+                except (FileNotFoundError, ValueError):
+                    moved = None
+                # Only the record this copy was made from is published; a stop before the move leaves an
+                # earlier archive (or a later acknowledgement) at that name, and the live record for the next pass.
+                if isinstance(copy, dict) and "overtaken" in copy and moved == {k: v for k, v in copy.items() if k != "overtaken"}:
+                    os.replace(marked, acked / name)
+                    notes_path(name).unlink(missing_ok=True)
+                else:
+                    marked.unlink()
+            except ValueError:
+                marked.unlink(missing_ok=True)
+            except OSError:
+                continue  # the next pass tries again
+
+
 def sweep_one(item):
     """Move one merged record into `acked/` marked as overtaken, or leave it live for the next pass.
     The marked copy is written beside the archive before the record moves, so after the move only renames
@@ -502,7 +534,8 @@ def merge_notes(record, values):
 # follow the host. A source whose items only clear by themselves has no `ack`.
 SOURCES = {
     "halt": dict(items=halt_items),
-    "incident": dict(items=incident_items, ack=incident_ack, lookup=incident_lookup, sweep=incident_sweep),
+    "incident": dict(items=incident_items, ack=incident_ack, lookup=incident_lookup, sweep=incident_sweep,
+                     recover=incident_recover),
 }
 
 
@@ -563,6 +596,8 @@ def prepare(config):
     """
     try:
         for source in SOURCES.values():
+            if source.get("recover"):
+                source["recover"](config)
             if source.get("sweep"):
                 source["sweep"](config, [i for i in source["items"](config) if i.get("cleared")])
         value = summarize(listing(config))
