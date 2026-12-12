@@ -258,6 +258,67 @@ class Capacity(unittest.TestCase):
         self.assertEqual([c.args[1]["slot"] for c in retire.call_args_list], [1])
         self.assertEqual([c.args[0]["ci_kinds"] for c in start.call_args_list], [["queue-control"]])
 
+    def _reserved_staging_host(self, **changes):
+        config = capacity.settings(store.host_config(), ci="staging", maximum=2, vcpus=16, memory_gib=32)
+        store.update_host(**dict(config, ci_enabled=True, workers_enabled=True, ci_staging_slots=1,
+                                 ci_protected_slots={"1": {"kind": "queue-control", "runner_group_id": 6}}, **changes))
+        store.atomic(store.data_dir() / "images/prepared.json", {"sha256": "a" * 64})
+        # A busy guest in the reserved slot and a staging guest left in a slot above it.
+        for slot in (0, 2):
+            store.atomic(vm.slot_file({"ci_slot": slot}, "vm.json"),
+                         dict(slot=slot, unit=f"vm-{slot}", directory=str(self.root / str(slot)), runner_id=100 + slot,
+                              started_at=0, phase="ready", busy=True, run_id=7 + slot, ci_kinds=["staging"]))
+
+    def _enable(self, kinds=("pr", "staging", "queue-control"), **arguments):
+        with patch.object(host, "doctor", return_value=dict(readiness=dict(ci="ready", workers="ready"))), patch.object(github, "capacity_policy", return_value=dict(kinds=list(kinds), groups={"queue-control": 6})), patch.object(host, "write_slices"), patch.object(host, "resources", return_value={}), patch.object(host, "worker_config"), patch.object(vm, "start", return_value={}) as start, patch.object(vm, "retire") as retire, patch.object(host, "install_service"), patch.object(host.native_runner, "prepare_for_ci", return_value=None):
+            result = host.enable(**arguments)
+        start.assert_not_called()
+        retire.assert_not_called()
+        return result
+
+    def test_adding_pr_to_a_reserved_staging_host_is_live_and_keeps_the_reservation(self):
+        self._reserved_staging_host()
+        before = {slot: store.read(vm.slot_file({"ci_slot": slot}, "vm.json")) for slot in (0, 2)}
+        result = self._enable(ci="both", maximum=4)
+        self.assertEqual(result["ci_kinds"], ["pr", "staging"])
+        saved = store.host_config()
+        self.assertTrue(saved["ci_enabled"])
+        self.assertTrue(saved["workers_enabled"])
+        self.assertEqual((capacity.jobs(saved), capacity.staging_slots(saved)), (4, 1))
+        self.assertEqual([capacity.for_slot(saved, i)["ci_kinds"] for i in range(4)],
+                         [["staging"], ["queue-control"], ["pr", "staging"], ["pr", "staging"]])
+        self.assertTrue(capacity.for_slot(saved, 0)["ci_staging_reserved"])
+        self.assertEqual([capacity.unused(saved, i) for i in range(4)], [False] * 4)
+        self.assertEqual({slot: store.read(vm.slot_file({"ci_slot": slot}, "vm.json")) for slot in (0, 2)}, before)
+        inventory = [dict(id=100, status="online", busy=True), dict(id=102, status="online", busy=True)]
+        with patch.object(host, "ci_service_state", return_value=(True, "healthy")), patch.object(vm, "retire") as retire, patch.object(vm, "start", return_value={}) as start:
+            for slot in (0, 2):
+                self.assertTrue(host.CISlot(slot).step(saved, inventory=inventory, refresh=True, cooling=False)["busy"])
+            host.CISlot(3).step(saved, inventory=inventory, refresh=True, cooling=False)
+        retire.assert_not_called()
+        self.assertEqual([c.args[0]["ci_kinds"] for c in start.call_args_list], [["pr", "staging"]])
+
+    def test_adding_pr_to_a_staging_host_still_needs_a_drain_unless_only_widening_a_reservation(self):
+        self._reserved_staging_host()
+        for arguments in (dict(ci="both", memory_gib=64), dict(ci="both", disk_gib=64)):
+            with self.assertRaisesRegex(store.FleetError, "Drain"):
+                host.enable(**arguments)
+        with self.assertRaisesRegex(store.FleetError, "require staging"):
+            host.enable(ci="pr")
+        store.update_host(ci_protected_slots={})
+        with self.assertRaisesRegex(store.FleetError, "Drain"):
+            host.enable(ci="both", maximum=1)
+        store.update_host(ci_staging_slots=0)
+        with self.assertRaisesRegex(store.FleetError, "Drain"):
+            host.enable(ci="both", maximum=4)
+
+    def test_adding_pr_live_needs_the_broker_to_allow_pr_and_changes_nothing_otherwise(self):
+        self._reserved_staging_host()
+        before = store.host_config()
+        with self.assertRaisesRegex(store.FleetError, "enrollment policy"):
+            self._enable(kinds=("staging", "queue-control"), ci="both", maximum=4)
+        self.assertEqual(store.host_config(), before)
+
     def test_ci_is_prepared_and_enabled_live_on_a_host_running_workers(self):
         store.update_host(workers_enabled=True, ci_broker_url=broker.DEFAULT_URL, runner_group_id=3)
         store.atomic(store.data_dir() / "images/prepared.json", {"sha256": "a" * 64})

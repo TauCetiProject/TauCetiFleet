@@ -792,9 +792,20 @@ def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None,
             and capacity.staging_slots(config) > 0 and capacity.jobs(proposed) == capacity.jobs(config)
             and all(proposed.get(k) == config.get(k) for k in ("ci_vcpus", "ci_memory_gib", "ci_disk_gib"))
         )
+        # Adding PR to a staging-only host with a staging reservation is the
+        # mirror image, and live for the same reason: the reserved and protected
+        # slots keep their shape, labels and staging CPU weight, and the slots
+        # above the reservation (empty until now) start PR-and-staging guests. A
+        # leftover staging guest in such a slot finishes its one job first.
+        widening = (
+            capacity.kinds(config) == ["staging"] and capacity.kinds(proposed) == ["pr", "staging"]
+            and capacity.staging_slots(config) > 0 and capacity.staging_slots(proposed) == capacity.staging_slots(config)
+            and capacity.jobs(proposed) >= capacity.jobs(config)
+            and all(proposed.get(k) == config.get(k) for k in ("ci_vcpus", "ci_memory_gib", "ci_disk_gib"))
+        )
         # Running workers need no drain: write_slices refuses a CI budget that
         # leaves them too little memory, and no CI guest exists to retire.
-        if changed and not (growing or narrowing) and not ci_role_idle(config):
+        if changed and not (growing or narrowing or widening) and not ci_role_idle(config):
             raise FleetError("Drain this host and wait for every CI slot to retire before changing its CI classes or capacity")
         config = proposed
     result = doctor(config)
