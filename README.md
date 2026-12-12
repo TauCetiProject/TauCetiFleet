@@ -708,7 +708,9 @@ cache, Mathlib pool, repository snapshots and GitHub gateway cache, each where t
 environment places it (`TAUCETI_LEGACY_DATA_ROOT`, `TAUCETI_BUILD_CACHE_ROOT`,
 `TAUCETI_SHARED_MATHLIB_ROOT`, `TAUCETI_SHARED_REPOSITORIES_DIR`) or at its default. A store
 not yet created counts as the filesystem it will be created on, and each directory directly under
-the data root counts too, since a part moved elsewhere leaves a link there. Rounds already running finish, and admission
+the data root counts too, since a part moved elsewhere leaves a link there. A data root the
+controller cannot locate (an `XDG_DATA_HOME` under an unknown account's `~`, say) holds new
+rounds back the same way, without stopping the controller or CI. Rounds already running finish, and admission
 returns on the first pass that finds the space back. Set the floor with
 `worker_disk_floor_gib` in `host.json` (0 turns the check off); `status` shows the
 filesystem and its free space as the admission reason.

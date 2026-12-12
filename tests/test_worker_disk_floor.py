@@ -164,6 +164,29 @@ class ControllerPass(unittest.TestCase):
         self.assertIn("under the 20 GiB worker disk floor", full["admission"]["reason"])
         self.assertEqual(after["admission"]["workers"], ["w1", "w2"])
 
+    def test_an_unresolvable_per_user_root_pauses_only_workers_that_would_use_it(self):
+        legacy = Path(self.enterContext(passes.tempfile.TemporaryDirectory())) / "legacy"
+        legacy.mkdir()
+        closed = legacy.parent / "closed"
+        closed.mkdir()
+        closed.chmod(0)
+        self.addCleanup(closed.chmod, 0o700)
+        unknown = "~missing_fleet_account_91/cache"
+        with patch.object(host.shutil, "disk_usage", lambda path: Usage(0, 0, 500 * GIB)):
+            # The worker takes an explicit root first, so the per-user one is never looked at.
+            for xdg in (unknown, str(closed / "xdg")):
+                with self.subTest(xdg=xdg):
+                    store.update_host(worker_env=dict(TAUCETI_LEGACY_DATA_ROOT=str(legacy), XDG_DATA_HOME=xdg))
+                    [done] = self.run_passes([passes.RUNNERS])
+                    self.assertEqual(done["admission"]["workers"], ["w1", "w2"])
+                    self.assertIsNone(done["status"]["error"])
+            # Without one the workers cannot place their data, and wait; the controller stays up.
+            store.update_host(worker_env=dict(XDG_DATA_HOME=unknown))
+            [done] = self.run_passes([passes.RUNNERS])
+            self.assertEqual(done["admission"]["workers"], [])
+            self.assertIn("cannot tell where the workers keep their data", done["admission"]["reason"])
+            self.assertIsNone(done["status"]["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

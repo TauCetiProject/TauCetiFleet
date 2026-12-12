@@ -1427,19 +1427,21 @@ def worker_store_paths(config):
             return default
         return login / value[2:] if value.startswith("~/") else Path(value)
 
-    xdg = Path(env.get("XDG_DATA_HOME") or "").expanduser()
-    if xdg.is_absolute():
-        user = xdg / "tauceti"
-    elif sys.platform == "darwin":
-        user = login / "Library/Application Support/tauceti/data"
-    else:
-        user = login / ".local/share/tauceti"
-    fleet = data_dir() / "worker-data/root"
-    # A worker that already has state under its user data root keeps it there until Fleet's root has some.
-    data = user if (user / "state").is_dir() and not (fleet / "state").exists() else fleet
+    # The worker takes an explicit root first and looks no further (paths.py: legacy_data_root).
+    root = placed("TAUCETI_LEGACY_DATA_ROOT", None)
+    if root is None:
+        xdg = Path(env.get("XDG_DATA_HOME") or "").expanduser()
+        if xdg.is_absolute():
+            user = xdg / "tauceti"
+        elif sys.platform == "darwin":
+            user = login / "Library/Application Support/tauceti/data"
+        else:
+            user = login / ".local/share/tauceti"
+        fleet = data_dir() / "worker-data/root"
+        # A worker that already has state under its user data root keeps it there until Fleet's root has some.
+        root = user if (user / "state").is_dir() and not (fleet / "state").exists() else fleet
     shared = placed("TAUCETI_GITHUB_SHARED_DIR",
                     Path(env.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "tauceti/github-shared")
-    root = placed("TAUCETI_LEGACY_DATA_ROOT", data)
     # Worker's migration moves each part of a root (state, checkouts, logs, ...) on its own, leaving a
     # link at the old name, so a part can sit on another filesystem than its root.
     try:
@@ -1462,8 +1464,14 @@ def worker_disk_shortfall(config):
     floor = worker_disk_floor(config)
     if not floor:
         return None
+    try:
+        stores = worker_store_paths(config)
+    except (OSError, RuntimeError) as exc:
+        # An XDG_DATA_HOME naming an unknown account's ~, or an unreadable candidate root: the workers
+        # cannot place their data either. Only worker admission waits; the controller and CI carry on.
+        return f"cannot tell where the workers keep their data: {exc}"
     free = {}
-    for path in (Path.home(), state_dir(), data_dir(), *worker_store_paths(config)):
+    for path in (Path.home(), state_dir(), data_dir(), *stores):
         # A store nothing has created yet will be written on its nearest existing ancestor's filesystem,
         # and a link to one is created at the link's target.
         target = Path(os.path.realpath(path))
