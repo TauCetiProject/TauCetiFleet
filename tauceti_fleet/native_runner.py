@@ -22,7 +22,12 @@ from .store import FleetError, atomic, data_dir, host_config, locked, read, stat
 
 IMAGE_REVISION = 2
 DISK_START_GIB = 48
-MEMORY_GIB = 54
+# Whole-job RAM limit (systemd MemoryMax), not a reservation: admission and the
+# Lean gate never set this much aside. A cold Mathlib-bump build at full Lake
+# parallelism peaked at 91.6 GiB, so 96 GiB lets it finish. Every job unit sits
+# in tauceti-fleet-ci.slice, whose own MemoryMax is the host's CI ceiling, so on
+# a smaller host that ceiling is the effective limit.
+MEMORY_GIB = 96
 # A native guest's threads count against the host's CI slice. One PR build's
 # cache restore has peaked at 6,666 tasks; the per-guest limit keeps one runaway
 # guest from starving the others' thread creation.
