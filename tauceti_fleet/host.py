@@ -12,6 +12,7 @@ from pathlib import Path
 
 from . import (
     activity,
+    attention,
     capacity,
     ci,
     ci_overview,
@@ -148,6 +149,8 @@ def configure(payload):
         "claude_billing",
         "sandbox",
         "pace",
+        "incidents",
+        "hold_declined",
         "runner_group_id",
         "github_state_url",
         "ci_broker_url",
@@ -171,7 +174,9 @@ def configure(payload):
         raise FleetError("credentials must be a JSON object")
     current = host_config()
     capacity.staging_slots(dict(current, **updates))
+    attention.validate(updates)
     worker_fields(dict(current, **updates))
+    definition_env(dict(current, **updates))
     # Worker definition settings apply between rounds, like `workers`; the rest need a drain.
     live = {"max_open_prs", "author_model", "author_effort", "github_state_url"}
     if ci_role_idle(current):
@@ -201,7 +206,13 @@ def configure(payload):
             os.fsync(stream.fileno())
         os.replace(temporary, path)
         updates[key] = str(path)
-    value = update_host(validate=capacity.staging_slots, **updates)
+    def validate(config):
+        # The checks above read an unlocked snapshot; a concurrent `workers --env` may have changed
+        # worker_env since. Recheck under the host.json lock.
+        capacity.staging_slots(config)
+        definition_env(config)
+
+    value = update_host(validate=validate, **updates)
     if not value["ci_allowed"]:
         value = update_host(ci_enabled=False)
     if value["workers_enabled"]:
@@ -598,6 +609,18 @@ def shared_attempts_ready(prior):
         return False
 
 
+def definition_env(config, shared_attempts=True):
+    """The env table of each worker definition: worker_env with the variables Fleet adds to it."""
+    env = dict(config.get("worker_env") or {})
+    if shared_attempts and SHARED_ATTEMPTS_ENV not in env:
+        env[SHARED_ATTEMPTS_ENV] = str(state_dir() / "worker-attempts")
+    env.update(attention.worker_env(config))
+    # The worker refuses to load a definition whose env table is larger than this.
+    if sum(len(k) + len(v) + 2 for k, v in env.items()) > 16 * 1024:
+        raise FleetError("worker_env and the incident variables Fleet adds to it exceed 16 KB; shorten worker_env")
+    return env
+
+
 # TauCetiWorker's unrestricted stages, without roadmap authoring: `progress` stays, since its globally
 # paced TauCetiRoadmap reports are not new mathematics. The overlap stages are left out:
 # overlap-fix opens repair PRs, and either one keeps a round off the worker's both-forge discovery.
@@ -615,11 +638,10 @@ def _worker_config(config):
     # An install's workers act as one account, so they share one repair attempt budget per PR. It
     # lives in each definition, not the manager's environment, so the changed spec replaces workers
     # that outlive a manager restart. worker_env overrides it; an empty value turns sharing off.
-    env = dict(config.get("worker_env") or {})
-    if SHARED_ATTEMPTS_ENV not in env and shared_attempts_ready(prior):
-        attempts = state_dir() / "worker-attempts"
-        attempts.mkdir(parents=True, exist_ok=True, mode=0o700)
-        env[SHARED_ATTEMPTS_ENV] = str(attempts)
+    shared = SHARED_ATTEMPTS_ENV not in (config.get("worker_env") or {}) and shared_attempts_ready(prior)
+    env = definition_env(config, shared)
+    if shared:
+        Path(env[SHARED_ATTEMPTS_ENV]).mkdir(parents=True, exist_ok=True, mode=0o700)
     if env:
         fields["env"] = dict(sorted(env.items()))
     lines = ["version = 1"]
@@ -1118,6 +1140,7 @@ def set_worker_policy(payload):
         # the counts since. Recheck under the host.json lock, against this command's own changes.
         config = {**config, **changes}
         _preferences_within_maintenance(config)
+        definition_env(config)
         if forgejo_checked and config.get("forgejo_workers", 0) > config["max_workers"]:
             raise FleetError("Forgejo worker count exceeds the worker maximum; lower --forgejo-workers with --max")
         if tending_checked:
@@ -1791,6 +1814,7 @@ def daemon():
         ids = []
         applied_targets = None
         last_results = 0
+        last_attention = 0
         memory_paused = False
         export = StatusExport()
         drives = drive_io.DriveIO()
@@ -1808,6 +1832,9 @@ def daemon():
                 if time.time() - last_results >= 60:
                     collect_ci_results(config)
                     last_results = time.time()
+                if attention.enabled(config) and time.time() - last_attention >= 60:
+                    attention.prepare(config)
+                    last_attention = time.time()
                 if time.time() - last_tree >= 60:
                     last_tree = time.time()
                     try:
@@ -2061,6 +2088,7 @@ def status_report(config):
         status=read(state_dir() / "status.json", {}),
         activity=activity.cached(config["machine_id"]),
         ci_overview=ci_overview.cached(config),
+        **({"attention": attention.prepared()} if attention.enabled(config) else {}),
     )
 
 
@@ -2184,6 +2212,8 @@ def rpc(payload):
                       memory_budget_gib=payload.get("memory_budget_gib"))
     if action == "focus":
         return focus.configure(payload)
+    if action == "attention":
+        return attention.host_action(payload)
     if action == "targets":
         return targets.configure(payload, worker_statuses())
     if action == "workers":
