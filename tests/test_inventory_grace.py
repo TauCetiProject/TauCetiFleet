@@ -32,7 +32,7 @@ class BrokerOutage(unittest.TestCase):
         self.outstanding = True
         self.fail_admission = False
 
-    def run_passes(self, outcomes, *, step=30, between=None):
+    def run_passes(self, outcomes, *, step=30, between=None, memory=None):
         """Run one controller pass per runner list outcome, `step` seconds apart.
 
         An outcome is a runner list or an exception the fetch raises. `between(index)` runs before
@@ -85,7 +85,7 @@ class BrokerOutage(unittest.TestCase):
                 worker_config=Mock(return_value=[f"w{n}" for n in range(1, 7)]),
                 start_workers=Mock(),
                 worker_statuses=Mock(return_value=[]),
-                worker_memory=Mock(return_value=None),
+                worker_memory=Mock(return_value=memory),
                 worker_headroom=headroom,
                 event=lambda kind, **fields: events.append((kind, fields)),
                 atomic=publish,
@@ -275,6 +275,68 @@ class BrokerOutage(unittest.TestCase):
                              host.INVENTORY_GRACE_SECONDS)
         self.assertEqual(host.InventoryGrace.seconds({}), host.INVENTORY_GRACE_SECONDS)
         self.assertEqual(host.InventoryGrace.seconds(dict(ci_inventory_grace_seconds=0)), 0)
+
+
+class BusyCIWorkerCap(unittest.TestCase):
+    """While CI is busy, admission resumes at the reserve but admits at most ci_busy_max_workers."""
+
+    setUp = BrokerOutage.setUp
+    run_passes = BrokerOutage.run_passes
+
+    def run_with_pressure(self, outcomes, busy, **kwargs):
+        calls = []
+
+        def pressure(memory, caps, **options):
+            calls.append(options)
+            return []
+
+        with (
+            patch.dict(GUEST, busy=busy),
+            patch.object(host, "memory_pressure", side_effect=pressure),
+            patch.object(host, "refresh_worker_memory"),
+            patch.object(host, "task_observation", return_value={}),
+        ):
+            passes = self.run_passes(outcomes, memory=dict(tasks={}), **kwargs)
+        return passes, calls
+
+    def test_busy_ci_caps_admission_and_drops_the_resume_margin(self):
+        store.update_host(max_workers=6, ci_busy_max_workers=4)
+        passes, calls = self.run_with_pressure([RUNNERS, RUNNERS], busy=True)
+        for record in passes:
+            self.assertTrue(record["ci_busy"])
+            self.assertEqual(record["admission"]["workers"], ["w1", "w2", "w3", "w4"])
+            self.assertEqual(record["admission"]["reason"], "CI busy: at most 4 of 6 workers allowed")
+        self.assertEqual([call["margin"] for call in calls], [False, False])
+
+    def test_idle_ci_keeps_the_margin_and_the_full_ceiling(self):
+        store.update_host(max_workers=6, ci_busy_max_workers=4)
+        passes, calls = self.run_with_pressure([RUNNERS, RUNNERS], busy=False)
+        for record in passes:
+            self.assertFalse(record["ci_busy"])
+            self.assertEqual(len(record["admission"]["workers"]), 6)
+        self.assertEqual([call["margin"] for call in calls], [True, True])
+
+    def test_without_a_cap_busy_ci_keeps_the_margin_and_the_full_ceiling(self):
+        for setting in ({}, dict(ci_busy_max_workers=None)):
+            store.update_host(max_workers=6, **setting)
+            passes, calls = self.run_with_pressure([RUNNERS], busy=True)
+            self.assertTrue(passes[0]["ci_busy"])
+            self.assertEqual(len(passes[0]["admission"]["workers"]), 6)
+            self.assertEqual(calls[0]["margin"], True)
+
+    def test_a_memory_ramp_while_ci_is_busy_climbs_to_the_cap(self):
+        store.update_host(max_workers=6, ci_busy_max_workers=3)
+        store.atomic(store.state_dir() / "status.json", dict(worker_admission=dict(state="ramping")))
+        passes, _ = self.run_with_pressure([RUNNERS] * 4, busy=True)
+        self.assertEqual([len(record["admission"]["workers"]) for record in passes], [1, 2, 3, 3])
+        self.assertEqual(passes[3]["status"]["worker_admission"]["state"], "at_ceiling")
+
+    def test_cap_is_unset_by_default_and_when_invalid(self):
+        self.assertIsNone(host.ci_busy_worker_cap({}))
+        for value in (None, -1, True, "30", 2.5):
+            self.assertIsNone(host.ci_busy_worker_cap(dict(ci_busy_max_workers=value)))
+        self.assertEqual(host.ci_busy_worker_cap(dict(ci_busy_max_workers=30)), 30)
+        self.assertEqual(host.ci_busy_worker_cap(dict(ci_busy_max_workers=0)), 0)
 
 
 class StaleSlot(unittest.TestCase):
