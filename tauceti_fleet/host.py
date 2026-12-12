@@ -333,7 +333,7 @@ def refresh_worker_memory(config, caps, memory, *, ci_busy=False):
     memory["high"] = int((cg / "memory.high").read_text())
 
 
-REPAIR_SLICE = "tauceti-repair.slice"
+REPAIR_SLICE = vm.REPAIR_SLICE
 # Task (thread) limits. A QEMU guest costs the host a few dozen threads, but every
 # thread of a native guest's Lake, Lean and leantar counts against the CI slice: one
 # PR build's cache restore peaked at 6,666 tasks on chungus5, and 27 guests sharing
@@ -348,6 +348,22 @@ FLEET_TASKS_MAX = CI_TASKS_MAX + WORKER_TASKS_MAX
 REPAIR_HEADROOM = max(vm.START_MEMORY_BYTES, 2 * lean_pressure.WORST_FILE_RSS_BYTES) + GIB
 
 
+def ceiling_available(cg):
+    """Free memory under the tightest finite memory.max of cg and its ancestors, clean file
+    cache counted as free; None without one."""
+    root = Path("/sys/fs/cgroup")
+    available = None
+    group = cg
+    while group.is_relative_to(root) and group != root:
+        maximum = group / "memory.max"
+        if maximum.exists() and (value := maximum.read_text().strip()) != "max":
+            stats = {k: int(v) for k, v in (line.split() for line in (group / "memory.stat").read_text().splitlines())}
+            free = max(0, int(value) - (int((group / "memory.current").read_text()) - clean_file_bytes(stats)))
+            available = free if available is None else min(available, free)
+        group = group.parent
+    return available
+
+
 def refresh_repair_memory():
     """Give TauCetiWorker's repair slice what the VMs leave under the shared ceiling.
 
@@ -355,13 +371,22 @@ def refresh_repair_memory():
     ceiling, less REPAIR_HEADROOM: far above repair's use while the VMs are quiet,
     and below it while a staging build grows, so the kernel reclaims, swaps and
     slows repair before the VMs reach the ceiling. None where there is no repair slice.
+
+    The free memory is measured under the ceilings alone, not host MemAvailable.
+    Swap on the queue host is zram, whose compressed pool is host RAM outside every
+    cgroup: counting it would lower repair's limit for every page repair swaps out,
+    and on tauchonki2 that drove the limit to its 1 GiB floor and systemd-oomd killed
+    the repair units (10 to 12 Dec 2026). Without a finite ceiling, host
+    MemAvailable is all there is.
     """
     result = run(["systemctl", "--user", "show", REPAIR_SLICE, "-p", "ControlGroup", "--value"], check=False)
     relative = (result.stdout or "").strip() if result.returncode == 0 else ""
     cg = Path("/sys/fs/cgroup") / relative.lstrip("/")
     if not relative or not cg.is_dir():
         return None
-    _, available = lean_pressure.memory(relative)
+    available = ceiling_available(cg)
+    if available is None:
+        _, available = lean_pressure.memory(relative)
     stats = {k: int(v) for k, v in (line.split() for line in (cg / "memory.stat").read_text().splitlines())}
     pinned = max(0, int((cg / "memory.current").read_text()) - clean_file_bytes(stats))
     high = max(GIB, pinned + available - REPAIR_HEADROOM)
