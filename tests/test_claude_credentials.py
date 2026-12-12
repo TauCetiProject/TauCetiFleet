@@ -138,6 +138,48 @@ class ClaudeCredentials(unittest.TestCase):
         self.assertIsNone(store.host_config().get("claude_token_file"))
         self.assertNotIn("CLAUDE_CONFIG_DIR", self.workers()[1][0].get("env", {}))
 
+    def test_a_slot_the_manager_retired_keeps_its_pin_until_its_own_reset(self):
+        store.update_host(max_workers=2)
+        self.add()
+        first, second = (w["id"] for w in self.workers()[1])
+        statuses = store.state_dir() / "workers"
+        statuses.mkdir(parents=True)
+
+        def run(wid):
+            # What a slot's first run leaves: its status file and, in its isolated home, the source marker.
+            (statuses / f"{wid}.json").write_text(json.dumps(dict(id=wid)))
+            marker = store.data_dir() / "worker-data/root/state" / wid / "home/.claude/.tauceti-creds-source"
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_text(str(store.config_dir() / "secrets/claude"))
+            return marker
+
+        def reset(wid, marker):
+            # The README's reset: the copied credential, the marker and the status file.
+            marker.unlink()
+            (statuses / f"{wid}.json").unlink(missing_ok=True)
+
+        markers = {wid: run(wid) for wid in (first, second)}
+        # Drained to one slot: the manager stops the second and removes its status file, not its home.
+        store.update_host(max_workers=1)
+        self.assertEqual([w["id"] for w in self.workers()[1]], [first])
+        (statuses / f"{second}.json").unlink()
+        host_login = dict(claude_token_file=None, claude_usage_credentials_file=None)
+        with self.assertRaisesRegex(store.FleetError, f"Worker slots {first}, {second} have run"):
+            self.add(**host_login)
+        reset(first, markers[first])
+        with self.assertRaisesRegex(store.FleetError, f"Worker slots {second} have run") as refused:
+            self.add(**host_login)
+        self.assertNotIn(first, str(refused.exception))
+        # Regrown under API billing, the retired slot keeps the source it was seeded from.
+        self.add(claude_billing=None, **host_login)
+        store.update_host(max_workers=2)
+        self.assertEqual(len(self.workers()[1]), 2)
+        with self.assertRaisesRegex(store.FleetError, f"Worker slots {second} have run"):
+            self.add(**host_login)
+        reset(second, markers[second])
+        self.add(**host_login)
+        self.assertNotIn("CLAUDE_CONFIG_DIR", self.workers()[1][1].get("env", {}))
+
     def test_repeated_add_keeps_a_login_the_host_has_renewed(self):
         self.add()
         held = store.config_dir() / "secrets/claude-usage/.credentials.json"
