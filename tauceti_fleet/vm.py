@@ -12,6 +12,7 @@ import urllib.request
 from pathlib import Path
 
 from . import ci_tree, github, lean_pressure, lean_runtime
+from .capabilities import clean_file_bytes
 from .process import executable, run
 from .store import FleetError, atomic, data_dir, event, host_config, locked, read, state_dir, try_lock
 
@@ -385,9 +386,49 @@ def require_helper_memory():
                          f"a preparation guest needs {HELPER_START_MEMORY_BYTES // 1024**3} GiB. Retry when running work frees memory")
 
 
+# TauCetiWorker's repair workers. TauCetiFleet's controller sets this slice's memory.high
+# to what the VMs leave under the shared ceiling (host.refresh_repair_memory).
+REPAIR_SLICE = "tauceti-repair.slice"
+
+
+def repair_forced_to_swap():
+    """True while the repair slice's memory.high is below its unreclaimable use.
+
+    The controller then makes the kernel swap repair's memory to free room under the
+    shared ceiling for the VMs. Under that squeeze the repair slice's memory pressure
+    climbs, and systemd-oomd kills a whole repair unit at 80% for 30 s (tauchonki2,
+    10 to 12 Dec 2026). Memory taken from repair is for staging (decision 111), not
+    for the next PR guest. False where there is no repair slice or no finite limit.
+    """
+    result = run(["systemctl", "--user", "show", REPAIR_SLICE, "-p", "ControlGroup", "--value"], check=False)
+    relative = (result.stdout or "").strip() if result.returncode == 0 else ""
+    cg = Path("/sys/fs/cgroup") / relative.lstrip("/")
+    if not relative or not cg.is_dir():
+        return False
+    try:
+        high = (cg / "memory.high").read_text().strip()
+        if high == "max":
+            return False
+        stats = {k: int(v) for k, v in (line.split() for line in (cg / "memory.stat").read_text().splitlines())}
+        pinned = int((cg / "memory.current").read_text()) - clean_file_bytes(stats)
+    except (OSError, ValueError, KeyError):
+        return False
+    return int(high) < pinned
+
+
 def start_memory_ok(config=None):
-    """Unmeasurable memory does not block CI; a measured shortfall defers the start."""
+    """Unmeasurable memory does not block CI; a measured shortfall defers the start.
+
+    PR-only guests also wait while the controller is forcing repair to swap
+    (repair_forced_to_swap); staging, control and other protected guests do not.
+    """
     global _start_memory_deferred
+    kinds = (config or {}).get("ci_kinds") or []
+    if "pr" in kinds and "staging" not in kinds and repair_forced_to_swap():
+        if _start_memory_deferred != "repair":
+            print("CI guest start deferred: the repair slice is being forced to swap", flush=True)
+        _start_memory_deferred = "repair"
+        return False
     available = config["_ci_start_available"] if config and "_ci_start_available" in config else start_memory_available()
     required = STAGING_START_MEMORY_BYTES if (config or {}).get("ci_kinds") == ["staging"] else START_MEMORY_BYTES
     if (config or {}).get("ci_kinds") in (["control"], ["pr-status"]):
@@ -395,7 +436,7 @@ def start_memory_ok(config=None):
     if (config or {}).get("ci_kinds") == ["queue-control"]:
         required = 9 * 1024**3
     deferred = available is not None and available < required
-    if deferred and not _start_memory_deferred:
+    if deferred and _start_memory_deferred is not True:
         reservation = (config or {}).get("_ci_start_boot_reservation", 0)
         detail = f" ({config['_ci_start_measured_available'] / 1024**3:.1f} GiB measured, {reservation / 1024**3:.1f} GiB reserved for control boots)" if reservation else ""
         print(
