@@ -40,6 +40,7 @@ from .store import (
     host_config,
     locked,
     read,
+    recorded_data_dir,
     state_dir,
     update_host,
     change_host,
@@ -130,6 +131,46 @@ def ci_role_idle(config):
     return not config["ci_enabled"] and not vm.outstanding()
 
 
+def data_dir_in_use(config):
+    """Where this installation's processes keep their data now, whatever this call's environment says.
+
+    host.json records it; before it did, the controller unit carried the only explicit setting, and
+    that outranks the default, which such a unit never used.
+    """
+    if config.get("data_dir"):
+        return Path(config["data_dir"]).expanduser()
+    try:
+        unit = (units() / "tauceti-fleet.service").read_text()
+    except OSError:
+        unit = ""
+    for line in unit.splitlines():
+        try:
+            name, _, value = json.loads(line.removeprefix("Environment=")).partition("=")
+        except (ValueError, AttributeError):
+            continue
+        if line.startswith("Environment=") and name == "TAUCETI_FLEET_DATA":
+            return Path(value.replace("%%", "%")).expanduser()
+    return recorded_data_dir()
+
+
+def require_data_dir_kept(config):
+    """Refuse moving an active host to the data directory this process's TAUCETI_FLEET_DATA names."""
+    in_use = data_dir_in_use(config)
+    # Resolved, so another spelling of the directory or a symlink left at its old path is no move.
+    if (config.get("ci_enabled") or config.get("workers_enabled") or vm.outstanding()) and data_dir().resolve() != in_use.resolve():
+        raise FleetError(f"Drain active roles before moving the data directory from {in_use} to {data_dir()}")
+
+
+def preflight_deploy():
+    """Run by the bootstrap from the release it has just unpacked, before it switches `current` and the
+    launcher to that directory: an active host's move is refused there, not after the switch."""
+    if "TAUCETI_FLEET_DATA" not in os.environ:
+        return
+    config = read(config_dir() / "host.json")
+    if config:
+        require_data_dir_kept(config)
+
+
 def configure(payload):
     allowed = {
         "profile",
@@ -181,6 +222,11 @@ def configure(payload):
     if current["ci_enabled"] or current["workers_enabled"] or vm.outstanding():
         if any(current.get(k) != v for k, v in updates.items() if k not in live):
             raise FleetError("Drain active roles before changing host profile or resource configuration")
+    if "TAUCETI_FLEET_DATA" in os.environ:
+        # `add` is the one call an operator makes with the variable set; later callers (the launcher,
+        # units written by the controller, `update`) have no such environment and read this key.
+        require_data_dir_kept(current)
+        updates["data_dir"] = str(data_dir())
     for key, secret in credentials.items():
         if key not in ("anthropic_api_key_file", "github_token_file", "ci_token_file", "github_state_token_file", "ci_broker_token_file"):
             raise FleetError("Unknown credential kind")
