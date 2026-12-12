@@ -1414,6 +1414,17 @@ GitHub-first, review-first and Forgejo-first counts together cannot exceed `--ma
 needs a Worker release and running manager that support `prefer_forge`; workers pick it up between
 rounds.
 
+The worker hard-links build outputs from a shared cache (`TAUCETI_BUILD_CACHE_ROOT`, default
+`~/.cache/tauceti/builds` in the account's passwd home) into checkouts under the worker's data
+root: `worker-data/root` in Fleet's data directory, or `TAUCETI_LEGACY_DATA_ROOT` when set with
+`--env`, or `~/.local/share/tauceti` while only that holds worker state. The pool, that root's
+`checkouts` and `state` (each where it really is, when it is a symbolic link), and a
+`LAKE_CACHE_DIR` set with `--env` in place of `state`, must be on one filesystem. `doctor` reports `worker-build-cache`
+as blocked, which also refuses `enable --workers`, when they are not or when one cannot be
+inspected; point the cache at the data filesystem with `--env TAUCETI_BUILD_CACHE_ROOT=PATH`.
+`--env TAUCETI_SHARED_ARTIFACTS=0`, or an empty `LAKE_CACHE_DIR`, turns the sharing, and with it the requirement, off; a `bubble`
+profile's rounds prepare no host cache, so the check does not apply to them.
+
 Set an environment variable for every worker with `tauceti-fleet workers HOST --env NAME=VALUE`,
 and remove one with `--unset-env NAME`; both repeat. The host stores them as `worker_env` and
 writes them into each generated worker definition's `env` table, so they survive the controller
