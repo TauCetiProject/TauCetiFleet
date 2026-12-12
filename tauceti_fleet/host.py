@@ -561,8 +561,19 @@ def claude_sources_path():
     return state_dir() / "claude-sources.json"
 
 
-def has_run(wid):
-    return (state_dir() / "workers" / f"{wid}.json").exists()
+def has_run(wid, env):
+    """Whether the slot has run: its status file, or, once the manager has retired the slot and removed
+    that file, the source marker its isolated home keeps until a reset removes it. `env` is the
+    definitions' env table, which places the worker's data root."""
+    if (state_dir() / "workers" / f"{wid}.json").exists():
+        return True
+    # TauCetiWorker agents.py: _worker_iso_home and isolate_home, for a Fleet-staged slot on Linux.
+    try:
+        root = Path(env["TAUCETI_LEGACY_DATA_ROOT"]).expanduser() if env.get("TAUCETI_LEGACY_DATA_ROOT") \
+            else data_dir() / "worker-data/root"
+        return (root / "state" / wid / "home/.claude/.tauceti-creds-source").exists()
+    except (OSError, RuntimeError):
+        return False
 
 
 def claude_sources():
@@ -586,7 +597,7 @@ def record_claude_sources(fields, ids):
     sources = claude_sources()
     source = fields.get("env", {}).get("CLAUDE_CONFIG_DIR")
     for wid in ids:
-        if fields.get("claude_billing") == "subscription" or not has_run(wid):
+        if fields.get("claude_billing") == "subscription" or not has_run(wid, fields.get("env", {})):
             sources[wid] = source
     atomic(claude_sources_path(), sources)
 
@@ -603,7 +614,7 @@ def claude_source_pinned(fields):
     source = fields.get("env", {}).get("CLAUDE_CONFIG_DIR")
     if not (source or fields.get("claude_billing") == "subscription"):
         return []
-    return [wid for wid, known in claude_sources().items() if known != source and has_run(wid)]
+    return [wid for wid, known in claude_sources().items() if known != source and has_run(wid, fields.get("env", {}))]
 
 
 def workers_swap_bytes(config):
