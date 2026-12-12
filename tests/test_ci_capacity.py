@@ -298,6 +298,23 @@ class Capacity(unittest.TestCase):
         retire.assert_not_called()
         self.assertEqual([c.args[0]["ci_kinds"] for c in start.call_args_list], [["pr", "staging"]])
 
+    def test_adding_pr_to_a_staging_host_whose_slots_are_all_protected_is_live(self):
+        config = capacity.settings(store.host_config(), ci="staging", maximum=1, vcpus=16, memory_gib=32)
+        store.update_host(**dict(config, ci_enabled=True, workers_enabled=True,
+                                 ci_protected_slots={"0": {"kind": "nightly", "runner_group_id": 8}}))
+        store.atomic(store.data_dir() / "images/prepared.json", {"sha256": "a" * 64})
+        with patch.object(host, "doctor", return_value=dict(readiness=dict(ci="ready", workers="ready"))), patch.object(github, "capacity_policy", return_value=dict(kinds=["pr", "staging", "nightly"], groups={"nightly": 8})), patch.object(host, "write_slices"), patch.object(host, "resources", return_value={}), patch.object(host, "worker_config"), patch.object(vm, "start", return_value={}) as start, patch.object(vm, "retire") as retire, patch.object(host, "install_service"), patch.object(host.native_runner, "prepare_for_ci", return_value=None):
+            host.enable(ci="both", maximum=3)
+        start.assert_not_called()
+        retire.assert_not_called()
+        saved = store.host_config()
+        self.assertEqual([capacity.for_slot(saved, i)["ci_kinds"] for i in range(3)],
+                         [["nightly"], ["pr", "staging"], ["pr", "staging"]])
+        # With an ordinary staging slot and no reservation, that slot's class would change.
+        store.update_host(ci_kinds=["staging"], ci_max_jobs=2)
+        with self.assertRaisesRegex(store.FleetError, "Drain"):
+            host.enable(ci="both", maximum=3)
+
     def test_adding_pr_to_a_staging_host_still_needs_a_drain_unless_only_widening_a_reservation(self):
         self._reserved_staging_host()
         for arguments in (dict(ci="both", memory_gib=64), dict(ci="both", disk_gib=64)):

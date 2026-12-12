@@ -387,11 +387,12 @@ runs staging in its reserved slots only: they and any `ci_protected_slots` keep 
 guests, while each other slot retires its idle runner and lets a busy one finish its
 job, then stays empty. Nothing is cancelled.
 
-The reverse is live too: `tauceti-fleet enable HOST --ci both --max-jobs N` on a
-staging-only host with a staging reservation adds PR without a drain, provided the
-guest shape is unchanged and N is no lower than the current slot count. The reserved
-and protected slots keep their guests, labels and CPU weight, so staging keeps its
-priority over PR builds. The slots above the reservation start PR-and-staging guests;
+The reverse is live too: `tauceti-fleet enable HOST --ci both --max-jobs N` adds PR
+without a drain to a staging-only host that has a staging reservation, or whose
+current slots are all `ci_protected_slots` (such as a host running only a nightly
+slot), provided the guest shape is unchanged and N is no lower than the current slot
+count. The reserved and protected slots keep their guests, labels and CPU weight, so
+staging keeps its priority over PR builds. The other slots start PR-and-staging guests;
 a staging guest still in one of them finishes its job first. The broker enrollment
 must already allow PR; otherwise the command fails before changing anything.
 
