@@ -17,7 +17,7 @@ const expect=(name,required,optional,repository=null)=>({name,required,allowed:n
 // Our own infrastructure repositories. They take pull requests only from us and
 // our agents, so their group admits any workflow of exactly these repositories;
 // the repository list is the boundary, checked on every registration.
-export const INFRA_REPOSITORIES=['TauCetiCI','TauCetiFleet','TauCetiTools','TauCetiWorker'].map(r=>'TauCetiProject/'+r);
+export const INFRA_REPOSITORIES=['TauCetiCI','TauCetiFleet','TauCetiTools','TauCetiWorker','embeddings'].map(r=>'TauCetiProject/'+r);
 // Expected settings of each runner group the broker registers runners in.
 export const CHECKS={
   3:expect('TauCetiFleet',main(TAUCETI,['pr-build.yml']),
