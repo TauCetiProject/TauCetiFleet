@@ -73,19 +73,29 @@ class Overcommit(unittest.TestCase):
             checks = self.checks(config, free=48 * GIB)
             self.assertEqual(checks["native-pr-isolation"]["status"], "ok")
             self.assertEqual(checks["storage"]["status"], "ok")
-            self.assertIn("capped at 54 GiB", checks["ci-shape"]["evidence"])
+            self.assertIn("capped at 96 GiB", checks["ci-shape"]["evidence"])
             self.assertEqual(self.checks(config, free=47 * GIB)["storage"]["status"], "blocked")
         with patch.object(host.native_runner, "prerequisites", side_effect=store.FleetError("namespaces unavailable")):
             self.assertEqual(self.checks(config)["native-pr-isolation"]["status"], "blocked")
 
     def test_native_caps_fitting_explicit_budget_do_not_reserve_that_budget(self):
-        config = dict(self.config, ci_kinds=["pr"], ci_max_jobs=2, ci_memory_budget_gib=110)
-        # Two 54 GiB caps fit the 110 GiB ceiling; the host currently has 30 GiB
-        # available. Starting a job needs startup headroom, not 110 GiB free.
+        config = dict(self.config, ci_kinds=["pr"], ci_max_jobs=1, ci_memory_budget_gib=110)
+        # One 96 GiB cap fits the 110 GiB ceiling; the host currently has 30 GiB
+        # available. Starting a job needs startup headroom, not 96 or 110 GiB free.
         with patch.object(host.native_runner, "prerequisites", return_value=None):
             checks = self.checks(config)
         self.assertEqual(checks["ci-shape"]["status"], "ok")
         self.assertNotIn("ci-memory-overcommit", checks)
+        self.assertEqual(checks["available-memory-headroom"]["status"], "ok")
+
+    def test_native_caps_overcommitting_the_budget_only_warn(self):
+        config = dict(self.config, ci_kinds=["pr"], ci_max_jobs=15)
+        # Fifteen 96 GiB limits share a 111.5 GiB ceiling: a warning, never a
+        # reservation, so startup headroom is unchanged.
+        with patch.object(host.native_runner, "prerequisites", return_value=None):
+            checks = self.checks(config)
+        self.assertEqual(checks["ci-shape"]["status"], "ok")
+        self.assertEqual(checks["ci-memory-overcommit"]["status"], "warning")
         self.assertEqual(checks["available-memory-headroom"]["status"], "ok")
 
     def test_overlay_filesystem_is_independent_of_image_storage(self):
@@ -124,17 +134,32 @@ class Overcommit(unittest.TestCase):
         (cg / "memory.high").write_text(f"{high}\n")
         return cg
 
-    def refresh_repair(self, cg, available):
+    def refresh_repair(self, cg, available, *, ceiling=True):
         shown = subprocess.CompletedProcess([], 0, stdout="/user.slice/tauceti.slice/tauceti-repair.slice\n")
         cgroup_root = self.root / "cgroup"
+        parent = cg.parent
+        if ceiling:
+            # The shared ceiling on tauceti.slice, `available` below it: 112 GiB, of which
+            # repair's own memory and the VMs' are used and 8 GiB is clean cache.
+            current = int((cg / "memory.current").read_text())
+            (parent / "memory.max").write_text(f"{112 * GIB}\n")
+            (parent / "memory.current").write_text(f"{112 * GIB - available + 8 * GIB}\n")
+            (parent / "memory.stat").write_text(f"anon {current}\nfile {8 * GIB}\nshmem 0\nfile_dirty 0\nfile_writeback 0\n")
+        else:
+            for name in ("memory.max", "memory.current", "memory.stat"):
+                (parent / name).unlink(missing_ok=True)
         real = Path
         with (
             patch.object(host, "run", return_value=shown),
-            patch.object(host.lean_pressure, "memory", return_value=(112 * GIB, available)) as memory,
+            # Host MemAvailable is lower: zram holds repair's swapped memory outside every cgroup.
+            patch.object(host.lean_pressure, "memory", return_value=(112 * GIB, max(0, available - 15 * GIB))) as memory,
             patch.object(host, "Path", side_effect=lambda p, *a: cgroup_root if p == "/sys/fs/cgroup" else real(p, *a)),
         ):
             value = host.refresh_repair_memory()
-        memory.assert_called_once_with("/user.slice/tauceti.slice/tauceti-repair.slice")
+        if ceiling:
+            memory.assert_not_called()
+        else:
+            memory.assert_called_once_with("/user.slice/tauceti.slice/tauceti-repair.slice")
         return value, int((cg / "memory.high").read_text())
 
     def test_repair_takes_what_the_vms_leave_under_the_shared_ceiling(self):
@@ -143,6 +168,7 @@ class Overcommit(unittest.TestCase):
         value, high = self.refresh_repair(cg, 60 * GIB)
         self.assertEqual(high, 20 * GIB + 60 * GIB - host.REPAIR_HEADROOM)
         self.assertEqual(value["pinned"], 20 * GIB)
+        self.assertEqual(value["available"], 60 * GIB)
         # A growing staging build leaves less: the limit falls below repair's own use.
         _, high = self.refresh_repair(cg, 5 * GIB)
         self.assertEqual(high, 20 * GIB + 5 * GIB - host.REPAIR_HEADROOM)
@@ -153,6 +179,48 @@ class Overcommit(unittest.TestCase):
         (cg / "memory.high").write_text(f"{60 * GIB}\n")
         _, high = self.refresh_repair(cg, host.REPAIR_HEADROOM + 40 * GIB + 100 * 1024**2)
         self.assertEqual(high, 60 * GIB)
+
+    def test_repair_limit_ignores_host_memory_that_zram_holds(self):
+        # 25 GiB free under the ceiling, but host MemAvailable 10 GiB because zram holds
+        # repair's swapped pages: the limit follows the ceiling and stays above repair's use.
+        cg = self.repair_slice(current=30 * GIB, file=10 * GIB)
+        _, high = self.refresh_repair(cg, 25 * GIB)
+        self.assertEqual(high, 20 * GIB + 25 * GIB - host.REPAIR_HEADROOM)
+        self.assertGreater(high, 20 * GIB)
+
+    def test_repair_limit_uses_host_memory_without_a_ceiling(self):
+        cg = self.repair_slice(current=30 * GIB, file=10 * GIB)
+        value, high = self.refresh_repair(cg, 60 * GIB, ceiling=False)
+        self.assertEqual(value["available"], 45 * GIB)
+        self.assertEqual(high, 20 * GIB + 45 * GIB - host.REPAIR_HEADROOM)
+
+    def test_pr_guests_wait_while_repair_is_forced_to_swap(self):
+        cg = self.repair_slice(current=30 * GIB, file=10 * GIB, high=15 * GIB)
+        shown = subprocess.CompletedProcess([], 0, stdout="/user.slice/tauceti.slice/tauceti-repair.slice\n")
+        cgroup_root = self.root / "cgroup"
+        real = Path
+
+        def ok(kinds):
+            with (
+                patch.object(vm, "run", return_value=shown),
+                patch.object(vm, "Path", side_effect=lambda p, *a: cgroup_root if p == "/sys/fs/cgroup" else real(p, *a)),
+            ):
+                return vm.start_memory_ok(dict(ci_kinds=kinds, _ci_start_available=100 * GIB))
+
+        # memory.high 15 GiB below repair's 20 GiB of unreclaimable use: PR guests wait.
+        self.assertFalse(ok(["pr"]))
+        # Staging keeps its first claim, and protected guests are not held.
+        self.assertTrue(ok(["staging"]))
+        self.assertTrue(ok(["pr", "staging"]))
+        self.assertTrue(ok(["control"]))
+        # Once the limit is above repair's use (here, file cache only above it), PR starts resume.
+        (cg / "memory.high").write_text(f"{25 * GIB}\n")
+        self.assertTrue(ok(["pr"]))
+        (cg / "memory.high").write_text("max\n")
+        self.assertTrue(ok(["pr"]))
+        # No repair slice on the host: nothing to wait for.
+        with patch.object(vm, "run", return_value=subprocess.CompletedProcess([], 1, stdout="")):
+            self.assertTrue(vm.start_memory_ok(dict(ci_kinds=["pr"], _ci_start_available=100 * GIB)))
 
     def test_live_update_moves_the_ceiling_onto_the_parent_slice(self):
         units = self.root / "units"
