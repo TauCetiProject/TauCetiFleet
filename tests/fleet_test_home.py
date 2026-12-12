@@ -13,6 +13,8 @@ Importing this module, before any test runs:
 - drops every inherited TAUCETI_* variable except the TAUCETI_TEST_* test controls, then points TAUCETI_FLEET_CONFIG, _STATE and _DATA
   inside that home, so a developer's own settings cannot leak in;
 - puts a `systemctl` first on PATH that records its arguments and succeeds without output.
+- reports at least 1 TiB free from `shutil.disk_usage`, so a controller pass under test never pauses
+  its workers for the free space of the machine running the tests.
 
 At exit it fails the run if any unit file under the real home mentions the temporary directory.
 """
@@ -75,6 +77,9 @@ if not _systemctl.exists():
     _systemctl.chmod(0o755)
 if os.environ.get("PATH", "").split(os.pathsep)[0] != str(BIN):
     os.environ["PATH"] = str(BIN) + os.pathsep + os.environ.get("PATH", os.defpath)
+
+_disk_usage = shutil.disk_usage
+shutil.disk_usage = lambda path: (usage := _disk_usage(path))._replace(free=max(usage.free, 1 << 40))
 
 
 def real_unit_files_mentioning_root():

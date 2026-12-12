@@ -702,6 +702,19 @@ responsibility. Orphan retirements appear as `ci_orphan_retired` in local events
 An offline runner that remains registered waits for GitHub's ephemeral-runner
 cleanup; the controller does not infer job completion from lost connectivity.
 
+The controller admits no new worker round while a filesystem its workers write has
+less than 20 GiB free: the home directory, Fleet's state and data, and the workers' data root, build
+cache, Mathlib pool, repository snapshots and GitHub gateway cache, each where the worker's
+environment places it (`TAUCETI_LEGACY_DATA_ROOT`, `TAUCETI_BUILD_CACHE_ROOT`,
+`TAUCETI_SHARED_MATHLIB_ROOT`, `TAUCETI_SHARED_REPOSITORIES_DIR`) or at its default. A store
+not yet created counts as the filesystem it will be created on, and each directory directly under
+the data root counts too, since a part moved elsewhere leaves a link there. A data root the
+controller cannot locate (an `XDG_DATA_HOME` under an unknown account's `~`, say) holds new
+rounds back the same way, without stopping the controller or CI. Rounds already running finish, and admission
+returns on the first pass that finds the space back. Set the floor with
+`worker_disk_floor_gib` in `host.json` (0 turns the check off); `status` shows the
+filesystem and its free space as the admission reason.
+
 When the runner inventory fetch fails (a CI broker 503, for instance), the
 controller keeps AI workers admitted for a grace period, 15 minutes by default,
 set by `ci_inventory_grace_seconds` in `host.json` (0 disables it). During the
