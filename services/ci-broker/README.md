@@ -250,10 +250,10 @@ Runners carry `tauceti-fleet-nightly`; hosts run them in protected slots
 (`ci_protected_slots` kind `nightly`), in a fixed-size VM with its own disk.
 
 The `infra` class runs CI for our own infrastructure repositories (TauCetiCI,
-TauCetiFleet, TauCetiTools and TauCetiWorker) in group 8 (`TauCetiInfra`). Those
-repositories take pull requests only from us and our agents, so the group has no
+TauCetiFleet, TauCetiTools, TauCetiWorker and embeddings) in group 8 (`TauCetiInfra`).
+Those repositories take pull requests only from us and our agents, so the group has no
 workflow restriction; instead the broker requires selected-repository visibility
-with exactly those four repositories, checked like the other special groups.
+with exactly those five repositories, checked like the other special groups.
 Their workflows target the group only for same-repository pull requests and
 pushes, and the repositories require approval before fork pull request workflows
 run. Hosts run infra in protected slots (`ci_protected_slots` kind `infra`) on the
