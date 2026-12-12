@@ -100,9 +100,15 @@ directory on local disk before checkout or cache restoration. This covers Action
 scratch, toolchains, source and build outputs. Reflinks are optional; ordinary
 copies work. Writable job files are never shared with another job.
 
-The systemd unit caps whole-job RAM at 54 GiB, disables job swap and preserves
-normal PR CPU priority. `LimitFSIZE` is unlimited because .NET's RAM-backed
-executable mapper otherwise fails. Unlike a VM's, every thread of a native
+The systemd unit caps whole-job RAM at 96 GiB (`MemoryMax`), disables job swap
+and preserves normal PR CPU priority. The cap is a limit, not a reservation:
+admission and the Lean gate never set it aside. Every job unit sits in
+`tauceti-fleet-ci.slice`, whose own `MemoryMax` is the host's CI ceiling, so
+concurrent jobs share that ceiling and on a smaller host it is the effective
+per-job limit. A cold build after a Mathlib bump peaked at 91.6 GiB at full Lake
+parallelism; the earlier 54 GiB cap killed it on a 96-CPU host. `LimitFSIZE` is
+unlimited because .NET's RAM-backed executable mapper otherwise fails. Unlike
+a VM's, every thread of a native
 job counts against the host's CI slice, so each job may hold 16,384 tasks and
 the slice 262,144; the old shared 16,384 starved Lean and leantar of threads
 once a few cache restores overlapped. The existing ordinary PR startup RAM check
@@ -149,7 +155,7 @@ The existing read-only cgroup-counter view supplies the absolute local OOM guard
 
 `native-runner HOST --json` reports the standard PR backend, image readiness
 and last backend-choice reason. Each instance reports raw `memory_bytes`, `memory_working_bytes` after
-clean-file discount, clean-cache bytes, the 54 GiB cap and disk budget. Progress
+clean-file discount, clean-cache bytes, the RAM cap and disk budget. Progress
 includes storage kind, host free space/inodes, whole-instance allocated disk,
 measurement timestamp/age, scan state/errors and phases. Shared filesystem free
 space is not labelled as a per-job workspace quota.
