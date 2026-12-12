@@ -23,7 +23,7 @@ sudo -n unshare --cgroup --mount sh -euxc '
  mkdir /tmp/cgroup-probe
  mount -t cgroup2 none /tmp/cgroup-probe
  test "$(cat /tmp/cgroup-probe/cgroup.procs | wc -l)" -ge 1
- test ! -e /tmp/cgroup-probe/memory.max || test "$(cat /tmp/cgroup-probe/memory.max)" != 57982058496
+ if test -e /tmp/cgroup-probe/memory.max; then exposed=$(cat /tmp/cgroup-probe/memory.max); test "$exposed" != 103079215104; fi
  umount /tmp/cgroup-probe
 '
 
@@ -62,7 +62,7 @@ while time.monotonic()<deadline:
     time.sleep(.1)
 else:raise RuntimeError('no fresh frame from the normal host pressure service')
 view=Path('/usr/local/share/tauceti/native-memory')
-assert int(view.joinpath('memory.max').read_text())==54*1024**3
+assert int(view.joinpath('memory.max').read_text())==96*1024**3
 print('existing pressure stream and absolute cgroup guard are present')
 PYFRAME
 # Match production's nested cgroup/user namespace and recursive read-only /usr.
@@ -71,4 +71,4 @@ env -i /usr/bin/bwrap --tmpfs / --ro-bind /usr /usr --ro-bind /etc /etc \
  --dev /dev --proc /proc --tmpfs /tmp --remount-ro / \
  --unshare-user --unshare-cgroup --unshare-pid --unshare-ipc --unshare-uts \
  --unshare-net --disable-userns --die-with-parent --new-session -- \
- /usr/bin/python3 -c 'import runpy; g=runpy.run_path("/usr/local/bin/tauceti-lean",run_name="probe"); assert g["memory"]()[0]==54*1024**3; print("offline sandbox sees existing 54 GiB absolute OOM guard")'
+ /usr/bin/python3 -c 'import runpy; g=runpy.run_path("/usr/local/bin/tauceti-lean",run_name="probe"); import pathlib; assert int(pathlib.Path("/usr/local/share/tauceti/native-memory/memory.max").read_text())==96*1024**3; t=int(open("/proc/meminfo").read().split()[1])*1024; assert g["memory"]()[0]==min(t,96*1024**3); print("offline sandbox sees the 96 GiB absolute OOM guard")'

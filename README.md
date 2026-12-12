@@ -353,7 +353,7 @@ it restarts only that controller's main process via its existing systemd restart
 policy. Later updates use SIGHUP and preserve admission leases during re-exec.
 
 The host uses separate user slices: CI CPU weight 1000, the complete worker
-fleet weight 10 (except bubble containers; see `sandbox`). Disk-native PR jobs have a 54 GiB whole-job RAM cap and no
+fleet weight 10 (except bubble containers; see `sandbox`). Disk-native PR jobs have a 96 GiB whole-job RAM cap (bounded by the CI slice ceiling) and no
 reserved workspace RAM. The default VM shape for staging/mixed registrations is
 32 vCPUs / 64 GiB, with 2 GiB additional host overhead per job. `--max-jobs` sets one shared concurrency limit across
 PR and staging jobs; it defaults to one. `--ci pr`, `--ci staging`, or `--ci both`
