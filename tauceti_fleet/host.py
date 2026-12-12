@@ -43,6 +43,7 @@ from .store import (
     state_dir,
     update_host,
     change_host,
+    worker_data_home,
 )
 
 # Resolve once: switching the current symlink must not make an old controller
@@ -678,6 +679,7 @@ def _worker_config(config):
 
 
 WORKER_OOM_SCORE_ADJ = 500
+PROC = Path("/proc")
 
 
 def start_workers():
@@ -697,6 +699,28 @@ def start_workers():
     )
     run(["systemctl", "--user", "daemon-reload"])
     run(["systemctl", "--user", "start", target.name])
+    from . import subscription_usage
+
+    # A manager kept running across a live update never reruns run_workers(), so read
+    # each setting that did not record what it launched with from the manager's own
+    # environment, which also carries unit-level settings and needs no unquoting.
+    names = [name for name in subscription_usage.LAUNCH_RECORDS if not subscription_usage.launch_record(name).exists()]
+    if not names:
+        return
+    manager = run(["systemctl", "--user", "show", "--property=MainPID", "--value", target.name], check=False)
+    pid = manager.stdout.strip() if manager.returncode == 0 and isinstance(manager.stdout, str) else ""
+    if not pid.isdigit() or pid == "0":
+        return
+    try:
+        entries = (PROC / pid / "environ").read_bytes().split(b"\0")
+    except OSError:
+        return
+    found = {}
+    for entry in entries:
+        name, _, value = map(os.fsdecode, entry.partition(b"="))
+        if name in names:
+            found.setdefault(name, value)
+    subscription_usage.record_launch_environment(found, names)
 
 
 def manager_ping():
@@ -728,7 +752,7 @@ def run_workers():
         TAUCETI_FLEET_MACHINE_ID=config["machine_id"],
         TAUCETI_FLEET_EVENTS=str(state_dir() / "worker-events.jsonl"),
         **manager_environment(),
-        TAUCETI_DATA_HOME=str(data_dir() / "worker-data"),
+        TAUCETI_DATA_HOME=str(worker_data_home()),
         TAUCETI_WORKER_SLICE="tauceti-fleet-workers.slice",
         # The manager runs at the user manager's floor (100). Each worker
         # wrapper raises itself before starting rounds, so workers stay the
@@ -747,6 +771,9 @@ def run_workers():
     # Keep the pre-existing per-user budget location even though fleet workers
     # have separate checkout/state/runtime directories.
     os.environ.setdefault("TAUCETI_BUDGET_DIR", str(Path.home() / ".local/state/tauceti/budget"))
+    from . import subscription_usage
+
+    subscription_usage.record_launch_environment()
     binary = executable("tauceti")
     if not binary:
         raise FleetError("Pinned worker runtime is unavailable; run prepare")
@@ -2038,6 +2065,8 @@ def daemon():
 
 
 def status_report(config):
+    from . import subscription_usage
+
     pressure = read(state_dir() / "lean-host-pressure.json", {})
     pressure = dict(pressure, healthy=0 <= time.time() - pressure.get("at", 0) <= 10)
     return dict(
@@ -2061,6 +2090,7 @@ def status_report(config):
         status=read(state_dir() / "status.json", {}),
         activity=activity.cached(config["machine_id"]),
         ci_overview=ci_overview.cached(config),
+        **subscription_usage.status(config),
     )
 
 
