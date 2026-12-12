@@ -1169,6 +1169,39 @@ A worker under a target list takes no roadmap focus. With both set, `focus`,
 `targets` and `status` say that the focus share is not applied; it applies again
 after `targets HOST --clear`.
 
+## Goals
+
+A goal is a target list kept in the roadmap repository as `goals/NAME-items.md`
+(the roadmap repository's `goals/README.md` describes goals, and TauCetiWorker's
+`docs/target-lists.md` how a worker chooses from one). Have every worker on a
+host author from it:
+
+```sh
+tauceti-fleet goal big-server                  # show the goal
+tauceti-fleet goal big-server some-goal        # author from goals/some-goal-items.md
+tauceti-fleet goal big-server --only           # with no eligible item, author nothing
+tauceti-fleet goal big-server --clear          # workers choose areas themselves again
+```
+
+With no eligible item a round authors an ordinary roadmap round in one of the
+goal's areas; `--only` makes it author nothing instead, and `--no-only` undoes
+that. Either may accompany a name. A name is letters, digits, `_` and `-`,
+starting with a letter or digit. A goal and a target list are exclusive: `goal`
+refuses while a list is set and names `targets HOST --clear`, and `targets`
+refuses while a goal is set and names `goal HOST --clear`.
+
+The host saves `goal` and `goal_only` in `host.json`, and the controller writes
+them into every worker definition on its next pass. No drain is needed: the
+worker manager restarts each worker once its round in flight finishes. Each
+round reads the items file from its own roadmap checkout, so Fleet never opens
+it and shows no item counts; `goal HOST` and `status` show the name, whether
+`--only` is set, and the rounds in progress that hold an item. Setting a goal
+needs the installed TauCetiWorker to report `goal` in its Fleet protocol and a
+running manager to advertise `goal` and `graceful_restart` for the same
+`workers.toml`; clearing needs only `graceful_restart`. `doctor` blocks worker
+activation while a goal is set and the installed worker has no goal support.
+As under a target list, workers take no roadmap focus while a goal is set.
+
 ## Weekly schedule
 
 Admit new worker rounds only during chosen parts of the week:

@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import activity, broker, host, pool_activity, remote, targets, worker_view
+from . import activity, broker, goal, host, pool_activity, remote, targets, worker_view
 from .activity_summary import amount
 from .store import FleetError, atomic, config_dir, read
 
@@ -130,6 +130,13 @@ def parser():
     listed.add_argument("--on-host", action="store_true", help="read --file in place on the host instead of transferring it")
     listed.add_argument("--apply", action="store_true", help="compatibility option for --audit; offline audits currently make no automatic corrections")
     listed.add_argument("--json", action="store_true")
+    goals = sub.add_parser("goal", help="have workers author from a goal's items in the roadmap repository")
+    goals.add_argument("host")
+    goals.add_argument("name", nargs="?", help="the goal: goals/NAME-items.md in the roadmap repository")
+    goals.add_argument("--only", action=argparse.BooleanOptionalAction,
+                       help="with no eligible item, author nothing instead of an ordinary round in one of the goal's areas")
+    goals.add_argument("--clear", action="store_true", help="return workers to their own choice of roadmap area")
+    goals.add_argument("--json", action="store_true")
     export = sub.add_parser("status-export", help="keep a world-readable copy of this host's status in a directory")
     export.add_argument("host")
     destination = export.add_mutually_exclusive_group()
@@ -509,6 +516,11 @@ def main(argv=None, *, _status_results=None, _standalone=False):
                 elif args.file is not None:
                     payload["text"] = targets.load(Path(args.file).expanduser(), targets.LIMIT)
                 payload.update({k: True for k in ("clear", "audit", "apply") if getattr(args, k)})
+            if args.command == "goal":
+                if args.clear and (args.name is not None or args.only is not None):
+                    raise FleetError("Give --clear alone")
+                payload.update(dict(clear=True) if args.clear else {})
+                payload.update({k: v for k, v in (("name", args.name), ("only", args.only)) if v is not None})
             if args.command == "status-export":
                 if args.directory is not None:
                     payload["directory"] = args.directory
@@ -596,6 +608,8 @@ def main(argv=None, *, _status_results=None, _standalone=False):
                     print_doctor(value)
                 elif args.command == "targets" and "error" not in value:
                     targets.display(value)
+                elif args.command == "goal" and "error" not in value:
+                    goal.display(value)
                 elif args.command == "status" and "status" in value:
                     status = value["status"]
                     if value.get("offline"):
@@ -734,6 +748,10 @@ def main(argv=None, *, _status_results=None, _standalone=False):
                         if focus.get("percent"):
                             print("  Not applied: workers under a target list take no roadmap focus")
                         print("\n".join(targets.summary_lines(listed)))
+                    if status.get("goal"):
+                        if focus.get("percent"):
+                            print("  Not applied: workers under a goal take no roadmap focus")
+                        print("\n".join(goal.summary_lines(status["goal"])))
                     if status.get("workers"):
                         print()
                     groups = {}
