@@ -145,6 +145,10 @@ def configure(payload):
         "github_account",
         "author_model",
         "author_effort",
+        "agent",
+        "claude_billing",
+        "sandbox",
+        "pace",
         "runner_group_id",
         "github_state_url",
         "ci_broker_url",
@@ -168,6 +172,7 @@ def configure(payload):
         raise FleetError("credentials must be a JSON object")
     current = host_config()
     capacity.staging_slots(dict(current, **updates))
+    worker_fields(dict(current, **updates))
     # Worker definition settings apply between rounds, like `workers`; the rest need a drain.
     live = {"max_open_prs", "author_model", "author_effort", "github_state_url"}
     if ci_role_idle(current):
@@ -306,7 +311,7 @@ def refresh_worker_memory(config, caps, memory, *, ci_busy=False):
     memory["high"] = int((cg / "memory.high").read_text())
 
 
-REPAIR_SLICE = "tauceti-repair.slice"
+REPAIR_SLICE = vm.REPAIR_SLICE
 # Task (thread) limits. A QEMU guest costs the host a few dozen threads, but every
 # thread of a native guest's Lake, Lean and leantar counts against the CI slice: one
 # PR build's cache restore peaked at 6,666 tasks on chungus5, and 27 guests sharing
@@ -321,6 +326,22 @@ FLEET_TASKS_MAX = CI_TASKS_MAX + WORKER_TASKS_MAX
 REPAIR_HEADROOM = max(vm.START_MEMORY_BYTES, 2 * lean_pressure.WORST_FILE_RSS_BYTES) + GIB
 
 
+def ceiling_available(cg):
+    """Free memory under the tightest finite memory.max of cg and its ancestors, clean file
+    cache counted as free; None without one."""
+    root = Path("/sys/fs/cgroup")
+    available = None
+    group = cg
+    while group.is_relative_to(root) and group != root:
+        maximum = group / "memory.max"
+        if maximum.exists() and (value := maximum.read_text().strip()) != "max":
+            stats = {k: int(v) for k, v in (line.split() for line in (group / "memory.stat").read_text().splitlines())}
+            free = max(0, int(value) - (int((group / "memory.current").read_text()) - clean_file_bytes(stats)))
+            available = free if available is None else min(available, free)
+        group = group.parent
+    return available
+
+
 def refresh_repair_memory():
     """Give TauCetiWorker's repair slice what the VMs leave under the shared ceiling.
 
@@ -328,13 +349,22 @@ def refresh_repair_memory():
     ceiling, less REPAIR_HEADROOM: far above repair's use while the VMs are quiet,
     and below it while a staging build grows, so the kernel reclaims, swaps and
     slows repair before the VMs reach the ceiling. None where there is no repair slice.
+
+    The free memory is measured under the ceilings alone, not host MemAvailable.
+    Swap on the queue host is zram, whose compressed pool is host RAM outside every
+    cgroup: counting it would lower repair's limit for every page repair swaps out,
+    and on tauchonki2 that drove the limit to its 1 GiB floor and systemd-oomd killed
+    the repair units (10 to 12 Dec 2026). Without a finite ceiling, host
+    MemAvailable is all there is.
     """
     result = run(["systemctl", "--user", "show", REPAIR_SLICE, "-p", "ControlGroup", "--value"], check=False)
     relative = (result.stdout or "").strip() if result.returncode == 0 else ""
     cg = Path("/sys/fs/cgroup") / relative.lstrip("/")
     if not relative or not cg.is_dir():
         return None
-    _, available = lean_pressure.memory(relative)
+    available = ceiling_available(cg)
+    if available is None:
+        _, available = lean_pressure.memory(relative)
     stats = {k: int(v) for k, v in (line.split() for line in (cg / "memory.stat").read_text().splitlines())}
     pinned = max(0, int((cg / "memory.current").read_text()) - clean_file_bytes(stats))
     high = max(GIB, pinned + available - REPAIR_HEADROOM)
@@ -430,6 +460,73 @@ def write_slices(config, caps):
     return worker
 
 
+WORKER_OWNED_ENV = {"TAUCETI_RUNTIME_STATUS", "TAUCETI_MANAGED", "TAUCETI_LOG_FILE", "TAUCETI_PARENT_PIPE_FD", "TAUCETI_DATA_HOME"}
+# What run_workers() sets besides TAUCETI_FLEET_*, and what locates a worker
+# store Fleet reads from its own environment (activity, the GitHub gateway
+# cache). The worker manager lays a definition's env over its own environment,
+# so these must stay out of env.
+FLEET_OWNED_ENV = {
+    "TAUCETI_WORKER_SLICE", "TAUCETI_WORKERS_STATE_DIR", "TAUCETI_RUNTIME_DIR", "TAUCETI_WORKER_OOM_SCORE_ADJ",
+    "TAUCETI_BUDGET_DIR", "TAUCETI_GITHUB_STATE_URL", "TAUCETI_GITHUB_STATE_TOKEN_FILE", "GH_TOKEN", "GH_CONFIG_DIR", "PATH",
+    "TAUCETI_ACTIVITY_DIR", "TAUCETI_GITHUB_SHARED_DIR", "XDG_STATE_HOME",
+}
+# The worker copies an agent login into a worker id's home once and keeps that
+# source for the id's lifetime; Fleet's slot ids never change, so a different
+# source named here would never reach an existing slot.
+CREDENTIAL_SOURCE_ENV = {"CLAUDE_CONFIG_DIR", "CODEX_HOME", "HOME"}
+
+
+def pace_curve(spec):
+    points = {}
+    for token in spec.split(","):
+        match = re.fullmatch(r"\s*(\d{1,3}(?:\.\d+)?):(\d{1,3}(?:\.\d+)?)\s*", token)
+        at, share = map(float, match.groups()) if match else (101, 0)
+        if at > 100 or points.setdefault(at, share) != share:
+            return False
+    return True
+
+
+def worker_fields(config):
+    """Keys shared by every worker definition; unset profile keys give API-billed Claude workers.
+
+    Rejects what the worker's own parser rejects: one invalid definition stops
+    the manager from loading any of them.
+    """
+    agent = config.get("agent") or "claude"
+    billing = config.get("claude_billing") or "api"
+    pace = config.get("pace")
+    api = billing == "api"
+    if agent not in ("claude", "codex", "auto"):
+        raise FleetError("agent must be claude, codex, or auto")
+    if billing not in ("api", "subscription"):
+        raise FleetError("claude_billing must be api or subscription")
+    if api and (agent != "claude" or pace):
+        raise FleetError("claude_billing api requires agent claude and no pace; select claude_billing subscription")
+    if agent == "auto" and (config.get("author_model") or config.get("author_effort")):
+        raise FleetError("author_model and author_effort require agent claude or codex")
+    if (config.get("sandbox") or "host") not in ("host", "bubble"):
+        raise FleetError("sandbox must be host or bubble")
+    if pace and not (isinstance(pace, str) and pace_curve(pace)):
+        raise FleetError("pace must list time%:budget% points, for example 0:10,50:70,90:90")
+    fields = dict(
+        agent=agent,
+        max_open_prs=config.get("max_open_prs", 128 if config.get("profile") == "ai-for-science" else 8),
+        claude_billing=billing,
+        # The grant ledger admits API sessions only; the worker rejects both keys under a subscription.
+        budget=api or None,
+        github_account=config.get("github_account", "tauceti-ai-for-science"),
+        anthropic_api_key_file=config.get("anthropic_api_key_file") if api else None,
+    )
+    if config.get("self_tested"):
+        fields["self_tested"] = True
+    for key in ("author_model", "author_effort", "github_state_url", "github_state_token_file", "roadmap_targets", "sandbox", "pace"):
+        if config.get(key):
+            fields[key] = config[key]
+    if config.get("worker_env"):
+        fields["env"] = dict(sorted(config["worker_env"].items()))
+    return fields
+
+
 def workers_swap_bytes(config):
     """Swap the workers slice may use: host.json `workers_swap_gib`, 1 GiB by default."""
     value = config.get("workers_swap_gib", 1)
@@ -512,19 +609,7 @@ def _worker_config(config):
     if config.get("roadmap_targets"):
         targets.require_support()
     # Existing worker definitions and the operator's manager are never rewritten.
-    fields = dict(
-        agent="claude",
-        max_open_prs=config.get("max_open_prs", 128 if config.get("profile") == "ai-for-science" else 8),
-        claude_billing="api",
-        budget=True,
-        github_account=config.get("github_account", "tauceti-ai-for-science"),
-        anthropic_api_key_file=config.get("anthropic_api_key_file"),
-    )
-    if config.get("self_tested"):
-        fields["self_tested"] = True
-    for key in ("author_model", "author_effort", "github_state_url", "github_state_token_file", "roadmap_targets"):
-        if config.get(key):
-            fields[key] = config[key]
+    fields = worker_fields(config)
     import tomllib
 
     prior = config_dir() / "workers.toml"
@@ -549,35 +634,35 @@ def _worker_config(config):
         wid = "fleet-" + config["machine_id"][:8] + f"-{n + 1}"
         ids.append(wid)
         lines += ["", "[[workers]]", "id = " + json.dumps(wid)]
-        worker_fields = dict(fields)
+        slot = dict(fields)
         # Not capped by this snapshot's maximum: a stale controller snapshot must not drop the
         # policy from slots it preserves, and set_worker_policy keeps the count within the maximum.
         maintenance = config.get("maintenance_workers", 0)
         if n < maintenance + config.get("both_forge_workers", 0):
-            worker_fields.update(github=True, forgejo=True, new_pr_forge="forgejo")
+            slot.update(github=True, forgejo=True, new_pr_forge="forgejo")
             if n < maintenance:
                 # Maintenance slots tend existing PRs on both forges and never run roadmap rounds; the
                 # lowest numbers keep admission priority, so a lowered ceiling never strands either forge.
-                worker_fields["only"] = list(MAINTENANCE_STAGES)
+                slot["only"] = list(MAINTENANCE_STAGES)
             # The both-forge slots after them run every stage: PR work on either forge first, then
             # roadmap authoring on Forgejo when neither forge has claimable PR work. The preferences
             # below cover the lowest slots of both kinds together.
             if n < config.get("github_first_workers", 0):
                 # The lowest slots walk GitHub's landing tiers before Forgejo's, so GitHub
                 # fixes drain while the other slots take Forgejo's re-reviews first.
-                worker_fields["prefer_forge"] = "github"
+                slot["prefer_forge"] = "github"
             elif n < config.get("github_first_workers", 0) + config.get("review_first_workers", 0):
                 # The next both-forge slots offer re-reviews and first reviews before rebases and
                 # fixes, so approvals keep reaching the queue while long rebases hold the others.
-                worker_fields["review_first"] = True
+                slot["review_first"] = True
             elif n < (config.get("github_first_workers", 0) + config.get("review_first_workers", 0)
                       + config.get("forgejo_first_workers", 0)):
                 # The slots after those walk Forgejo's landing tiers before GitHub's, so Forgejo
                 # work keeps moving while GitHub's per-account posting limit holds GitHub reviews.
-                worker_fields["prefer_forge"] = "forgejo"
+                slot["prefer_forge"] = "forgejo"
         elif config["max_workers"] - config.get("forgejo_workers", 0) <= n < config["max_workers"]:
-            worker_fields.update(github=False, forgejo=True, new_pr_forge="forgejo")
-        for key, value in worker_fields.items():
+            slot.update(github=False, forgejo=True, new_pr_forge="forgejo")
+        for key, value in slot.items():
             if isinstance(value, dict):
                 pairs = ", ".join(f"{toml_value(k)} = {toml_value(v)}" for k, v in value.items())
                 lines.append(key + " = { " + pairs + " }")
@@ -1049,6 +1134,8 @@ def merged_worker_env(current, changes):
             raise FleetError(f"Worker environment variable names are upper-case shell names, not {name!r}")
         if value is None:
             env.pop(name, None)
+        elif name in WORKER_OWNED_ENV | FLEET_OWNED_ENV | CREDENTIAL_SOURCE_ENV or name.startswith("TAUCETI_FLEET_"):
+            raise FleetError(f"{name} is set by the worker or Fleet, or names a login source, and cannot be a worker environment variable")
         elif not isinstance(value, str) or len(value) > 4096 or any(ord(c) < 32 for c in value):
             raise FleetError(f"Worker environment value for {name} must be a single-line string")
         else:
