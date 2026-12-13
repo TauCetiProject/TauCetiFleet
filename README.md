@@ -392,9 +392,15 @@ without a drain to a staging-only host that has a staging reservation, or whose
 current slots are all `ci_protected_slots` (such as a host running only a nightly
 slot), provided the guest shape is unchanged and N is no lower than the current slot
 count. The reserved and protected slots keep their guests, labels and CPU weight, so
-staging keeps its priority over PR builds. The other slots start PR-and-staging guests;
-a staging guest still in one of them finishes its job first. The broker enrollment
-must already allow PR; otherwise the command fails before changing anything.
+staging keeps its priority over PR builds. The other slots start PR guests (disk-native
+PR-only runners on a host with a staging reservation, which can lease the shared build
+tree when `ci-tree HOST --on` is set; PR-and-staging VMs otherwise); a staging guest
+still in one of them finishes its job first. The broker enrollment must already allow
+PR; otherwise the command fails before changing anything. On a host with infra slots,
+keep the slot count (omit `--max-jobs`) so the infra slots stay on top.
+`tauceti-fleet enable HOST --ci staging` undoes this live on a host with a staging
+reservation, even while low available memory would block enabling more CI; a host
+widened only through its protected slots has no reservation, so undoing it needs a drain.
 
 Reserved staging slots used to keep a persistent `warm.qcow2` disk for reusing a
 batch's build tree between attempts. TauCetiTools no longer uses it, so guests get no

@@ -771,6 +771,7 @@ def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None,
     config = host_config()
     if ci and not config["ci_allowed"]:
         raise FleetError("This host was deployed with --no-ci; reconfigure its role first")
+    narrowing = False
     if ci:
         proposed = capacity.settings(config, ci=ci, maximum=maximum, vcpus=vcpus, memory_gib=memory_gib, disk_gib=disk_gib, memory_budget_gib=memory_budget_gib)
         changed = any(proposed.get(k) != config.get(k) for k in ("ci_kinds", "ci_max_jobs", "ci_vcpus", "ci_memory_gib", "ci_disk_gib"))
@@ -806,14 +807,22 @@ def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None,
             and capacity.jobs(proposed) >= capacity.jobs(config)
             and all(proposed.get(k) == config.get(k) for k in ("ci_vcpus", "ci_memory_gib", "ci_disk_gib"))
         )
+        # Infra slots must stay the contiguous tail (capacity.with_infra_slots):
+        # a different count here would leave them below an ordinary slot.
+        if (capacity.jobs(proposed) != capacity.jobs(config) and capacity.infra_slots(config)
+                and capacity.infra_slots(proposed) != list(range(capacity.pr_jobs(proposed), capacity.jobs(proposed)))):
+            raise FleetError("This host has infra slots; change its slot count with infra-slots --pr-slots")
         # Running workers need no drain: write_slices refuses a CI budget that
         # leaves them too little memory, and no CI guest exists to retire.
         if changed and not (growing or narrowing or widening) and not ci_role_idle(config):
             raise FleetError("Drain this host and wait for every CI slot to retire before changing its CI classes or capacity")
+        narrowing = changed and narrowing
         config = proposed
     result = doctor(config)
     for role, requested in (("ci", ci), ("workers", workers)):
-        if requested and result["readiness"][role] == "blocked":
+        # Dropping PR only lowers CI load, so a busy host (low available memory)
+        # must not block the live back-out.
+        if requested and result["readiness"][role] == "blocked" and not (role == "ci" and narrowing):
             reasons = [c["name"] for c in result["checks"] if role in c["roles"] and c["status"] == "blocked"]
             raise FleetError(f"Cannot enable {role}: {', '.join(reasons)}. Run doctor for remedies")
     if ci:
