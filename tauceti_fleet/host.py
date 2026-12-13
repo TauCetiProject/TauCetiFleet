@@ -1,7 +1,6 @@
 """Local user-service controller. All admission and resource decisions are local."""
 
 import json
-import math
 import os
 import re
 import signal
@@ -1431,7 +1430,14 @@ class Scaler:
 ROUND_STATES = frozenset({"running", "verifying"})
 
 
-def admission_order(ids, statuses):
+# A worker's wrapper refreshes heartbeat_at every two seconds; an older row is a dead worker's.
+ADMISSION_HEARTBEAT_SECONDS = 60
+# The Worker's shim holds a refused first launch for at most ten minutes, then exits 75. An older
+# mark belongs to a launch that has given up, whatever a late status write still says.
+LAUNCH_HOLD_SECONDS = 900
+
+
+def admission_order(ids, statuses, previous=(), *, now):
     """Order workers for a reduced allowance so it goes to work already invested in first.
 
     The controller admits the first `target` of these. Admission never signals a running agent,
@@ -1439,24 +1445,35 @@ def admission_order(ids, statuses):
     refused past its hold (ten minutes), it exits 75 and its preparation is lost. In the configured
     order a reduced allowance went to the lowest-numbered workers, so idle ones started new rounds
     while prepared rounds timed out (tauchonki, 14 Dec 2026: 23 fix rounds lost after 26 to 30
-    minutes at "10 of 60 workers allowed"). The allowance stays the same size; it goes first to
-    rounds under way (so they stay admitted for their later launches), then to rounds holding
-    prepared work for capacity, oldest hold first, then to everyone else in configured order.
-    `statuses` is the previous pass's worker status, so with none the order is unchanged.
+    minutes at "10 of 60 workers allowed"). The allowance stays the same size. In order it goes to:
+
+    0. live workers it admitted last pass, so the cohort only grows when the allowance does (the
+       memory ramp keeps pacing new work) and only changes when a worker dies or it shrinks;
+    1. rounds holding prepared work for capacity, oldest hold first;
+    2. other rounds under way, for their later launches;
+    3. everyone else, in configured order.
+
+    `statuses` is the previous pass's worker status and `previous` its published allowance; with
+    no status the order is unchanged.
     """
     position = {worker: index for index, worker in enumerate(ids)}
+    previous = set(previous or ())
     rank = {}
     for status in statuses or ():
         worker = status.get("id")
-        if worker not in position or not status.get("alive"):
+        beat = status.get("heartbeat_at")
+        if (worker not in position or not status.get("alive") or type(beat) not in (int, float)
+                or not now - ADMISSION_HEARTBEAT_SECONDS <= beat <= now + ADMISSION_HEARTBEAT_SECONDS):
             continue
         held = status.get("launch_held_since")
-        if status.get("state") in ROUND_STATES:
+        if worker in previous:
             rank[worker] = (0, 0)
         elif (status.get("state") == "waiting-capacity" and type(held) in (int, float)
-              and math.isfinite(held)):
+              and now - LAUNCH_HOLD_SECONDS <= held <= now):
             rank[worker] = (1, held)
-    return sorted(ids, key=lambda worker: (*rank.get(worker, (2, 0)), position[worker]))
+        elif status.get("state") in ROUND_STATES:
+            rank[worker] = (2, 0)
+    return sorted(ids, key=lambda worker: (*rank.get(worker, (3, 0)), position[worker]))
 
 
 # How long the controller keeps AI workers admitted while the CI runner list is unavailable.
@@ -1834,6 +1851,7 @@ def daemon():
         previous_tasks = None
         # The last pass's worker status: reading it before publication would delay admission.
         statuses = None
+        admitted_before = ()
         heartbeat = AdmissionHeartbeat()
         heartbeat.start()
         while not stopping:
@@ -1976,7 +1994,9 @@ def daemon():
                 if grace.limit(target) < target:
                     target = grace.limit(target)
                     reason = f"CI runner list unavailable; holding admission at {target} workers"
-                admitted_workers = ids[:target] if target >= len(ids) else admission_order(ids, statuses)[:target]
+                admitted_workers = ids[:target]
+                if target < len(ids):
+                    admitted_workers = admission_order(ids, statuses, admitted_before, now=time.time())[:target]
                 roadmap_focus = focus.policy(config, admitted_workers)
                 deadline = grace.deadline(config)
                 published = dict(
@@ -1989,6 +2009,7 @@ def daemon():
                 )
                 with admission_lock():
                     atomic(state_dir() / "admission.json", published)
+                admitted_before = admitted_workers
                 grace.settle(target)
                 heartbeat.publish(published, until=deadline)
                 statuses = worker_statuses()  # Parsed after publication: on a loaded host it is slow.
@@ -2040,6 +2061,7 @@ def daemon():
                 error = None
             except (FleetError, OSError, ValueError, KeyError) as exc:
                 heartbeat.withdraw()
+                admitted_before = ()
                 message = str(exc)
                 if message != error:
                     print("tauceti-fleet: " + message, file=sys.stderr, flush=True)
