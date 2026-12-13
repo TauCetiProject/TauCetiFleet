@@ -1,6 +1,7 @@
 """Local user-service controller. All admission and resource decisions are local."""
 
 import json
+import math
 import os
 import re
 import signal
@@ -1191,6 +1192,7 @@ def worker_statuses():
             status = {k: value.get(k) for k in (
                 "id", "state", "alive", "heartbeat_at", "phase", "target", "detail",
                 "wrapper_pid", "scope_unit", "isolation_error", "restart_count", "agent", "log_file",
+                "launch_held_since",
             )}
             # Workers without focus reporting omit the key; status must not count them as unfocused.
             if "roadmap_focus" in value:
@@ -1422,6 +1424,39 @@ class Scaler:
             if maximum
             else (pause_reason or "configured worker ceiling is zero"),
         )
+
+
+# Worker states that mean a round is under way past its survey: it has prepared a checkout and
+# builds, or its agent is running or being verified.
+ROUND_STATES = frozenset({"running", "verifying"})
+
+
+def admission_order(ids, statuses):
+    """Order workers for a reduced allowance so it goes to work already invested in first.
+
+    The controller admits the first `target` of these. Admission never signals a running agent,
+    but a round that has prepared its checkout and builds asks again before its first inference;
+    refused past its hold (ten minutes), it exits 75 and its preparation is lost. In the configured
+    order a reduced allowance went to the lowest-numbered workers, so idle ones started new rounds
+    while prepared rounds timed out (tauchonki, 14 Dec 2026: 23 fix rounds lost after 26 to 30
+    minutes at "10 of 60 workers allowed"). The allowance stays the same size; it goes first to
+    rounds under way (so they stay admitted for their later launches), then to rounds holding
+    prepared work for capacity, oldest hold first, then to everyone else in configured order.
+    `statuses` is the previous pass's worker status, so with none the order is unchanged.
+    """
+    position = {worker: index for index, worker in enumerate(ids)}
+    rank = {}
+    for status in statuses or ():
+        worker = status.get("id")
+        if worker not in position or not status.get("alive"):
+            continue
+        held = status.get("launch_held_since")
+        if status.get("state") in ROUND_STATES:
+            rank[worker] = (0, 0)
+        elif (status.get("state") == "waiting-capacity" and type(held) in (int, float)
+              and math.isfinite(held)):
+            rank[worker] = (1, held)
+    return sorted(ids, key=lambda worker: (*rank.get(worker, (2, 0)), position[worker]))
 
 
 # How long the controller keeps AI workers admitted while the CI runner list is unavailable.
@@ -1797,6 +1832,8 @@ def daemon():
         last_tree = 0
         tree_state = None
         previous_tasks = None
+        # The last pass's worker status: reading it before publication would delay admission.
+        statuses = None
         heartbeat = AdmissionHeartbeat()
         heartbeat.start()
         while not stopping:
@@ -1939,13 +1976,14 @@ def daemon():
                 if grace.limit(target) < target:
                     target = grace.limit(target)
                     reason = f"CI runner list unavailable; holding admission at {target} workers"
-                roadmap_focus = focus.policy(config, ids[:target])
+                admitted_workers = ids[:target] if target >= len(ids) else admission_order(ids, statuses)[:target]
+                roadmap_focus = focus.policy(config, admitted_workers)
                 deadline = grace.deadline(config)
                 published = dict(
                     version=1,
                     # A decision held on a stale runner list never outlives the grace.
                     expires_at=min(time.time() + ADMISSION_TTL, deadline or float("inf")),
-                    workers=ids[:target],
+                    workers=admitted_workers,
                     reason=reason,
                     roadmap_focus=roadmap_focus,
                 )
