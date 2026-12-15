@@ -219,7 +219,9 @@ manager has retired loses its status file but keeps its isolated home, so it
 counts as having run while that home holds `.tauceti-creds-source`. To move them, keep the workers role stopped and, for each named slot,
 delete `.credentials.json` and `.tauceti-creds-source` from its isolated Claude
 config directory (`state/<slot>/home/.claude` under the worker's data root,
-`worker-data/root` in Fleet's data directory by default) and its status file
+which the refusal names: `TAUCETI_LEGACY_DATA_ROOT` when `worker_env` sets it,
+else Worker's per-user root `~/.local/share/tauceti` while that holds state and
+`worker-data/root` in Fleet's data directory holds none, else the latter) and its status file
 `workers/<slot>.json` in Fleet's state directory; then repeat `add`. The slot
 copies the stored token, or the host's own login, at its next start. The usage login is never copied: each
 worker reads it where it is stored, so changing it reaches every slot at its

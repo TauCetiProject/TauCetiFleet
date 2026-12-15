@@ -139,6 +139,38 @@ class ClaudeCredentials(unittest.TestCase):
         self.assertNotIn("CLAUDE_CONFIG_DIR", self.workers()[1][0].get("env", {}))
 
     def test_a_slot_the_manager_retired_keeps_its_pin_until_its_own_reset(self):
+        self.retired_slot_keeps_its_pin(store.data_dir() / "worker-data/root")
+
+    def test_a_retired_slot_keeps_its_pin_under_the_per_user_data_root(self):
+        # Workers that ran before Fleet's root existed: with no explicit root in the definitions, Worker keeps
+        # ~/.local/share/tauceti while that holds state and Fleet's root holds none.
+        home = self.root / "login"
+        with patch.dict(os.environ, HOME=str(home)):
+            os.environ.pop("XDG_DATA_HOME", None)
+            (home / ".local/share/tauceti/state").mkdir(parents=True)
+            self.retired_slot_keeps_its_pin(home / ".local/share/tauceti")
+        self.assertFalse((store.data_dir() / "worker-data/root/state").exists())
+
+    def test_the_worker_data_root_is_the_one_worker_selects(self):
+        fleet, user, explicit = store.data_dir() / "worker-data/root", self.root / "xdg/tauceti", self.root / "explicit"
+        with patch.dict(os.environ, XDG_DATA_HOME=str(self.root / "xdg")):
+            self.assertEqual(host.worker_data_root({}), fleet)
+            (user / "state").mkdir(parents=True)
+            self.assertEqual(host.worker_data_root({}), user)
+            self.assertEqual(host.worker_data_root(dict(TAUCETI_LEGACY_DATA_ROOT=str(explicit))), explicit)
+            # Once Fleet's root holds state, Worker selects it.
+            (fleet / "state").mkdir(parents=True)
+            self.assertEqual(host.worker_data_root({}), fleet)
+            (fleet / "state").rmdir()
+        # Worker ignores a relative XDG_DATA_HOME.
+        with patch.dict(os.environ, XDG_DATA_HOME="xdg", HOME=str(self.root)):
+            self.assertEqual(host.worker_data_root({}), fleet)
+            (self.root / ".local/share/tauceti/state").mkdir(parents=True)
+            self.assertEqual(host.worker_data_root({}), self.root / ".local/share/tauceti")
+
+    def retired_slot_keeps_its_pin(self, root):
+        """Two slots run with the token, keeping their isolated homes under the worker data root `root`, the
+        pool shrinks to one and the manager removes slot 2's status file; slot 2 stays pinned until its own reset."""
         store.update_host(max_workers=2)
         self.add()
         first, second = (w["id"] for w in self.workers()[1])
@@ -148,7 +180,7 @@ class ClaudeCredentials(unittest.TestCase):
         def run(wid):
             # What a slot's first run leaves: its status file and, in its isolated home, the source marker.
             (statuses / f"{wid}.json").write_text(json.dumps(dict(id=wid)))
-            marker = store.data_dir() / "worker-data/root/state" / wid / "home/.claude/.tauceti-creds-source"
+            marker = root / "state" / wid / "home/.claude/.tauceti-creds-source"
             marker.parent.mkdir(parents=True, exist_ok=True)
             marker.write_text(str(store.config_dir() / "secrets/claude"))
             return marker
@@ -164,8 +196,9 @@ class ClaudeCredentials(unittest.TestCase):
         self.assertEqual([w["id"] for w in self.workers()[1]], [first])
         (statuses / f"{second}.json").unlink()
         host_login = dict(claude_token_file=None, claude_usage_credentials_file=None)
-        with self.assertRaisesRegex(store.FleetError, f"Worker slots {first}, {second} have run"):
+        with self.assertRaisesRegex(store.FleetError, f"Worker slots {first}, {second} have run") as refused:
             self.add(**host_login)
+        self.assertIn(f"{root}/state/<slot>/home/.claude", str(refused.exception))
         reset(first, markers[first])
         with self.assertRaisesRegex(store.FleetError, f"Worker slots {second} have run") as refused:
             self.add(**host_login)
