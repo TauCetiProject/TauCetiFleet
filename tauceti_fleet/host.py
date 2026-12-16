@@ -73,12 +73,18 @@ def units():
     return path
 
 
-def install_service(*, restart=True):
-    args = " ".join(unit_argument(a) for a in [Path.home() / ".local/bin/tauceti-fleet", "host-daemon"])
+def controller_environment():
+    """The whole environment the controller unit is given."""
     environment = dict(PATH=os.environ.get("PATH", "/usr/bin:/bin"))
     for name in ("TAUCETI_FLEET_CONFIG", "TAUCETI_FLEET_STATE", "TAUCETI_FLEET_DATA"):
         if name in os.environ:
             environment[name] = os.environ[name]
+    return environment
+
+
+def install_service(*, restart=True):
+    args = " ".join(unit_argument(a) for a in [Path.home() / ".local/bin/tauceti-fleet", "host-daemon"])
+    environment = controller_environment()
     text = "[Unit]\nDescription=TauCeti fleet host controller\n\n[Service]\nType=simple\n"
     text += "ExecStart=" + args + "\n"
     text += "".join("Environment=" + unit_argument(k + "=" + v) + "\n" for k, v in environment.items())

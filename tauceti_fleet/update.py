@@ -209,15 +209,6 @@ def install(release, *, expected_machine_id, expected_revision=False):
             capacity.controller_config(config)
         except (FleetError, OSError, KeyError, ValueError) as exc:
             raise FleetError(f"Host configuration is invalid for the staged release ({exc}); previous release left running") from None
-        if config.get("ci_broker_url"):
-            from . import broker
-
-            try:
-                broker.check_tls(config)
-            except FleetError as exc:
-                raise FleetError(f"{exc}; the new controller would run under this Python, so the previous "
-                                 "release was left running. Rerun the update under a Python that verifies "
-                                 "it, for example `uvx --python python3 ...`") from None
         release = Path(release).resolve()
         metadata = read(release / "release.json", {})
         current = data_dir() / "current"
@@ -256,6 +247,17 @@ def install(release, *, expected_machine_id, expected_revision=False):
         binary = Path.home() / ".local/bin/tauceti-fleet"
         old_binary = binary.read_bytes()
         old_mode = binary.stat().st_mode & 0o777
+        python = getattr(sys, "_base_executable", sys.executable)
+        if config["ci_enabled"] and config.get("ci_broker_url"):
+            from . import broker, host
+
+            try:
+                broker.check_tls(config, python, host.controller_environment())
+            except FleetError as exc:
+                raise FleetError(f"{exc}; the new controller would run under this Python, so the previous "
+                                 "release was left running. Rerun the update under a Python that verifies "
+                                 "it, for example `python3 -m tauceti_fleet update local` from a clean "
+                                 "checkout of main") from None
         signalled = False
         def did_signal():
             nonlocal signalled
@@ -267,7 +269,6 @@ def install(release, *, expected_machine_id, expected_revision=False):
             atomic(data_dir() / "release.json", metadata)
             symlink(current, release)
             launcher = "import os,sys; sys.path.insert(0,os.path.realpath(" + repr(str(current)) + ")); from tauceti_fleet.cli import main; raise SystemExit(main())"
-            python = getattr(sys, "_base_executable", sys.executable)
             write_binary(binary, ("#!/bin/sh\nexec " + shlex.quote(python) + " -c " + shlex.quote(launcher) + ' "$@"\n').encode())
             # handover() checks the controller after the switch: one started
             # before it runs the old release and is handed over, one started

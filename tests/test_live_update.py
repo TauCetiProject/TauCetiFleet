@@ -386,11 +386,19 @@ class LiveUpdate(unittest.TestCase):
             with self.assertRaisesRegex(store.FleetError, "TLS failed.*previous release was left running"):
                 self.install()
         check.assert_called_once()
-        stage.assert_not_called()
+        self.assertEqual(check.call_args.args[2], host.controller_environment())
         handover.assert_not_called()
         self.assertEqual((store.data_dir() / "current").resolve(), self.previous)
         self.assertEqual(self.binary.read_text(), "old launcher")
         self.assert_work_preserved()
+        stage.reset_mock()
+        store.update_host(ci_enabled=False)
+        with patch.object(update, "service", return_value=dict(MainPID="1", Restart="on-failure")), \
+                patch.object(update, "stage_worker", return_value=self.home / "new-worker"), \
+                patch.object(update, "handover", return_value=dict(controller_release=str(self.release))), \
+                patch.object(broker, "check_tls", side_effect=store.FleetError("CI broker TLS failed")) as check:
+            self.install()
+        check.assert_not_called()
 
     def test_host_revision_is_rechecked_under_the_update_lock(self):
         store.atomic(store.data_dir() / "release.json", dict(version=1, revision="c" * 40))

@@ -243,24 +243,52 @@ class Enrollment(unittest.TestCase):
             with self.assertRaisesRegex(store.FleetError, "unavailable"):
                 broker.request(config, "/v1/policy")
 
-    def test_tls_check_refuses_only_an_unverifiable_certificate(self):
-        config = dict(ci_broker_url="https://broker.example:8443")
+    def test_handshake_fails_only_on_an_unverifiable_certificate(self):
         context = Mock()
         context.wrap_socket.return_value.__enter__ = Mock()
         context.wrap_socket.return_value.__exit__ = Mock(return_value=False)
         connection = Mock()
         connection.__enter__ = Mock(return_value="raw")
         connection.__exit__ = Mock(return_value=False)
+        url = "https://broker.example:8443"
         with patch.object(broker.ssl, "create_default_context", return_value=context), \
                 patch.object(broker.socket, "create_connection", return_value=connection) as connect:
-            broker.check_tls(config)
+            broker.handshake(url)
             self.assertEqual(connect.call_args.args[0], ("broker.example", 8443))
             self.assertEqual(context.wrap_socket.call_args.kwargs["server_hostname"], "broker.example")
+            for transient in (broker.ssl.SSLEOFError(8, "unexpected EOF"), ConnectionResetError()):
+                context.wrap_socket.side_effect = transient
+                broker.handshake(url)
             context.wrap_socket.side_effect = broker.ssl.SSLCertVerificationError(1, "certificate verify failed")
-            with self.assertRaisesRegex(store.FleetError, "TLS failed"):
-                broker.check_tls(config)
+            with patch("sys.stdout", new_callable=io.StringIO) as out, self.assertRaises(SystemExit) as exited:
+                broker.handshake(url)
+            self.assertEqual(exited.exception.code, 3)
+            self.assertIn("TLS failed", out.getvalue())
             connect.side_effect = ConnectionRefusedError()
-            broker.check_tls(config)
+            broker.handshake(url)
+
+    def test_tls_check_runs_the_given_python_with_only_the_given_environment(self):
+        config = dict(ci_broker_url="https://broker.example")
+        refused = subprocess.CompletedProcess([], 3, stdout="CI broker TLS failed under py (x)\n", stderr="")
+        with patch.object(subprocess, "run", return_value=refused) as run:
+            with self.assertRaisesRegex(store.FleetError, "TLS failed under py"):
+                broker.check_tls(config, "/some/python", dict(PATH="/bin"))
+        self.assertEqual(run.call_args.args[0][0], "/some/python")
+        self.assertEqual(run.call_args.args[0][-1], "https://broker.example")
+        self.assertEqual(run.call_args.kwargs["env"], dict(PATH="/bin"))
+        for outcome in (subprocess.CompletedProcess([], 0, "", ""), subprocess.CompletedProcess([], 1, "", "boom")):
+            with patch.object(subprocess, "run", return_value=outcome):
+                broker.check_tls(config, "/some/python", {})
+        with patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired("python", 40)):
+            broker.check_tls(config, "/some/python", {})
+
+    def test_tls_check_child_imports_this_package(self):
+        # Port 1 on localhost refuses at once: the child must import and run, then pass.
+        real = subprocess.run
+        with patch.object(subprocess, "run", side_effect=real) as run:
+            broker.check_tls(dict(ci_broker_url="https://127.0.0.1:1"), os.sys.executable, dict(PATH="/usr/bin:/bin"))
+        child = real(*run.call_args.args, **run.call_args.kwargs)
+        self.assertEqual((child.returncode, child.stderr), (0, ""))
 
     def test_only_dns_failures_before_transmission_are_retried(self):
         opener = Mock()
