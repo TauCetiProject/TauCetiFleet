@@ -284,8 +284,15 @@ build needed about 120 GiB of disk in November 2026 and grows by 1 to 2 GiB a da
 PR runners it ran out of 100 GiB guest disks, hit a 54 GiB memory cap with 96 CPUs exposed, and
 was starved of CPU on a busy host. The qcow2 disk allocates on write, and the job runs once a
 day, so between runs the slot holds only an idle warm guest. Like PR guests, the nightly QEMU
-keeps `ManagedOOMPreference=avoid`, so systemd-oomd prefers other units under pressure (it does
-not change the kernel's choice at the CI slice's own ceiling), and it
+keeps `ManagedOOMPreference=avoid`, so systemd-oomd prefers other units under pressure. That
+does not change the kernel's choice at the shared ceiling, where guest RAM is overcommitted: a
+nightly guest near its 64 GiB and a PR guest near 55 GiB together fill a 112 GiB ceiling, and
+at equal OOM scores the kernel kills the larger, the nightly (tauchonki, 17 Dec 2026). So the
+nightly QEMU runs at `OOMScoreAdjust=100`, the lowest a user manager grants, and VM guests
+that take PR jobs at 500, level with worker processes. The gap is 0.4 of the ceiling, so a PR
+guest goes first unless it holds about 45 GiB less than the nightly; TauCeti's PR CI recovery
+re-dispatches a head left without a build status. Scores are set when a guest launches; a live
+update leaves running guests with the scores they started with. The nightly
 runs at the PR builds' CPU weight within the CI slice, which outranks the worker slice. Fleet
 has no on-demand protected slots: the guest stays warm, and PR recovery cannot borrow it.
 
@@ -654,7 +661,8 @@ configured RAM in advance. CI defaults to the same shared ceiling; an explicit
 `ci_memory_budget_gib` still applies to its child slice. CPU priorities are
 unchanged. Concurrent compilers can still grow after passing
 the gate, so the aggregate emergency bound remains necessary. Worker processes
-have `OOMScoreAdjust=500`, biasing kernel OOM victim selection toward workers;
+have `OOMScoreAdjust=500`, biasing kernel OOM victim selection toward workers
+over staging and control guests (PR guests run at the same 500, the nightly at 100);
 this does not guarantee protection for large CI guests.
 
 Worker RAM includes cached file data. Estimated working memory subtracts cold
