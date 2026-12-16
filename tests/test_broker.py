@@ -225,6 +225,43 @@ class Enrollment(unittest.TestCase):
         with self.assertRaisesRegex(store.FleetError, "private"):
             broker.request(config, "/v1/policy")
 
+    def test_certificate_failures_are_reported_as_tls_not_as_an_outage(self):
+        credential = self.root / "host-token"
+        credential.write_text("host-secret")
+        credential.chmod(0o600)
+        config = dict(ci_broker_url=broker.DEFAULT_URL, ci_broker_token_file=str(credential), machine_id="a" * 32)
+        failure = broker.ssl.SSLCertVerificationError(1, "certificate verify failed")
+        failure.verify_message = "unable to get local issuer certificate"
+        opener = Mock()
+        opener.open.side_effect = broker.urllib.error.URLError(failure)
+        with patch.object(broker.urllib.request, "build_opener", return_value=opener):
+            with self.assertRaisesRegex(store.FleetError, "TLS failed .*unable to get local issuer certificate") as caught:
+                broker.request(config, "/v1/policy")
+        self.assertNotIn("host-secret", str(caught.exception))
+        opener.open.side_effect = broker.urllib.error.URLError(TimeoutError())
+        with patch.object(broker.urllib.request, "build_opener", return_value=opener):
+            with self.assertRaisesRegex(store.FleetError, "unavailable"):
+                broker.request(config, "/v1/policy")
+
+    def test_tls_check_refuses_only_an_unverifiable_certificate(self):
+        config = dict(ci_broker_url="https://broker.example:8443")
+        context = Mock()
+        context.wrap_socket.return_value.__enter__ = Mock()
+        context.wrap_socket.return_value.__exit__ = Mock(return_value=False)
+        connection = Mock()
+        connection.__enter__ = Mock(return_value="raw")
+        connection.__exit__ = Mock(return_value=False)
+        with patch.object(broker.ssl, "create_default_context", return_value=context), \
+                patch.object(broker.socket, "create_connection", return_value=connection) as connect:
+            broker.check_tls(config)
+            self.assertEqual(connect.call_args.args[0], ("broker.example", 8443))
+            self.assertEqual(context.wrap_socket.call_args.kwargs["server_hostname"], "broker.example")
+            context.wrap_socket.side_effect = broker.ssl.SSLCertVerificationError(1, "certificate verify failed")
+            with self.assertRaisesRegex(store.FleetError, "TLS failed"):
+                broker.check_tls(config)
+            connect.side_effect = ConnectionRefusedError()
+            broker.check_tls(config)
+
     def test_only_dns_failures_before_transmission_are_retried(self):
         opener = Mock()
         opener.open.side_effect = [broker.urllib.error.URLError(socket.gaierror("DNS failure")), "response"]

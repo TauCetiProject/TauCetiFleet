@@ -209,6 +209,15 @@ def install(release, *, expected_machine_id, expected_revision=False):
             capacity.controller_config(config)
         except (FleetError, OSError, KeyError, ValueError) as exc:
             raise FleetError(f"Host configuration is invalid for the staged release ({exc}); previous release left running") from None
+        if config.get("ci_broker_url"):
+            from . import broker
+
+            try:
+                broker.check_tls(config)
+            except FleetError as exc:
+                raise FleetError(f"{exc}; the new controller would run under this Python, so the previous "
+                                 "release was left running. Rerun the update under a Python that verifies "
+                                 "it, for example `uvx --python python3 ...`") from None
         release = Path(release).resolve()
         metadata = read(release / "release.json", {})
         current = data_dir() / "current"

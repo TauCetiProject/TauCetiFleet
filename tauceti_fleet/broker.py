@@ -5,6 +5,8 @@ import json
 import re
 import secrets
 import socket
+import ssl
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -75,8 +77,40 @@ def request(config, path, *, method="GET", data=None, token=None):
             return json.loads(raw)
     except urllib.error.HTTPError as exc:
         raise FleetError(f"CI broker returned HTTP {exc.code}; check enrollment, host capacity, and operator service status") from None
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        if isinstance(reason, ssl.SSLError):
+            raise FleetError(tls_failure(reason)) from None
         raise FleetError("CI broker unavailable; retry after checking connectivity") from None
+
+
+def tls_failure(exc):
+    detail = getattr(exc, "verify_message", None) or getattr(exc, "reason", None) or type(exc).__name__
+    return (f"CI broker TLS failed under {sys.executable} ({detail}); "
+            f"its CA file is {ssl.get_default_verify_paths().openssl_cafile}")
+
+
+def check_tls(config, *, timeout=20):
+    """Refuse an interpreter that cannot verify the broker's certificate.
+
+    A live update writes the interpreter running it into the controller's
+    launcher. Under `uvx` that can be a uv-managed CPython, which looks for CA
+    certificates in /etc/ssl/cert.pem; NixOS has none there, so every broker
+    call from the new controller failed and the update rolled back (tauchonki,
+    17 Dec 2026). Only a TLS handshake is made, no HTTP request, so the broker's
+    per-host rate limit is untouched. Other transport errors pass: the broker
+    may be briefly down, and the controller's inventory grace covers that.
+    """
+    origin = urllib.parse.urlsplit(validate_url(config["ci_broker_url"]))
+    context = ssl.create_default_context()
+    try:
+        with socket.create_connection((origin.hostname, origin.port or 443), timeout=timeout) as raw:
+            with context.wrap_socket(raw, server_hostname=origin.hostname):
+                pass
+    except ssl.SSLError as exc:
+        raise FleetError(tls_failure(exc)) from None
+    except OSError:
+        pass
 
 
 def invitation(token_file=None, *, target="local"):

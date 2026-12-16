@@ -372,6 +372,26 @@ class LiveUpdate(unittest.TestCase):
                 self.install()
         stage.assert_not_called()
 
+    def test_interpreter_that_cannot_verify_the_broker_refuses_before_any_change(self):
+        credential = self.home / "host-token"
+        credential.write_text("host-secret")
+        credential.chmod(0o600)
+        store.update_host(ci_broker_url="https://broker.example", ci_broker_token_file=str(credential))
+        self.protected[store.config_dir() / "host.json"] = (store.config_dir() / "host.json").read_bytes()
+        from tauceti_fleet import broker
+
+        with patch.object(update, "service", return_value=dict(MainPID="1", Restart="on-failure")), \
+                patch.object(update, "stage_worker") as stage, patch.object(update, "handover") as handover, \
+                patch.object(broker, "check_tls", side_effect=store.FleetError("CI broker TLS failed")) as check:
+            with self.assertRaisesRegex(store.FleetError, "TLS failed.*previous release was left running"):
+                self.install()
+        check.assert_called_once()
+        stage.assert_not_called()
+        handover.assert_not_called()
+        self.assertEqual((store.data_dir() / "current").resolve(), self.previous)
+        self.assertEqual(self.binary.read_text(), "old launcher")
+        self.assert_work_preserved()
+
     def test_host_revision_is_rechecked_under_the_update_lock(self):
         store.atomic(store.data_dir() / "release.json", dict(version=1, revision="c" * 40))
         with patch.object(update, "stage_worker") as stage:

@@ -313,7 +313,10 @@ uvx --from 'git+https://github.com/TauCetiProject/TauCetiFleet.git@main' tauceti
 ```
 
 `update local` uses this account's host identity even without an operator
-inventory. The new updater also supports SSH targets running the old controller:
+inventory. The new controller runs under the Python that runs the update. Under
+`uvx` that may be a uv-managed CPython, which cannot find NixOS's CA certificates;
+a host with a CI broker refuses such an update before any change. On NixOS add
+`--python python3` after `uvx` to use the system Python. The new updater also supports SSH targets running the old controller:
 it restarts only that controller's main process via its existing systemd restart
 policy. Later updates use SIGHUP and preserve admission leases during re-exec.
 
