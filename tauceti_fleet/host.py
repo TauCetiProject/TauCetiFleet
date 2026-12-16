@@ -816,15 +816,19 @@ def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None,
         # leaves them too little memory, and no CI guest exists to retire.
         if changed and not (growing or narrowing or widening) and not ci_role_idle(config):
             raise FleetError("Drain this host and wait for every CI slot to retire before changing its CI classes or capacity")
-        narrowing = changed and narrowing
+        # Only a live back-out on an enabled, admitting host skips a check, and
+        # only the memory one: a disabled or draining host is being activated
+        # and keeps every readiness check.
+        narrowing = changed and narrowing and config["ci_enabled"] and not config.get("draining")
         config = proposed
     result = doctor(config)
     for role, requested in (("ci", ci), ("workers", workers)):
-        # Dropping PR only lowers CI load, so a busy host (low available memory)
-        # must not block the live back-out.
-        if requested and result["readiness"][role] == "blocked" and not (role == "ci" and narrowing):
+        if requested and result["readiness"][role] == "blocked":
             reasons = [c["name"] for c in result["checks"] if role in c["roles"] and c["status"] == "blocked"]
-            raise FleetError(f"Cannot enable {role}: {', '.join(reasons)}. Run doctor for remedies")
+            # Dropping PR only lowers CI load, so a busy host (low available
+            # memory) must not block the live back-out.
+            if not (role == "ci" and narrowing and reasons == ["available-memory-headroom"]):
+                raise FleetError(f"Cannot enable {role}: {', '.join(reasons)}. Run doctor for remedies")
     if ci:
         capacity.authorize(config, github.capacity_policy(config))
         if not (data_dir() / "images/prepared.json").exists():

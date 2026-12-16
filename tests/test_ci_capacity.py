@@ -360,6 +360,42 @@ class Capacity(unittest.TestCase):
                 host.enable(ci="staging")
         self.assertEqual(capacity.kinds(store.host_config()), ["staging"])
 
+    def _blocked(self, *names):
+        return dict(readiness=dict(ci="blocked", workers="ready"),
+                    checks=[dict(name=name, roles=["ci"], status="blocked") for name in names])
+
+    def _enable_staging_with(self, doctor):
+        with patch.object(host, "doctor", return_value=doctor), patch.object(github, "capacity_policy", return_value=dict(kinds=["pr", "staging", "queue-control"], groups={"queue-control": 6})), patch.object(host, "write_slices"), patch.object(host, "resources", return_value={}), patch.object(host, "worker_config"), patch.object(vm, "start", return_value={}) as start, patch.object(vm, "retire"), patch.object(host, "install_service"), patch.object(host.native_runner, "prepare_for_ci", return_value=None) as prepare:
+            try:
+                return host.enable(ci="staging")
+            finally:
+                self.calls = (start.call_count, prepare.call_count)
+
+    def test_dropping_pr_live_still_refuses_other_blocked_checks(self):
+        self._reserved_staging_host()
+        self._enable(ci="both", maximum=4)
+        before = store.host_config()
+        for names in (("ci-isolation-smoke",), ("available-memory-headroom", "ci-image-tools")):
+            with self.assertRaisesRegex(store.FleetError, names[-1]):
+                self._enable_staging_with(self._blocked(*names))
+            self.assertEqual(self.calls, (0, 0))
+            self.assertEqual(store.host_config(), before)
+
+    def test_narrowing_a_disabled_or_draining_host_keeps_every_activation_check(self):
+        self._reserved_staging_host()
+        self._enable(ci="both", maximum=4)
+        for state in (dict(ci_enabled=False), dict(ci_enabled=False, draining=True), dict(draining=True)):
+            store.update_host(ci_enabled=True, draining=False)
+            store.update_host(**state)
+            before = store.host_config()
+            for names in (("ci-isolation-smoke",), ("ci-image-tools",), ("available-memory-headroom",)):
+                with self.assertRaisesRegex(store.FleetError, f"Cannot enable ci: {names[0]}"):
+                    self._enable_staging_with(self._blocked(*names))
+                self.assertEqual(self.calls, (0, 0))
+                saved = store.host_config()
+                self.assertEqual(saved, before)
+                self.assertEqual(capacity.kinds(saved), ["pr", "staging"])
+
     def test_ci_is_prepared_and_enabled_live_on_a_host_running_workers(self):
         store.update_host(workers_enabled=True, ci_broker_url=broker.DEFAULT_URL, runner_group_id=3)
         store.atomic(store.data_dir() / "images/prepared.json", {"sha256": "a" * 64})

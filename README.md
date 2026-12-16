@@ -399,7 +399,9 @@ still in one of them finishes its job first. The broker enrollment must already 
 PR; otherwise the command fails before changing anything. On a host with infra slots,
 keep the slot count (omit `--max-jobs`) so the infra slots stay on top.
 `tauceti-fleet enable HOST --ci staging` undoes this live on a host with a staging
-reservation, even while low available memory would block enabling more CI; a host
+reservation, even while low available memory would block enabling more CI (only
+while CI is enabled and the host is not draining; every other readiness check still
+applies); a host
 widened only through its protected slots has no reservation, so undoing it needs a drain.
 
 Reserved staging slots used to keep a persistent `warm.qcow2` disk for reusing a
