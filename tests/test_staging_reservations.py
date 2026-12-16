@@ -367,6 +367,9 @@ class DocsGuestLaunch(unittest.TestCase):
         self.assertEqual(score(["nightly"]), (100, True))
         self.assertEqual(score(["pr"]), (500, True))
         self.assertEqual(score(["pr", "staging"]), (500, True))
+        # A native slot keeps native_runner's own score; no second assignment.
+        props = vm.oom_properties(dict(ci_kinds=["pr"]), native=True)
+        self.assertEqual(props, ["-p", "ManagedOOMPreference=avoid"])
         # Staging-only and control guests keep the user manager's default.
         for kinds in (["staging"], ["control"], ["queue-control"], ["pr-status"], ["infra"]):
             self.assertEqual(score(kinds), (None, True))

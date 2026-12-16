@@ -117,7 +117,7 @@ NIGHTLY_OOM_SCORE_ADJUST = 100
 PR_OOM_SCORE_ADJUST = 500
 
 
-def oom_properties(config):
+def oom_properties(config, *, native=False):
     """systemd-run properties choosing a guest's place in the kernel's OOM order.
 
     The docs guest goes first: its QEMU is one large process at the highest OOM
@@ -126,6 +126,9 @@ def oom_properties(config):
     ManagedOOMPreference=avoid, so systemd-oomd prefers worker units.
     """
     kinds = config.get("ci_kinds") or []
+    if native:
+        # native_runner.properties() sets its own OOMScoreAdjust=1000.
+        return ["-p", "ManagedOOMPreference=avoid"]
     if kinds == ["docs"]:
         return ["-p", "OOMScoreAdjust=1000"]
     if kinds == ["nightly"]:
@@ -677,7 +680,7 @@ def _start(config):
                 "-p",
                 "CPUWeight=" + ("10000" if config.get("ci_kinds") in (["staging"], ["queue-control"], ["pr-status"])
                                 else str(INFRA_CPU_WEIGHT) if config.get("ci_kinds") == ["infra"] else "100"),
-                *oom_properties(config),
+                *oom_properties(config, native=native),
                 "-p",
                 "MemorySwapMax=0",
                 "-p",
