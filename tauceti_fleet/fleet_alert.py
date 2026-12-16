@@ -24,6 +24,7 @@ import argparse
 import base64
 import datetime
 import collections
+import http.client
 import json
 import os
 import socket
@@ -357,48 +358,60 @@ def pool_counts(pool):
 
 
 def pool_verdicts(value, now, recovered=None):
-    """{pool: ("bad", description) or ("good", description)} from a parsed pool summary; pools
-    with no evidence either way are left out. A pool that recovered at `recovered[pool]` is not
-    judged on windows reaching back before then, which still hold the failures it recovered from.
-    ValueError when the summary is partial or stale."""
+    """{pool: ("bad", description, None) or ("good", description, last success time)} from a parsed
+    pool summary; pools with no evidence either way are left out. A pool that recovered at
+    `recovered[pool]` is not judged on windows reaching back before then, which still hold the
+    failures it recovered from. ValueError when the summary is partial, stale or lacks a window."""
     if value.get("partial"):
         raise ValueError("partial pool observations")
     from .pool_activity import timestamp
-    if not fresh(timestamp(value["through"]), now, POOLS_MAX_AGE):
+    through = timestamp(value["through"])
+    if not fresh(through, now, POOLS_MAX_AGE) or through - now > 5 * 60:
         raise ValueError("stale pool observations")
     counts = {pool["pool"]: pool_counts(pool) for pool in value["pools"]}
-    totals = {seconds: (sum(c.get(seconds, (0, 0))[0] for c in counts.values()),
-                        sum(c.get(seconds, (0, 0))[1] for c in counts.values())) for seconds in POOL_WINDOWS}
+    if any(seconds not in c for c in counts.values() for seconds in POOL_WINDOWS):
+        raise ValueError("pool observations without every window")
+    totals = {seconds: (sum(c[seconds][0] for c in counts.values()), sum(c[seconds][1] for c in counts.values()))
+              for seconds in POOL_WINDOWS}
     verdicts = {}
     for pool in value["pools"]:
         name, own = pool["pool"], counts[pool["pool"]]
         if name in SHARED_POOLS:
             continue
-        shares = []
-        for seconds in POOL_WINDOWS:
-            if seconds in own:
-                shares.append(f"{own[seconds][0]} of {own[seconds][1]} in {seconds // 3600}h")
-        recent = own.get(POOL_WINDOWS[0])
-        if not recent or not recent[1]:
+        shares = ", ".join(f"{own[seconds][0]} of {own[seconds][1]} in {seconds // 3600}h" for seconds in POOL_WINDOWS)
+        recent = own[POOL_WINDOWS[0]]
+        if not recent[1]:
             continue  # nothing finished lately: a pool out of service is no evidence either way
         if recent[0] >= POOL_RECOVERED * recent[1]:
-            verdicts[name] = "good", ", ".join(shares)
+            latest = pool["builds"]["latest_completion"]
+            if latest and latest.get("conclusion") == "success":
+                verdicts[name] = "good", shares, timestamp(latest["completed_at"])
             continue
         if recent[0] >= POOL_FAILING * recent[1]:
             continue  # recent builds succeed often enough: whatever the day held, the pool works now
+
+        def others(seconds):
+            return totals[seconds][0] - own[seconds][0], totals[seconds][1] - own[seconds][1]
+
+        def fleet_healthy(seconds):
+            succeeded, decided = others(seconds)
+            return decided >= POOL_MIN_BUILDS and succeeded > FLEET_HEALTHY * decided
+
+        # Whatever window is judged, the rest of the fleet must not be failing right now either.
+        if others(POOL_WINDOWS[0])[1] >= POOL_MIN_BUILDS and not fleet_healthy(POOL_WINDOWS[0]):
+            continue
         for seconds in POOL_WINDOWS:
-            if seconds not in own or now - (recovered or {}).get(name, 0) < seconds:
+            if through - seconds < (recovered or {}).get(name, 0):
                 continue
             succeeded, decided = own[seconds]
-            others = totals[seconds][0] - succeeded, totals[seconds][1] - decided
-            if (decided >= POOL_MIN_BUILDS and succeeded < POOL_FAILING * decided
-                    and others[1] >= POOL_MIN_BUILDS and others[0] > FLEET_HEALTHY * others[1]):
+            if decided >= POOL_MIN_BUILDS and succeeded < POOL_FAILING * decided and fleet_healthy(seconds):
+                rest = others(seconds)
                 latest = pool["builds"]["latest_completion"]
-                text = (f"CI pool **{name}** fails nearly every build: builds succeeded {', '.join(shares)}, "
-                        f"against {others[0]} of {others[1]} on the rest of the fleet in {seconds // 3600}h")
+                text = (f"CI pool **{name}** fails nearly every build: builds succeeded {shares}, "
+                        f"against {rest[0]} of {rest[1]} on the rest of the fleet in {seconds // 3600}h")
                 if latest and latest.get("url"):
                     text += f". Latest build {latest.get('conclusion') or 'unknown'}: {latest['url']}"
-                verdicts[name] = "bad", text
+                verdicts[name] = "bad", text, None
                 break
     return verdicts
 
@@ -411,32 +424,47 @@ def fetch_pool_activity():
     return pool_activity.parse(manifest, ci_overview.fetch(pool_activity.jobs_url(manifest)))
 
 
+def pools_record(state):
+    record = state.get(POOLS_STATE)
+    if not isinstance(record, dict) or not isinstance(record.get("checked_at", 0), (int, float)):
+        record = state[POOLS_STATE] = {}
+    if not isinstance(record.get("pools"), dict):
+        record["pools"] = {}
+    return record
+
+
 def pools_due(state, now):
-    return now - (state.get(POOLS_STATE) or {}).get("checked_at", 0) >= POOLS_INTERVAL
+    record = state.get(POOLS_STATE)
+    checked = record.get("checked_at", 0) if isinstance(record, dict) else 0
+    return not isinstance(checked, (int, float)) or now - checked >= POOLS_INTERVAL
 
 
-POOL_ERRORS = (FleetError, OSError, AttributeError, KeyError, TypeError, ValueError, IndexError)
+POOL_ERRORS = (FleetError, OSError, http.client.HTTPException, AttributeError, KeyError, TypeError, ValueError,
+               IndexError)
 
 
 def pools_tick(state, now, send, fetch=fetch_pool_activity, commit=lambda: None):
-    """At most hourly: alert once per pool failing nearly every build, recover once when its
-    builds succeed again. `fetch` may raise; an unreadable summary neither opens nor closes alerts."""
+    """At most hourly: alert once per pool failing nearly every build, recover once when a build
+    succeeds after the alert and recent builds mostly succeed. `fetch` may raise; an unreadable
+    summary neither opens nor closes alerts."""
     if not pools_due(state, now):
         return state
-    record = state.setdefault(POOLS_STATE, {})
+    record = pools_record(state)
     record["checked_at"] = now
+    pools = record["pools"]
+    for name in [name for name, pool in pools.items() if not isinstance(pool, dict)]:
+        del pools[name]
     try:
-        pools = record.setdefault("pools", {})
         verdicts = pool_verdicts(fetch(), now, {name: pool.get("recovered_at", 0) for name, pool in pools.items()})
     except POOL_ERRORS as error:
         print(f"fleet alert: CI pool activity unreadable ({type(error).__name__})", file=sys.stderr, flush=True)
         return state
-    for name, (kind, description) in sorted(verdicts.items()):
+    for name, (kind, description, success_at) in sorted(verdicts.items()):
         alerted_at = (pools.get(name) or {}).get("alerted_at")
         if kind == "bad" and not alerted_at and send(":warning: " + description + "."):
             pools[name] = dict(alerted_at=now)
             commit()
-        elif kind == "good" and alerted_at and send(
+        elif kind == "good" and alerted_at and success_at > alerted_at and send(
                 f":check: CI pool **{name}** builds succeed again (builds succeeded {description}); "
                 f"closing the alert opened {duration(now - alerted_at)} ago."):
             pools[name] = dict(recovered_at=now)
@@ -494,8 +522,6 @@ def main(argv=None):
             pools = error
 
     def pools_fetch():
-        if pools is None:
-            raise ValueError("CI pool activity was not read before the lock")
         if isinstance(pools, Exception):
             raise pools
         return pools
@@ -512,7 +538,8 @@ def main(argv=None):
         tick({name: (entries[name]["machine_id"], value) for name, value in values.items()}, state, time.time(),
              send, lambda: atomic(path, state))
         docs_tick(state, time.time(), send, fetch=docs_fetch, commit=lambda: atomic(path, state))
-        pools_tick(state, time.time(), send, fetch=pools_fetch, commit=lambda: atomic(path, state))
+        if pools is not None:  # only when read before the lock, so the hourly check is never skipped
+            pools_tick(state, time.time(), send, fetch=pools_fetch, commit=lambda: atomic(path, state))
         atomic(path, state)
     return 0
 
