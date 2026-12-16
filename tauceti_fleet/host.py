@@ -819,7 +819,9 @@ def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None,
         # Only a live back-out on an enabled, admitting host skips a check, and
         # only the memory one: a disabled or draining host is being activated
         # and keeps every readiness check.
-        narrowing = changed and narrowing and config["ci_enabled"] and not config.get("draining")
+        # A raised CI memory budget is not a reduction, so it keeps the check.
+        narrowing = (changed and narrowing and config["ci_enabled"] and not config.get("draining")
+                     and proposed.get("ci_memory_budget_gib") == config.get("ci_memory_budget_gib"))
         config = proposed
     result = doctor(config)
     for role, requested in (("ci", ci), ("workers", workers)):

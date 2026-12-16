@@ -381,6 +381,18 @@ class Capacity(unittest.TestCase):
             self.assertEqual(self.calls, (0, 0))
             self.assertEqual(store.host_config(), before)
 
+    def test_dropping_pr_with_a_new_memory_budget_keeps_the_memory_check(self):
+        self._reserved_staging_host(ci_memory_budget_gib=32)
+        self._enable(ci="both", maximum=4)
+        before = store.host_config()
+        with patch.object(host, "doctor", return_value=self._blocked("available-memory-headroom")):
+            with self.assertRaisesRegex(store.FleetError, "available-memory-headroom"):
+                host.enable(ci="staging", memory_budget_gib=96)
+        self.assertEqual(store.host_config(), before)
+        self._enable_staging_with(self._blocked("available-memory-headroom"))
+        self.assertEqual(capacity.kinds(store.host_config()), ["staging"])
+        self.assertEqual(store.host_config().get("ci_memory_budget_gib"), 32)
+
     def test_narrowing_a_disabled_or_draining_host_keeps_every_activation_check(self):
         self._reserved_staging_host()
         self._enable(ci="both", maximum=4)
