@@ -357,6 +357,22 @@ class DocsGuestLaunch(unittest.TestCase):
         self.assertIn("ManagedOOMPreference=avoid", launch)
         self.assertNotIn("OOMScoreAdjust=1000", launch)
 
+    def test_launch_puts_shared_pr_guests_ahead_of_the_nightly_in_oom_order(self):
+        # A reserved staging slot keeps the default score.
+        self.config = store.update_host(ci_max_jobs=3, ci_protected_slots={"2": dict(kind="nightly", runner_group_id=10)})
+        value, launch = self.launch(0, "b" * 16)
+        self.assertEqual(value["ci_kinds"], ["staging"])
+        self.assertFalse(any(p.startswith("OOMScoreAdjust=") for p in launch))
+        # Without a staging reservation, a shared PR/staging slot is a VM, as on tauchonki.
+        self.config = store.update_host(ci_staging_slots=0)
+        value, launch = self.launch(1, "a" * 16)
+        self.assertEqual(value["ci_kinds"], ["pr", "staging"])
+        self.assertIn("OOMScoreAdjust=500", launch)
+        self.assertIn("ManagedOOMPreference=avoid", launch)
+        value, launch = self.launch(2, "c" * 16)
+        self.assertEqual(value["ci_kinds"], ["nightly"])
+        self.assertIn("OOMScoreAdjust=100", launch)
+
     def test_oom_order_puts_pr_guests_before_the_nightly(self):
         def score(kinds):
             props = vm.oom_properties(dict(ci_kinds=kinds))

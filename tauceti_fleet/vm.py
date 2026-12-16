@@ -111,8 +111,9 @@ def cloud_seed(directory, commands, *, name):
 # nightly, being larger, was the victim: 4 hours of a once-a-day build lost to save a
 # PR build that recovery re-queues anyway (tauchonki, 17 Dec 2026). The nightly runs
 # at 100, the lowest a user manager grants (systemd clamps lower requests to its own
-# 100); guests that take PR jobs run at 500, level with worker processes. A PR guest
-# then goes first once it holds more than about 45 GiB less than the nightly.
+# 100); guests that take PR jobs run at 500, level with worker processes. The gap is
+# 0.4 of the ceiling, so a PR guest goes first unless it holds about 45 GiB less than
+# the nightly. Scores are set at launch; running guests keep theirs across updates.
 NIGHTLY_OOM_SCORE_ADJUST = 100
 PR_OOM_SCORE_ADJUST = 500
 
@@ -121,7 +122,7 @@ def oom_properties(config, *, native=False):
     """systemd-run properties choosing a guest's place in the kernel's OOM order.
 
     The docs guest goes first: its QEMU is one large process at the highest OOM
-    score, so the kernel picks it before other guests or single build processes,
+    score, so the kernel picks it before other VM guests and most build processes,
     and its next run resumes from the last saved docs state. Every other guest keeps
     ManagedOOMPreference=avoid, so systemd-oomd prefers worker units.
     """
