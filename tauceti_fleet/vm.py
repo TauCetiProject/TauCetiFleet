@@ -103,6 +103,40 @@ def cloud_seed(directory, commands, *, name):
     return directory / "seed.iso"
 
 
+# Kernel OOM scores of guest QEMUs, for when combined RAM reaches the shared CI
+# (tauceti.slice) ceiling. The kernel then kills the process with the highest
+# RSS plus OOMScoreAdjust/1000 of the ceiling; at equal scores, the largest guest.
+# Guest RAM is overcommitted (a PR guest sees the whole ceiling), so a nightly guest
+# near its 64 GiB and a PR guest near 55 GiB together fill a 112 GiB ceiling, and the
+# nightly, being larger, was the victim: 4 hours of a once-a-day build lost to save a
+# PR build that recovery re-queues anyway (tauchonki, 17 Dec 2026). The nightly runs
+# at 100, the lowest a user manager grants (systemd clamps lower requests to its own
+# 100); guests that take PR jobs run at 500, level with worker processes. A PR guest
+# then goes first once it holds more than about 45 GiB less than the nightly.
+NIGHTLY_OOM_SCORE_ADJUST = 100
+PR_OOM_SCORE_ADJUST = 500
+
+
+def oom_properties(config):
+    """systemd-run properties choosing a guest's place in the kernel's OOM order.
+
+    The docs guest goes first: its QEMU is one large process at the highest OOM
+    score, so the kernel picks it before other guests or single build processes,
+    and its next run resumes from the last saved docs state. Every other guest keeps
+    ManagedOOMPreference=avoid, so systemd-oomd prefers worker units.
+    """
+    kinds = config.get("ci_kinds") or []
+    if kinds == ["docs"]:
+        return ["-p", "OOMScoreAdjust=1000"]
+    if kinds == ["nightly"]:
+        score = NIGHTLY_OOM_SCORE_ADJUST
+    elif "pr" in kinds:
+        score = PR_OOM_SCORE_ADJUST
+    else:
+        return ["-p", "ManagedOOMPreference=avoid"]
+    return ["-p", f"OOMScoreAdjust={score}", "-p", "ManagedOOMPreference=avoid"]
+
+
 def qemu_args(config, directory, disk, seed, *, small=False, shape=None, discard=False, events=True):
     from .capacity import guest_shape
 
@@ -643,12 +677,7 @@ def _start(config):
                 "-p",
                 "CPUWeight=" + ("10000" if config.get("ci_kinds") in (["staging"], ["queue-control"], ["pr-status"])
                                 else str(INFRA_CPU_WEIGHT) if config.get("ci_kinds") == ["infra"] else "100"),
-                # If the shared ceiling is reached, the docs guest goes first: its
-                # QEMU is one large process at the highest OOM score, so the kernel
-                # picks it before staging and control guests or single build
-                # processes. Its next run resumes from the last saved docs state.
-                *(["-p", "OOMScoreAdjust=1000"] if config.get("ci_kinds") == ["docs"]
-                  else ["-p", "ManagedOOMPreference=avoid"]),
+                *oom_properties(config),
                 "-p",
                 "MemorySwapMax=0",
                 "-p",
