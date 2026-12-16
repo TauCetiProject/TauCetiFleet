@@ -1234,6 +1234,19 @@ runs, taking whichever finished last, so a rerun of an older run counts). When t
 and the last success is more than 24 hours old, it sends one alert; the next successful run sends
 one recovery message. An unreadable run list neither opens nor closes the alert.
 
+Once an hour it also reads the public CI pool summary that `status` shows (two reads of
+ci-data.taucetiproject.org, no GitHub requests) and judges each host's pool on its builds'
+successes against successes plus failures; cancellations and skips do not count. A pool alerts
+once when, in its 3 h or 24 h window, it finished at least 10 such builds with under 10%
+successes, its 3 h window is also under 10%, and the rest of the fleet in the same window
+finished at least 10 with over half succeeding (so a broken `main` is not blamed on one host).
+A slot whose guest cannot build fails fast, so the 3 h window catches it within a few hours
+while a healthy slot finishes only a handful of builds in 3 h; the 24 h window catches slower
+failures. The alert closes with one message when the 3 h window is at least half successes;
+after that, only windows that start after the recovery can reopen it. The shared pools
+(`self-hosted`, `github`, `namespace`, `unknown`) are not judged. A partial, stale or
+unreadable summary, or a pool that finished nothing in 3 h, neither opens nor closes an alert.
+
 Without `--zulip-config` the messages go only to the unit's journal
 (`journalctl --user -u tauceti-fleet-alert`). With it, they are posted as a Zulip bot,
 each opening with ":robot: Claude says:". The file

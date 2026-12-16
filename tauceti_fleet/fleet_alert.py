@@ -13,6 +13,11 @@ unit's journal.
 Once an hour it also checks TauCeti's API docs build: when the newest finished api-docs run did
 not succeed and the last success is more than a day old, it sends one alert, and one recovery
 message after the next success. It reads two public workflow-run listings without credentials.
+
+Once an hour it also reads the public CI pool summary (`tauceti-fleet status`'s pool activity,
+from ci-data.taucetiproject.org rather than GitHub) and alerts once when one host's pool fails
+nearly every build while the rest of the fleet mostly succeeds, with one recovery message when
+its builds succeed again.
 """
 
 import argparse
@@ -47,6 +52,19 @@ DOCS_REPO = "TauCetiProject/TauCeti"
 DOCS_WORKFLOW = "api-docs.yml"
 DOCS_STALE = 24 * 60 * 60  # the docs may lag this long before the failing build is an incident
 DOCS_INTERVAL = 60 * 60  # two unauthenticated reads an hour, of the 20 newest runs each
+POOLS_STATE = "ci-pools"  # fleet-alert.json key
+POOLS_INTERVAL = 60 * 60
+POOLS_MAX_AGE = 30 * 60  # the public summary is refreshed every few minutes
+# Pools that are not one host's slots: GitHub- and Namespace-hosted runners, the shared Fleet
+# queue (whose jobs move to their host's row once a guest takes them) and unattributed jobs.
+SHARED_POOLS = {"github", "namespace", "self-hosted", "unknown"}
+# Judged on succeeded / (succeeded + failed): cancellations are mostly superseded pushes and
+# skips are no build, so neither says anything about the host.
+POOL_WINDOWS = (3 * 60 * 60, 24 * 60 * 60)
+POOL_MIN_BUILDS = 10  # a healthy slot finishes about four builds in 3 h; a broken one fails fast
+POOL_FAILING = 0.1  # under this share of successes the pool is broken ...
+FLEET_HEALTHY = 0.5  # ... provided the rest of the fleet is above this one, so broken main is not a host fault
+POOL_RECOVERED = 0.5  # the 3 h window's share that closes an alert
 
 
 def fresh(at, now, limit):
@@ -333,6 +351,99 @@ def docs_tick(state, now, send, fetch=fetch_docs_runs, commit=lambda: None):
     return state
 
 
+def pool_counts(pool):
+    """{window seconds: (succeeded, succeeded + failed)} for a pool's builds."""
+    return {w["seconds"]: (w["success"], w["success"] + w["failure"]) for w in pool["builds"]["windows"]}
+
+
+def pool_verdicts(value, now, recovered=None):
+    """{pool: ("bad", description) or ("good", description)} from a parsed pool summary; pools
+    with no evidence either way are left out. A pool that recovered at `recovered[pool]` is not
+    judged on windows reaching back before then, which still hold the failures it recovered from.
+    ValueError when the summary is partial or stale."""
+    if value.get("partial"):
+        raise ValueError("partial pool observations")
+    from .pool_activity import timestamp
+    if not fresh(timestamp(value["through"]), now, POOLS_MAX_AGE):
+        raise ValueError("stale pool observations")
+    counts = {pool["pool"]: pool_counts(pool) for pool in value["pools"]}
+    totals = {seconds: (sum(c.get(seconds, (0, 0))[0] for c in counts.values()),
+                        sum(c.get(seconds, (0, 0))[1] for c in counts.values())) for seconds in POOL_WINDOWS}
+    verdicts = {}
+    for pool in value["pools"]:
+        name, own = pool["pool"], counts[pool["pool"]]
+        if name in SHARED_POOLS:
+            continue
+        shares = []
+        for seconds in POOL_WINDOWS:
+            if seconds in own:
+                shares.append(f"{own[seconds][0]} of {own[seconds][1]} in {seconds // 3600}h")
+        recent = own.get(POOL_WINDOWS[0])
+        if not recent or not recent[1]:
+            continue  # nothing finished lately: a pool out of service is no evidence either way
+        if recent[0] >= POOL_RECOVERED * recent[1]:
+            verdicts[name] = "good", ", ".join(shares)
+            continue
+        if recent[0] >= POOL_FAILING * recent[1]:
+            continue  # recent builds succeed often enough: whatever the day held, the pool works now
+        for seconds in POOL_WINDOWS:
+            if seconds not in own or now - (recovered or {}).get(name, 0) < seconds:
+                continue
+            succeeded, decided = own[seconds]
+            others = totals[seconds][0] - succeeded, totals[seconds][1] - decided
+            if (decided >= POOL_MIN_BUILDS and succeeded < POOL_FAILING * decided
+                    and others[1] >= POOL_MIN_BUILDS and others[0] > FLEET_HEALTHY * others[1]):
+                latest = pool["builds"]["latest_completion"]
+                text = (f"CI pool **{name}** fails nearly every build: builds succeeded {', '.join(shares)}, "
+                        f"against {others[0]} of {others[1]} on the rest of the fleet in {seconds // 3600}h")
+                if latest and latest.get("url"):
+                    text += f". Latest build {latest.get('conclusion') or 'unknown'}: {latest['url']}"
+                verdicts[name] = "bad", text
+                break
+    return verdicts
+
+
+def fetch_pool_activity():
+    """The public CI pool summary, parsed as `tauceti-fleet status` does, without touching its cache."""
+    from . import ci_overview, pool_activity
+
+    manifest = ci_overview.fetch(pool_activity.MANIFEST)
+    return pool_activity.parse(manifest, ci_overview.fetch(pool_activity.jobs_url(manifest)))
+
+
+def pools_due(state, now):
+    return now - (state.get(POOLS_STATE) or {}).get("checked_at", 0) >= POOLS_INTERVAL
+
+
+POOL_ERRORS = (FleetError, OSError, AttributeError, KeyError, TypeError, ValueError, IndexError)
+
+
+def pools_tick(state, now, send, fetch=fetch_pool_activity, commit=lambda: None):
+    """At most hourly: alert once per pool failing nearly every build, recover once when its
+    builds succeed again. `fetch` may raise; an unreadable summary neither opens nor closes alerts."""
+    if not pools_due(state, now):
+        return state
+    record = state.setdefault(POOLS_STATE, {})
+    record["checked_at"] = now
+    try:
+        pools = record.setdefault("pools", {})
+        verdicts = pool_verdicts(fetch(), now, {name: pool.get("recovered_at", 0) for name, pool in pools.items()})
+    except POOL_ERRORS as error:
+        print(f"fleet alert: CI pool activity unreadable ({type(error).__name__})", file=sys.stderr, flush=True)
+        return state
+    for name, (kind, description) in sorted(verdicts.items()):
+        alerted_at = (pools.get(name) or {}).get("alerted_at")
+        if kind == "bad" and not alerted_at and send(":warning: " + description + "."):
+            pools[name] = dict(alerted_at=now)
+            commit()
+        elif kind == "good" and alerted_at and send(
+                f":check: CI pool **{name}** builds succeed again (builds succeeded {description}); "
+                f"closing the alert opened {duration(now - alerted_at)} ago."):
+            pools[name] = dict(recovered_at=now)
+            commit()
+    return state
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="tauceti-fleet fleet-alert", description=__doc__)
     parser.add_argument("--zulip-config", type=Path,
@@ -375,6 +486,20 @@ def main(argv=None):
         except (FleetError, ValueError) as error:
             docs = error
 
+    pools = None
+    if pools_due(read(path, {}), time.time()):
+        try:
+            pools = fetch_pool_activity()
+        except POOL_ERRORS as error:
+            pools = error
+
+    def pools_fetch():
+        if pools is None:
+            raise ValueError("CI pool activity was not read before the lock")
+        if isinstance(pools, Exception):
+            raise pools
+        return pools
+
     def docs_fetch():
         if docs is None:
             raise ValueError("API docs runs were not read before the lock")
@@ -387,6 +512,7 @@ def main(argv=None):
         tick({name: (entries[name]["machine_id"], value) for name, value in values.items()}, state, time.time(),
              send, lambda: atomic(path, state))
         docs_tick(state, time.time(), send, fetch=docs_fetch, commit=lambda: atomic(path, state))
+        pools_tick(state, time.time(), send, fetch=pools_fetch, commit=lambda: atomic(path, state))
         atomic(path, state)
     return 0
 
