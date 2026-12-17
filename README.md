@@ -1344,7 +1344,10 @@ private SSH targets and credentials. Configure both readers before starting
 producers; empty/unconfigured public scopes fail closed.
 
 Public projections contain permanent host and VM/runner identities, coarse
-worker states, prepared CPU/memory/compiler pressure and source freshness. They
+worker states, prepared CPU/memory/compiler pressure, worker task counts and
+task-limit rejections, per-drive I/O rates and latency under kernel device names
+(`nvme0n1`, `sda`, `md127`, `dm-0`; the broker rejects any other name) and source
+freshness. They
 exclude private paths, raw errors, process arguments, credentials, environment,
 prompts and model output. Unsupported metrics remain unknown. Slot absence and
 observer failure do not establish free capacity. Historical telemetry starts only
