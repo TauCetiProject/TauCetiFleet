@@ -47,7 +47,7 @@ test('a receiver redirect is not followed and is reported unavailable',async()=>
   assert.equal(upstream.length,1);
 });
 
-test('the largest projected host fits the monitoring body limit; a larger body does not',async()=>{
+test('a host at the row limits (ASCII names) fits the monitoring body limit; a larger body does not',async()=>{
   upstream=[];reply=()=>Response.json({accepted:true});
   const largest=frame(128);
   assert.ok(JSON.stringify(largest).length>64000);
@@ -55,7 +55,9 @@ test('the largest projected host fits the monitoring body limit; a larger body d
   const oversized=frame(128);oversized.hosts[0].slots.forEach(s=>{s.runner_name='r'.repeat(300);});
   oversized.hosts[0].workers.forEach(w=>{w.state='s'.repeat(300);});
   assert.ok(JSON.stringify(oversized).length>128000);
-  assert.ok([400,413].includes((await post(oversized)).status));
+  const forwarded=upstream.length;
+  assert.equal((await post(oversized)).status,413);
+  assert.equal(upstream.length,forwarded);
   const other=await mf.dispatchFetch('https://fleet.taucetiproject.org/v1/runners',{method:'POST',body:'x'.repeat(20000)});
   assert.equal(other.status,413);
 });
