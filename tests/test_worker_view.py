@@ -12,7 +12,9 @@ from unittest.mock import patch
 
 import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
-from tauceti_fleet import cli, github, host, remote, status_follow, store, worker_view
+from tauceti_fleet import cli, github, host, hostos, remote, status_follow, store, worker_view
+
+hostos.MACOS = False
 
 OPENED = 1_800_000_000
 NOW = OPENED + 86400

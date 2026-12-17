@@ -6,8 +6,10 @@ from unittest.mock import patch
 
 import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
-from tauceti_fleet import host, capacity, lean_pressure
+from tauceti_fleet import host, hostos, capacity, lean_pressure
 from tauceti_fleet.capabilities import GIB, memory_pressure
+
+hostos.MACOS = False
 
 
 class ElasticMemory(unittest.TestCase):

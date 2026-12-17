@@ -10,7 +10,9 @@ from unittest.mock import patch
 
 import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
-from tauceti_fleet import cli, ci_overview, github, pool_activity as pools, remote, status_follow, store
+from tauceti_fleet import cli, ci_overview, github, hostos, pool_activity as pools, remote, status_follow, store
+
+hostos.MACOS = False
 
 
 class PoolActivity(unittest.TestCase):
