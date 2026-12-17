@@ -341,16 +341,34 @@ completions and memory events when choosing concurrency. Workers use currently
 available memory under the same parent ceiling. CI receives
 priority over this fleet, not an entitlement over other users' allocations.
 
+Choosing slot types: for PR build capacity, use native PR slots (`--ci pr`).
+They are the recommended default for typical hosts. The host reclaims a native
+job's clean file cache directly, while a VM guest's file cache stays charged to
+QEMU until the guest releases it and reports the freed pages, and every ordinary
+VM exposes the shared CI RAM ceiling (or `--ci-memory-gib` if higher; that flag
+is a floor, not a cap). In practice the same hardware runs many more native
+builds: chungus5 (96 threads, 125 GiB) runs 15 native PR slots, while verdandi,
+the same model, stalled on memory with 7 VM slots on 18 Dec 2026. Native jobs
+run in a private rootless namespace, which shares the host kernel. VM slots are
+the paranoid option: staging-capable registrations (`--ci staging` or `--ci both`)
+use them, and on a mixed host `reserve-staging` keeps the remaining ordinary
+slots native. Choose VMs for PR work only when a host's owner specifically
+requires VM isolation, and then size them by measured guest memory.
+
 Example CI configurations for dedicated volunteer hosts:
 
 ```sh
-# 64 cores / 500 GB RAM: 12 jobs, 408 GiB including guest overhead.
+# Typical prepared PR build host (recommended): up to 12 native PR slots. Tune the
+# ceiling by completed builds per hour, job latency and memory pressure.
+tauceti-fleet enable local --ci pr --max-jobs 12
+# VM examples, for hosts that must also take staging:
+# 64 cores / 500 GB RAM: up to 12 VM jobs.
 tauceti-fleet enable local --ci both --max-jobs 12 --ci-vcpus 16 --ci-memory-gib 32
-# 88 cores / 1 TB RAM: 24 jobs, 816 GiB including guest overhead.
+# 88 cores / 1 TB RAM: up to 24 VM jobs.
 tauceti-fleet enable local --ci both --max-jobs 24 --ci-vcpus 16 --ci-memory-gib 32
-# 32 cores / 128 GB RAM: 3 jobs, 102 GiB including guest overhead.
+# 32 cores / 128 GB RAM: up to 3 VM jobs.
 tauceti-fleet enable local --ci both --max-jobs 3 --ci-vcpus 16 --ci-memory-gib 32
-# Explicit memory-overcommit trial; 384 GiB virtual RAM shares an 80 GiB CI ceiling.
+# Explicit memory-overcommit trial: up to 12 VMs at 80 GiB of virtual RAM each share an 80 GiB physical CI ceiling.
 tauceti-fleet enable local --ci both --max-jobs 12 --ci-vcpus 16 --ci-memory-gib 32 --ci-memory-budget-gib 80
 ```
 
