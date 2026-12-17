@@ -22,7 +22,7 @@ export async function telemetry(request, env, storage) {
     // Same allowlist as the CI receiver. Unknown private fields never leave the broker.
     exact(value,'schema source observed_at hosts'); exact(value.source,'id epoch sequence');
     const h=value.hosts[0];
-    exact(h,'machine_id alias observed_at transport_at connected coverage source_revision controller_error ci_enabled workers_enabled ci_max_jobs worker_limit resources cpu_idle_fraction memory_pressure compiler slots workers slots_truncated workers_truncated admission activity capacity_context worker_memory worker_admission ci_cooldown');
+    exact(h,'machine_id alias observed_at transport_at connected coverage source_revision controller_error ci_enabled workers_enabled ci_max_jobs worker_limit resources cpu_idle_fraction memory_pressure compiler slots workers slots_truncated workers_truncated admission activity capacity_context worker_memory worker_tasks worker_admission ci_cooldown drive_io');
     exact(h.resources,'cpus memory_total memory_available'); exact(h.compiler,'observed_at waiting_guests guests healthy');
     if (!Array.isArray(h.slots) || h.slots.length>128 || !Array.isArray(h.workers) || h.workers.length>128) throw new Error('limit');
     h.slots.forEach(s=>exact(s,'slot instance_id runner_id runner_name phase busy started_at vcpus memory_gib compiler'));
@@ -34,10 +34,29 @@ export async function telemetry(request, env, storage) {
       primitive(slot.compiler.observed_at);
       for (const key of ['waiting_now','running_now','completed','oldest_wait','wait_seconds','run_seconds','lost']) numeric(slot.compiler[key]);
     }
-    for (const [key,scalar] of Object.entries(h)) if (!['resources','compiler','slots','workers','admission','activity','capacity_context','worker_memory','worker_admission','ci_cooldown'].includes(key)) primitive(scalar);
+    for (const [key,scalar] of Object.entries(h)) if (!['resources','compiler','slots','workers','admission','activity','capacity_context','worker_memory','worker_tasks','worker_admission','ci_cooldown','drive_io'].includes(key)) primitive(scalar);
     if (h.worker_memory !== undefined) {
       exact(h.worker_memory,'working_set charged maximum high swap oom_kill stall_some stall_full');
       Object.values(h.worker_memory).forEach(numeric);
+    }
+    if (h.worker_tasks !== undefined) {
+      const t=h.worker_tasks;
+      exact(t,'current maximum peak rejected new_rejections sample_seconds last_rejection_at');
+      for (const k of ['current','maximum','peak','rejected','new_rejections']) count(t[k]);
+      numeric(t.sample_seconds); numeric(t.last_rejection_at);
+    }
+    if (h.drive_io !== undefined && h.drive_io !== null) {
+      const d=h.drive_io;
+      exact(d,'observed_at interval_seconds drives');
+      time(d.observed_at); numeric(d.interval_seconds);
+      if (!Array.isArray(d.drives) || d.drives.length>32) throw new Error('limit');
+      for (const row of d.drives) {
+        exact(row,'device '+DRIVE_RATES.join(' '));
+        // Kernel names of whole drives and arrays only, as tauceti_fleet.drive_io samples them.
+        if (row.device!==null && (typeof row.device!=='string' || !DEVICE.test(row.device))) throw new Error('device');
+        DRIVE_RATES.forEach(k=>numeric(row[k])); count(row.in_flight);
+        if (row.utilization!==null && row.utilization>1) throw new Error('utilization');
+      }
     }
     if (h.worker_admission !== undefined) {
       exact(h.worker_admission,'state reason');
@@ -87,6 +106,8 @@ export async function telemetry(request, env, storage) {
     return Response.json({accepted:response.ok}, {status:response.ok?200:response.status===400?400:503});
   } catch { return Response.json({error:'telemetry observer unavailable'}, {status:503}); }
 }
+const DEVICE=/^(nvme\d{1,3}n\d{1,3}|sd[a-z]{1,3}|vd[a-z]{1,3}|xvd[a-z]{1,3}|md\d{1,4}|dm-\d{1,4})$/;
+const DRIVE_RATES=['writes_per_second','write_mib_per_second','write_latency_ms','reads_per_second','read_mib_per_second','read_latency_ms','utilization','in_flight'];
 function exact(value, fields) {
   if (!value || typeof value!=='object' || Array.isArray(value) || Object.keys(value).some(k=>!fields.split(' ').includes(k))) throw new Error('private field');
 }
@@ -97,3 +118,5 @@ function primitive(value) {
   throw new Error('invalid public scalar');
 }
 function numeric(value) { if (value!==null && (typeof value!=='number' || !Number.isFinite(value) || value<0)) throw new Error('numeric'); }
+function count(value) { if (value!==null && (!Number.isSafeInteger(value) || value<0)) throw new Error('count'); }
+function time(value) { if (value!==null && (typeof value!=='string' || value.length>40 || !Number.isFinite(Date.parse(value)))) throw new Error('time'); }
