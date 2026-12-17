@@ -77,6 +77,13 @@ def parser():
     infra.add_argument("--slots", dest="count", type=int, required=True)
     infra.add_argument("--pr-slots", type=int, help="also set the PR slot count below them (0: infra only)")
     infra.add_argument("--json", action="store_true")
+    yielding = sub.add_parser("nightly-yield",
+                              help="show or switch whether PR slots take no new PR job while the host's nightly slot runs its job")
+    yielding.add_argument("host")
+    switch = yielding.add_mutually_exclusive_group()
+    switch.add_argument("--on", dest="setting", action="store_const", const="on")
+    switch.add_argument("--off", dest="setting", action="store_const", const="off")
+    yielding.add_argument("--json", action="store_true")
     reserve = sub.add_parser("reserve-staging", help="reserve CI slots for staging as current guests finish")
     reserve.add_argument("host")
     reserve.add_argument("--slots", dest="maximum", type=int, required=True)
@@ -477,6 +484,8 @@ def main(argv=None, *, _status_results=None, _standalone=False):
                     payload["worker_env"] = changes
             if args.command == "ci-tree":
                 payload.update(setting=args.setting, slots=args.slots)
+            if args.command == "nightly-yield":
+                payload.update(setting=args.setting)
             if args.command == "infra-slots":
                 payload.update(count=args.count)
                 if args.pr_slots is not None:
@@ -647,6 +656,9 @@ def main(argv=None, *, _status_results=None, _standalone=False):
                     if value.get("ci_staging_slots"):
                         print(f"Reserved for staging: {value['ci_staging_slots']} slots"
                               + (f", {value['ci_staging_memory_gib']} GiB RAM each" if value.get("ci_staging_memory_gib") else ""))
+                    if value.get("ci_pr_yields_to_nightly"):
+                        print("PR slots yield to the nightly: " + ("no new PR job while it runs"
+                              if status.get("ci_pr_yielding_to_nightly") else "nightly not running, PR jobs taken"))
                     if value.get("ci_staging_reservation_error"):
                         print("Staging reservation invalid: " + value["ci_staging_reservation_error"])
                     memory = status.get("worker_memory")

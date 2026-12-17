@@ -841,6 +841,23 @@ def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None,
                 ci_memory_budget_gib=capacity.memory_budget_gib(value))
 
 
+def set_nightly_yield(setting):
+    """Show, or switch live, whether PR slots yield to this host's nightly slot.
+
+    Only future guests are affected: a running build finishes, and no admission,
+    guest or slot count changes. `setting` is "on", "off" or None (show).
+    """
+    if setting is not None:
+        if setting not in ("on", "off"):
+            raise FleetError("Choose --on or --off")
+        update_host(validate=capacity.validate_nightly_yield, **{capacity.NIGHTLY_YIELD: setting == "on"})
+        event("ci_nightly_yield_setting", value=setting)
+    config = host_config()
+    return dict(ci_pr_yields_to_nightly=capacity.nightly_yield(config),
+                nightly_slots=capacity.nightly_slots(config),
+                nightly_busy=nightly_busy(config))
+
+
 def reserve_staging(maximum, memory_gib=None):
     """Change future guest classes without stopping guests or either admission role.
 
@@ -1514,6 +1531,32 @@ class InventoryGrace:
                     grace_until=self.deadline(config), held_workers=self.held)
 
 
+# A nightly job that has run longer than this no longer holds PR jobs back: a stuck
+# or forgotten guest must not take a host's PR capacity indefinitely. The build step
+# takes 4.5 to 5 hours on tauchonki (Dec 2026); each re-run is a new job.
+NIGHTLY_YIELD_MAX_SECONDS = 8 * 3600
+
+
+def nightly_busy(config):
+    """Whether a protected nightly slot's guest is running its job, for the PR yield option.
+
+    Anything uncertain counts as not busy, so the other slots behave as without the
+    option: no nightly slot, an unreadable slot state, a stopped guest, or a job older
+    than NIGHTLY_YIELD_MAX_SECONDS.
+    """
+    for index in capacity.nightly_slots(config):
+        try:
+            value = read(vm.slot_file({"ci_slot": index}, "vm.json"), {})
+            if (not isinstance(value, dict) or value.get("busy") is not True or value.get("phase") == "cleanup"
+                    or time.time() - value.get("job_started_at", value["started_at"]) > NIGHTLY_YIELD_MAX_SECONDS
+                    or ci_service_state(value["unit"])[0] is False):
+                continue
+        except (FleetError, OSError, ValueError, KeyError, TypeError):
+            continue
+        return True
+    return False
+
+
 class CISlot:
     """Independent guest lifecycle; all slots share the machine's admission limit."""
 
@@ -1532,11 +1575,18 @@ class CISlot:
         self.buffer = b""
 
     def step(self, config, *, inventory, refresh, cooling, admitted=None, reservations=None, recovery=None, priority=False,
-             priority_only=False):
+             priority_only=False, nightly=False):
         config = dict(capacity.for_slot(config, self.index),
                       # An unused slot still recreates a retired identity a queued job targets.
                       ci_enabled=config["ci_enabled"] and (recovery is not None or not capacity.unused(config, self.index))
                       and (self.index < capacity.jobs(config) if admitted is None else admitted))
+        # `nightly`: the host's nightly slot is running its job (nightly_busy). With the
+        # yield option on, this slot's next guest takes no PR job; a recovery recreates an
+        # identity a queued job already targets, so it never yields.
+        yielding = (nightly and recovery is None and capacity.nightly_yield(config)
+                    and capacity.yield_kinds(config) != config["ci_kinds"])
+        if yielding:
+            config = dict(config, ci_kinds=capacity.yield_kinds(config), ci_nightly_yield=True)
         cooling = cooling or read(vm.slot_file(config, "ci-slot-backoff.json"), {}).get("until", 0) > time.time()
         path = vm.slot_file(config, "vm.json")
         value = read(path, {})
@@ -1615,8 +1665,12 @@ class CISlot:
             if value and own.get("busy") and not value.get("busy"):
                 value["busy"] = True
                 atomic(path, value)
+            # An idle guest registered for the other side of the nightly yield: one that
+            # could take a PR job while the nightly runs, or a staging-only one after it.
+            yield_change = bool(value) and (("pr" in (value.get("ci_kinds") or [])) if yielding
+                                            else bool(value.get("ci_nightly_yield")))
             if (value and value.get("phase") != "cleanup" and not value.get("busy")
-                    and (not config["ci_enabled"] or cooling or value.get("withdrawing_at")
+                    and (not config["ci_enabled"] or cooling or value.get("withdrawing_at") or yield_change
                          or native_runner.idle_expired(value, own)
                          or ci_pool.priority_surplus(value, own, time.time())
                          # infra-slots --pr-slots moves slots between PR and infra.
@@ -1626,7 +1680,12 @@ class CISlot:
                              and own.get("status") != "online"))
                     and (config.get("ci_idle_pool") or time.time() - value["started_at"] >= 60)):
                 surplus = ci_pool.priority_surplus(value, own, time.time())
-                if surplus:
+                if yield_change and not surplus:
+                    # Deregister first: GitHub refuses if a job won the idle race, and
+                    # the guest then keeps running it.
+                    value["routing_labels"] = ci_pool.labels(value, own)
+                    retired = vm.retire_idle(config, value)
+                elif surplus:
                     # Native retirement may finish its cleanup later; the slot's next guest
                     # is ordinary either way.
                     self.priority_retired_at = time.time()
@@ -1647,7 +1706,7 @@ class CISlot:
                     value = {}
                     self.close()
                     self.next_vm = time.time() + 5
-        if config["ci_enabled"] and not cooling and not value and time.time() >= self.next_vm:
+        if config["ci_enabled"] and config["ci_kinds"] and not cooling and not value and time.time() >= self.next_vm:
             if not recovery and priority_only and time.time() - self.priority_retired_at >= ci_pool.PRIORITY_RETRY_SECONDS:
                 config = dict(config, ci_priority_only=True)
             value = vm.start(dict(config, ci_recover_instance=recovery["instance"],
@@ -1870,6 +1929,7 @@ def daemon():
                 circuit = read(state_dir() / "ci-backoff.json", {})
                 cooling = circuit.get("until", 0) > time.time()
                 stale = grace.stale
+                nightly = capacity.nightly_yield(config) and nightly_busy(config)
                 values = []
                 slot_errors = {"pool": pool_error} if pool_error else {}
                 if stale:
@@ -1881,7 +1941,8 @@ def daemon():
                         value = slot.step(config, inventory=inventory, refresh=refresh and not stale,
                                           cooling=cooling or stale,
                                           admitted=index in admitted, reservations=reservations, recovery=recovery_slots.get(index), priority=True,
-                                          priority_only=priority_wanted > 0 and ci_pool.priority_slot(config, index))
+                                          priority_only=priority_wanted > 0 and ci_pool.priority_slot(config, index),
+                                          nightly=nightly)
                         if value.get("ci_priority_only") and value.get("instance") not in live_instances:
                             priority_wanted -= 1
                     except (FleetError, OSError, ValueError, KeyError) as exc:
@@ -2001,6 +2062,8 @@ def daemon():
                         ci_staging_slots=capacity.reservation(config)[0],
                         ci_staging_memory_gib=config.get("ci_staging_memory_gib"),
                         ci_staging_reservation_error=capacity.reservation(config)[1],
+                        ci_pr_yields_to_nightly=capacity.nightly_yield(config),
+                        ci_pr_yielding_to_nightly=bool(nightly),
                         ci_errors=slot_errors,
                         ci_inventory_grace=grace.status(config),
                     ),
@@ -2057,6 +2120,7 @@ def status_report(config):
         ci_staging_slots=capacity.reservation(config)[0],
         ci_staging_memory_gib=config.get("ci_staging_memory_gib"),
         ci_staging_reservation_error=capacity.reservation(config)[1],
+        ci_pr_yields_to_nightly=capacity.nightly_yield(config),
         ci_enrolled=bool(config.get("ci_broker_url")),
         workers_enabled=config["workers_enabled"],
         max_workers=config["max_workers"],
@@ -2158,6 +2222,8 @@ def rpc(payload):
             event("ci_shared_tree_setting", value=payload.get("setting"), slots=payload.get("slots"))
         config = host_config()
         return dict(ci_tree.status(), enabled=ci_tree.enabled(config), slots=ci_tree.slots(config))
+    if action == "nightly-yield":
+        return set_nightly_yield(payload.get("setting"))
     if action == "configure":
         return configure(payload)
     if action == "enroll":

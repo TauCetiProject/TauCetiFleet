@@ -653,6 +653,8 @@ def _start(config):
             slot=config.get("ci_slot", 0),
             ci_kinds=config.get("ci_kinds", ["staging"]),
             **({"ci_priority_only": True} if priority_only else {}),
+            # Started without PR while the host's nightly ran (host.CISlot.step).
+            **({"ci_nightly_yield": True} if config.get("ci_nightly_yield") else {}),
             repository="TauCetiProject/TauCetiRoadmap" if config.get("ci_kinds") in (["roadmap"], ["control"]) else "TauCetiProject/TauCeti",
             instance=instance,
             unit=unit + ".service",

@@ -179,6 +179,44 @@ def protected_slots(config):
     return result
 
 
+# Opt-in, per host: while a protected nightly slot's guest runs its job, the host's
+# shared PR slots take no new PR job. A running PR build finishes; staging keeps its
+# slot (the slot's next guest advertises staging only), so the merge queue never
+# waits behind a nightly. Decision 421: on tauchonki the nightly guest plus a PR
+# guest left 60 workers without memory for about 5 hours a day (18 Dec 2026).
+NIGHTLY_YIELD = "ci_pr_yields_to_nightly"
+
+
+def validate_nightly_yield(config):
+    if type(config.get(NIGHTLY_YIELD, False)) is not bool:
+        raise FleetError(f"{NIGHTLY_YIELD} must be true or false")
+
+
+def nightly_yield(config):
+    """Whether this host's PR slots yield to its nightly slot; anything but true is off."""
+    return config.get(NIGHTLY_YIELD) is True
+
+
+def nightly_slots(config):
+    """Protected nightly slot numbers; none when the protected slot map is invalid."""
+    try:
+        return sorted(i for i, v in protected_slots(config).items() if v["kind"] == "nightly")
+    except FleetError:
+        return []
+
+
+def yield_kinds(config):
+    """The classes a slot's next guest advertises while PR yields to the nightly.
+
+    Only shared slots that take PR jobs yield: protected and reserved staging slots keep
+    their classes. The result drops PR; an empty list means the slot starts no guest.
+    """
+    kinds = config.get("ci_kinds") or []
+    if config.get("ci_slot_runner_group_id") is not None or "pr" not in kinds:
+        return kinds
+    return [kind for kind in kinds if kind != "pr"]
+
+
 def infra_slots(config):
     """Protected infra slot numbers. They sit above the PR slots, so ci_max_jobs
     minus their count is the host's PR slot count."""
