@@ -101,7 +101,8 @@ export async function telemetry(request, env, storage) {
   try {
     const response = await fetch('https://ci-data.taucetiproject.org/ingest/operations/host', {
       method:'POST', headers:{Authorization:'Bearer '+env.OPERATIONS_INGEST_TOKEN,'Content-Type':'application/json'},
-      body:JSON.stringify(value), redirect:'error', signal:AbortSignal.timeout(2000),
+      // workerd throws on redirect:'error'; with 'manual' a redirect is a non-ok response, never followed.
+      body:JSON.stringify(value), redirect:'manual', signal:AbortSignal.timeout(2000),
     });
     return Response.json({accepted:response.ok}, {status:response.ok?200:response.status===400?400:503});
   } catch { return Response.json({error:'telemetry observer unavailable'}, {status:503}); }
