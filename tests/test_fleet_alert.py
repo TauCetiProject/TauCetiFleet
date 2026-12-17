@@ -352,5 +352,173 @@ class DocsStaleness(unittest.TestCase):
         self.assertNotIn("alerted_at", state[fleet_alert.DOCS_STATE])
 
 
+def iso(moment):
+    import datetime
+    return datetime.datetime.fromtimestamp(moment, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def summary(now, pools, *, partial=False, through=None, latest=None):
+    """A parsed public pool summary: `pools` maps a pool to {window hours: (succeeded, failed)};
+    each pool's latest build failed a minute before `now` unless `latest` gives (conclusion, time)."""
+    at = now if through is None else through
+    conclusion, completed = latest or ("failure", now - 60)
+    rows = []
+    for name, windows in pools.items():
+        rows.append(dict(pool=name, builds=dict(
+            windows=[dict(seconds=hours * 3600, finished=s + f + 3, success=s, failure=f, cancelled=3, skipped=0, other=0)
+                     for hours, (s, f) in windows.items()],
+            latest_completion=dict(id="1", url=f"https://github.com/x/y/actions/runs/1/job/{name}",
+                                   conclusion=conclusion, completed_at=iso(completed)))))
+    return dict(through=iso(at), coverage="partial" if partial else "retained_observations",
+                partial=partial, pools=rows)
+
+
+class FailingPools(unittest.TestCase):
+    """The CI pool check: one alert when a host's pool fails nearly every build, one on recovery."""
+
+    HOUR = 60 * 60
+    START = 1_795_000_000
+    HEALTHY = {"brett": {3: (20, 2), 24: (160, 15)}, "self-hosted": {3: (100, 5), 24: (950, 56)},
+               "github": {3: (0, 2), 24: (2, 12)}}
+
+    def tick(self, state, now, pools, sent, **kwargs):
+        return fleet_alert.pools_tick(state, now, lambda text: sent.append(text) or True,
+                                      fetch=lambda: summary(now, {**self.HEALTHY, **pools}, **kwargs))
+
+    def test_alerts_once_and_recovers_once(self):
+        state, sent = {}, []
+        broken = {"leanfro": {3: (0, 12), 24: (1, 102)}}
+        for hours in range(5):
+            self.tick(state, self.START + hours * self.HOUR, broken, sent)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("CI pool **leanfro** fails nearly every build", sent[0])
+        self.assertIn("0 of 12 in 3h, 1 of 103 in 24h", sent[0])
+        self.assertIn("120 of 129 on the rest of the fleet in 3h", sent[0])
+        self.assertIn("job/leanfro", sent[0])
+        # The fixed slot's first successes: the 3 h window recovers while 24 h still holds the failures.
+        now = self.START + 6 * self.HOUR
+        self.tick(state, now, {"leanfro": {3: (2, 1), 24: (3, 103)}}, sent, latest=("success", now - 60))
+        self.assertEqual(len(sent), 2)
+        self.assertIn("leanfro** builds succeed again", sent[1])
+        self.assertIn("closing the alert opened 6h 00m ago", sent[1])
+        # A quiet slot or an ordinary failure afterwards does not reopen it from the old 24 h window.
+        self.tick(state, now + self.HOUR, {"leanfro": {3: (0, 0), 24: (3, 103)}}, sent)
+        self.tick(state, now + 2 * self.HOUR, {"leanfro": {3: (0, 2), 24: (3, 105)}}, sent)
+        self.assertEqual(len(sent), 2)
+        # A fresh run of fast failures does.
+        self.tick(state, now + 4 * self.HOUR, {"leanfro": {3: (0, 11), 24: (3, 116)}}, sent)
+        self.assertEqual(len(sent), 3)
+
+    def test_only_a_success_after_the_alert_closes_it(self):
+        state, sent = {}, []
+        self.tick(state, self.START, {"leanfro": {3: (1, 11), 24: (1, 11)}}, sent)
+        self.assertEqual(len(sent), 1)
+        # The failures age out of the 3 h window, leaving a success from before the alert.
+        now = self.START + self.HOUR
+        self.tick(state, now, {"leanfro": {3: (1, 0), 24: (1, 11)}}, sent, latest=("success", self.START - 60))
+        self.assertEqual(len(sent), 1)
+        now += self.HOUR
+        self.tick(state, now, {"leanfro": {3: (2, 0), 24: (2, 11)}}, sent, latest=("success", now - 60))
+        self.assertEqual(len(sent), 2)
+
+    def test_reopening_waits_for_windows_that_start_after_the_recovery(self):
+        state, sent = {}, []
+        self.tick(state, self.START, {"leanfro": {3: (0, 12), 24: (0, 12)}}, sent)
+        recovered = self.START + self.HOUR
+        self.tick(state, recovered, {"leanfro": {3: (3, 0), 24: (3, 12)}}, sent, latest=("success", recovered - 60))
+        self.assertEqual(len(sent), 2)
+        # Three hours later by the local clock, but the summary lags: its 3 h window starts before the recovery.
+        now = recovered + 3 * self.HOUR
+        self.tick(state, now, {"leanfro": {3: (0, 12), 24: (3, 24)}}, sent, through=now - 10 * 60)
+        self.assertEqual(len(sent), 2)
+        now += self.HOUR
+        self.tick(state, now, {"leanfro": {3: (0, 12), 24: (3, 36)}}, sent)
+        self.assertEqual(len(sent), 3)
+
+    def test_the_day_window_catches_slow_failures(self):
+        sent = []
+        self.tick({}, self.START, {"leanfro": {3: (0, 4), 24: (2, 30)}}, sent)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("in 24h", sent[0])
+
+    def test_thresholds(self):
+        cases = [
+            ({"leanfro": {3: (0, 9), 24: (0, 9)}}, 0),  # too few builds
+            ({"leanfro": {3: (1, 9), 24: (1, 9)}}, 0),  # 10 builds but 10% succeeded
+            ({"leanfro": {3: (0, 10), 24: (0, 10)}}, 1),
+            ({"leanfro": {3: (2, 3), 24: (2, 40)}}, 0),  # recent builds mostly succeed
+            ({"leanfro": {3: (0, 0), 24: (0, 40)}}, 0),  # nothing finished lately
+            ({"github": {3: (0, 40), 24: (0, 400)}}, 0),  # not a host's pool
+        ]
+        for pools, expected in cases:
+            with self.subTest(pools=pools):
+                sent = []
+                self.tick({}, self.START, pools, sent)
+                self.assertEqual(len(sent), expected)
+
+    def test_a_failing_fleet_is_not_a_host_fault(self):
+        sent = []
+        fleet_alert.pools_tick({}, self.START, lambda text: sent.append(text) or True, fetch=lambda: summary(
+            self.START, {"leanfro": {3: (0, 12), 24: (0, 100)}, "brett": {3: (5, 5), 24: (50, 50)}}))
+        self.assertEqual(sent, [])
+
+    def test_the_day_window_needs_the_fleet_healthy_now(self):
+        sent = []
+        fleet_alert.pools_tick({}, self.START, lambda text: sent.append(text) or True, fetch=lambda: summary(
+            self.START, {"leanfro": {3: (0, 10), 24: (1, 11)}, "brett": {3: (0, 12), 24: (100, 12)}}))
+        self.assertEqual(sent, [])
+
+    def test_summaries_missing_a_window_are_unusable(self):
+        sent = []
+        self.tick({}, self.START, {"leanfro": {3: (0, 12), 24: (0, 100)}, "brett": {3: (20, 2)}}, sent)
+        self.assertEqual(sent, [])
+
+    def test_malformed_state_and_truncated_reads_are_survived(self):
+        import http.client
+        sent = []
+        for bad in ({fleet_alert.POOLS_STATE: dict(checked_at="soon")}, {fleet_alert.POOLS_STATE: None},
+                    {fleet_alert.POOLS_STATE: dict(pools=dict(leanfro=None))}):
+            with self.subTest(state=bad):
+                self.assertTrue(fleet_alert.pools_due(bad, self.START))
+                self.tick(bad, self.START, {"leanfro": {3: (0, 12), 24: (0, 100)}}, sent)
+        self.assertEqual(len(sent), 3)
+        def truncated():
+            raise http.client.IncompleteRead(b"")
+        fleet_alert.pools_tick({}, self.START, sent.append, fetch=truncated)
+        self.assertEqual(len(sent), 3)
+
+    def test_checks_at_most_hourly_and_ignores_unusable_summaries(self):
+        state, sent, calls = {}, [], []
+        def fetch():
+            calls.append(1)
+            return summary(self.START, {**self.HEALTHY, "leanfro": {3: (0, 12), 24: (0, 100)}}, partial=True)
+        for minutes in range(120):
+            fleet_alert.pools_tick(state, self.START + minutes * 60, sent.append, fetch=fetch)
+        self.assertEqual((len(calls), sent), (2, []))
+        stale = {}
+        self.tick(stale, self.START, {"leanfro": {3: (0, 12), 24: (0, 100)}}, sent, through=self.START - self.HOUR)
+        def broken():
+            raise OSError("unreachable")
+        fleet_alert.pools_tick({}, self.START, sent.append, fetch=broken)
+        self.assertEqual(sent, [])
+
+    def test_failed_delivery_is_retried_next_hour(self):
+        state, sent = {}, []
+        broken = summary(self.START, {**self.HEALTHY, "leanfro": {3: (0, 12), 24: (0, 100)}})
+        fleet_alert.pools_tick(state, self.START, lambda text: False, fetch=lambda: broken)
+        self.assertNotIn("leanfro", state[fleet_alert.POOLS_STATE]["pools"])
+        fleet_alert.pools_tick(state, self.START + self.HOUR, lambda text: sent.append(text) or True,
+                               fetch=lambda: dict(broken, through=summary(self.START + self.HOUR, {})["through"]))
+        self.assertEqual(len(sent), 1)
+
+    def test_pool_record_does_not_disturb_host_records(self):
+        state = {}
+        self.tick(state, self.START, {}, [])
+        fleet_alert.tick({"tauchonki": ("m" * 32, report(["working"] * 4, now=self.START))}, state, self.START,
+                         lambda text: True)
+        self.assertIn(fleet_alert.POOLS_STATE, state)
+        self.assertIn("m" * 32, state)
+
+
 if __name__ == "__main__":
     unittest.main()

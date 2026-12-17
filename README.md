@@ -326,8 +326,15 @@ build needed about 120 GiB of disk in November 2026 and grows by 1 to 2 GiB a da
 PR runners it ran out of 100 GiB guest disks, hit a 54 GiB memory cap with 96 CPUs exposed, and
 was starved of CPU on a busy host. The qcow2 disk allocates on write, and the job runs once a
 day, so between runs the slot holds only an idle warm guest. Like PR guests, the nightly QEMU
-keeps `ManagedOOMPreference=avoid`, so systemd-oomd prefers other units under pressure (it does
-not change the kernel's choice at the CI slice's own ceiling), and it
+keeps `ManagedOOMPreference=avoid`, so systemd-oomd prefers other units under pressure. That
+does not change the kernel's choice at the shared ceiling, where guest RAM is overcommitted: a
+nightly guest near its 64 GiB and a PR guest near 55 GiB together fill a 112 GiB ceiling, and
+at equal OOM scores the kernel kills the larger, the nightly (tauchonki, 17 Dec 2026). So the
+nightly QEMU runs at `OOMScoreAdjust=100`, the lowest a user manager grants, and VM guests
+that take PR jobs at 500, level with worker processes. The gap is 0.4 of the ceiling, so a PR
+guest goes first unless it holds about 45 GiB less than the nightly; TauCeti's PR CI recovery
+re-dispatches a head left without a build status. Scores are set when a guest launches; a live
+update leaves running guests with the scores they started with. The nightly
 runs at the PR builds' CPU weight within the CI slice, which outranks the worker slice. Fleet
 has no on-demand protected slots: the guest stays warm, and PR recovery cannot borrow it.
 
@@ -348,7 +355,13 @@ uvx --from 'git+https://github.com/TauCetiProject/TauCetiFleet.git@main' tauceti
 ```
 
 `update local` uses this account's host identity even without an operator
-inventory. The new updater also supports SSH targets running the old controller:
+inventory. The new controller runs under the Python that runs the update. Under
+`uvx` that may be a uv-managed CPython, which cannot find NixOS's CA certificates
+(uv prefers it even with `--python python3`); a host with a CI broker refuses such
+an update before any change. On NixOS run `python3 -m tauceti_fleet update local`
+from a clean checkout of main instead. The launcher then keeps
+`/run/current-system/sw/bin/python3`; `uvx --python-preference only-system` would
+pin a Nix store path that garbage collection can later remove. The new updater also supports SSH targets running the old controller:
 it restarts only that controller's main process via its existing systemd restart
 policy. Later updates use SIGHUP and preserve admission leases during re-exec.
 
@@ -696,7 +709,8 @@ configured RAM in advance. CI defaults to the same shared ceiling; an explicit
 `ci_memory_budget_gib` still applies to its child slice. CPU priorities are
 unchanged. Concurrent compilers can still grow after passing
 the gate, so the aggregate emergency bound remains necessary. Worker processes
-have `OOMScoreAdjust=500`, biasing kernel OOM victim selection toward workers;
+have `OOMScoreAdjust=500`, biasing kernel OOM victim selection toward workers
+over staging and control guests (PR guests run at the same 500, the nightly at 100);
 this does not guarantee protection for large CI guests.
 
 Worker RAM includes cached file data. Estimated working memory subtracts cold
@@ -1280,6 +1294,22 @@ reads of the public `api-docs.yml` run list on `main` (the 20 newest successful 
 runs, taking whichever finished last, so a rerun of an older run counts). When the newest finished run did not succeed
 and the last success is more than 24 hours old, it sends one alert; the next successful run sends
 one recovery message. An unreadable run list neither opens nor closes the alert.
+
+Once an hour it also reads the public CI pool summary that `status` shows (two reads of
+ci-data.taucetiproject.org, no GitHub requests) and judges each host's pool on its builds'
+successes against successes plus failures; cancellations and skips do not count. A pool alerts
+once when, in its 3 h or 24 h window, it finished at least 10 such builds with under 10%
+successes, its 3 h window is also under 10%, and the rest of the fleet in the same window
+finished at least 10 with over half succeeding and is not under half in the last 3 h either (so a
+broken `main` is not blamed on one host). The shared pools count toward the rest of the fleet.
+A slot whose guest cannot build fails fast, so the 3 h window catches it within a few hours
+while a healthy slot finishes only a handful of builds in 3 h; the 24 h window catches slower
+failures. The alert closes with one message when the pool's latest build succeeded after the
+alert opened and its 3 h window is at least half successes; after that, only windows that start
+after the recovery (by the summary's own observation time) can reopen it. The shared pools
+(`self-hosted`, `github`, `namespace`, `unknown`) are not judged. A partial, stale or
+unreadable summary, one missing a window, or a pool that finished nothing in 3 h neither opens
+nor closes an alert.
 
 Without `--zulip-config` the messages go only to the unit's journal
 (`journalctl --user -u tauceti-fleet-alert`). With it, they are posted as a Zulip bot,
