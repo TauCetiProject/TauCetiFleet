@@ -5,6 +5,13 @@ with a disk-backed Actions workspace. Spare RAM caches files and remains
 reclaimable by the host. This is the standard backend for PR-dedicated slots.
 Staging and mixed PR/staging registrations use VMs. There is one native implementation.
 
+Native PR slots are the recommended choice for PR build capacity on typical hosts.
+VM slots are a paranoid option with a large capacity cost: every guest is sized to
+the CI memory ceiling and holds the page cache it fills, so a host runs far fewer VM
+builds than native ones (96 threads / 125 GiB: 15 native slots on chungus5, while 7
+VM slots stalled on memory on verdandi). Use VMs only where staging work requires
+them or a host's owner specifically asks for VM isolation.
+
 Native instances use the existing broker/JIT registration, durable ownership,
 job hooks, slot recovery, idle retirement, priority, startup lock and spacing.
 Population, execution and cleanup count against the ordinary total runner ceiling.

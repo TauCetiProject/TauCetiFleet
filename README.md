@@ -341,9 +341,23 @@ completions and memory events when choosing concurrency. Workers use currently
 available memory under the same parent ceiling. CI receives
 priority over this fleet, not an entitlement over other users' allocations.
 
+Choosing slot types: for PR build capacity, use native PR slots (`--ci pr`). They
+are the recommended default for typical hosts. A native build's spare RAM stays
+reclaimable page cache for the host, so the same machine runs several times more
+PR builds than as VM guests: chungus5's 96 threads / 125 GiB run 15 native PR
+slots, while the same hardware stalled at 7 VM slots (verdandi, 18 Dec 2026).
+Each VM guest is sized to the whole CI memory ceiling (`--ci-memory-gib` is a
+minimum, not a cap) and keeps the page cache it fills. Native jobs already run in
+a private rootless namespace. VM slots are the paranoid option: use them only
+where a host must take staging work (`--ci staging` or `--ci both`), or where the
+owner specifically requires VM isolation, and size them by measured guest memory.
+
 Example CI configurations for dedicated volunteer hosts:
 
 ```sh
+# Typical PR build host (recommended): native PR slots.
+tauceti-fleet enable local --ci pr --max-jobs 12
+# VM examples, for hosts that must also take staging:
 # 64 cores / 500 GB RAM: 12 jobs, 408 GiB including guest overhead.
 tauceti-fleet enable local --ci both --max-jobs 12 --ci-vcpus 16 --ci-memory-gib 32
 # 88 cores / 1 TB RAM: 24 jobs, 816 GiB including guest overhead.
