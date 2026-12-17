@@ -83,7 +83,7 @@ class Monitoring(unittest.TestCase):
                     dict(device=d, writes_per_second=1.5, write_mib_per_second=0.1, write_latency_ms=0.4,
                          reads_per_second=0.0, read_mib_per_second=0.0, read_latency_ms=None, utilization=0.2,
                          in_flight=1)
-                    for d in ("nvme0n1", "sda", "md127", "dm-0")
+                    for d in ("nvme0n1", "sda", "md127", "dm-0", "dm-10000", "private-disk")
                 ]),
                 ci_vms=[dict(slot=1, instance="f" * 16, runner_id=55, runner_name="runner", phase="busy", busy=True,
                              started_at=90, vcpus=4, memory_gib=16)],
@@ -95,7 +95,22 @@ class Monitoring(unittest.TestCase):
         )
         host = monitoring.project(entry, value, 115, True)
         self.assertEqual(host["worker_tasks"]["peak"], 6666)
-        self.assertEqual([d["device"] for d in host["drive_io"]["drives"]], ["nvme0n1", "sda", "md127", "dm-0"])
+        self.assertEqual([d["device"] for d in host["drive_io"]["drives"]],
+                         ["nvme0n1", "sda", "md127", "dm-0", "dm-10000", None])
+        self.assertNotIn("private-disk", json.dumps(host))
+        # The largest host the projection can publish: 128 slots, 128 workers and 32 drives.
+        status = value["status"]
+        largest = dict(value, status=dict(
+            status,
+            ci_vms=[dict(status["ci_vms"][0], slot=i, runner_name="r" * 100, phase="p" * 40) for i in range(128)],
+            workers=[dict(worker="w" * 100, alive=True, state="s" * 40, heartbeat_at=99)] * 128,
+            drive_io=dict(status["drive_io"], drives=status["drive_io"]["drives"][:1] * 32),
+        ))
+        for projected in (host, monitoring.project(entry, largest, 115, True)):
+            with self.subTest(slots=len(projected["slots"])):
+                self.assertEqual(self.broker_status(projected), "200")
+
+    def broker_status(self, host):
         frame = dict(schema="tauceti.operations.hosts-update/v1",
                      source=dict(id="0" * 8 + "-0000-4000-8000-" + "0" * 12, epoch=1, sequence=1),
                      observed_at="1970-01-01T00:01:55Z", hosts=[host])
@@ -114,9 +129,11 @@ class Monitoring(unittest.TestCase):
             const response = await telemetry(request, env, {get: async () => ({hash, revoked: false})});
             console.log(response.status);
         """
+        # The publisher's own encoding (tauceti_fleet.broker.request).
         result = subprocess.run(["node", "--input-type=module", "-e", script, broker.as_uri(), json.dumps(frame)],
                                 capture_output=True, text=True, timeout=60)
-        self.assertEqual(result.stdout.strip(), "200", result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
 
     def test_wrong_machine_cannot_replace_a_host_and_every_explicit_host_can_be_unobserved(self):
         entry = dict(alias="worker-only", machine_id="b" * 32, target="local")

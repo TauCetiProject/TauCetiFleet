@@ -42,7 +42,7 @@ test('worker task counts and drive rates are public only in their numeric, kerne
  const drive=(device)=>({device,writes_per_second:120.5,write_mib_per_second:3.2,write_latency_ms:0.418,reads_per_second:0,read_mib_per_second:0,read_latency_ms:null,utilization:0.25,in_flight:2});
  const full=structuredClone(frame);
  full.hosts[0].worker_tasks={current:4100,maximum:null,peak:6666,rejected:3,new_rejections:0,sample_seconds:15.02,last_rejection_at:1797400000.5};
- full.hosts[0].drive_io={observed_at:'2026-11-06T00:00:00Z',interval_seconds:60.1,drives:['nvme0n1','sda','md127','dm-0','vdb','xvda',null].map(drive)};
+ full.hosts[0].drive_io={observed_at:'2026-11-06T00:00:00.123456Z',interval_seconds:60.1,drives:['nvme0n1','sda','md127','dm-0','vdb','xvda','dm-10000','md1048575','nvme12n3','sdaaa',null].map(drive)};
  const status=async value=>{forwarded=null;const response=await telemetry(request(value),env,storage);return response.status;};
  assert.equal(await status(full),200);
  assert.deepEqual(JSON.parse(forwarded.options.body).hosts[0].drive_io,full.hosts[0].drive_io);
@@ -58,6 +58,11 @@ test('worker task counts and drive rates are public only in their numeric, kerne
   v=>{v.drive_io.drives[0].device='/dev/disk/by-id/nvme-Samsung_SSD_990_S7KG';},
   v=>{v.drive_io.drives[0].device='loop0';},
   v=>{v.drive_io.drives[0].device='SDA';},
+  v=>{v.drive_io.drives[0].device='dm-0001';},
+  v=>{v.drive_io.drives[0].device='nvme0n0';},
+  v=>{v.drive_io.drives[0].write_latency_ms=1e19;},
+  v=>{v.drive_io.observed_at='2026-12-01 (private serial 123)';},
+  v=>{v.drive_io.observed_at='2026-12-01T00:00:00+11:00';},
   v=>{v.drive_io.drives[0].serial='S7KGNJ0W';},
   v=>{v.drive_io.drives[0].utilization=1.5;},
   v=>{v.drive_io.drives[0].in_flight=0.5;},
