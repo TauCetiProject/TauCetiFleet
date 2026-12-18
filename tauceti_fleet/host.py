@@ -1531,25 +1531,28 @@ class InventoryGrace:
                     grace_until=self.deadline(config), held_workers=self.held)
 
 
-# A nightly job that has run longer than this no longer holds PR jobs back: a stuck
-# or forgotten guest must not take a host's PR capacity indefinitely. The build step
-# takes 4.5 to 5 hours on tauchonki (Dec 2026); each re-run is a new job.
+# A nightly job that has run longer than this no longer holds other slots back: a
+# stuck or forgotten guest must not take a host's PR capacity indefinitely. The build
+# step takes 4.5 to 5 hours on tauchonki (Dec 2026); each re-run is a new job.
 NIGHTLY_YIELD_MAX_SECONDS = 8 * 3600
 
 
 def nightly_busy(config):
-    """Whether a protected nightly slot's guest is running its job, for the PR yield option.
+    """Whether a protected nightly slot's guest is running its job, for the yield option.
 
     Anything uncertain counts as not busy, so the other slots behave as without the
-    option: no nightly slot, an unreadable slot state, a stopped guest, or a job older
-    than NIGHTLY_YIELD_MAX_SECONDS.
+    option: no nightly slot, an unreadable or foreign slot state, no known job start,
+    a guest systemd does not confirm active, or a job older than NIGHTLY_YIELD_MAX_SECONDS.
     """
     for index in capacity.nightly_slots(config):
         try:
             value = read(vm.slot_file({"ci_slot": index}, "vm.json"), {})
-            if (not isinstance(value, dict) or value.get("busy") is not True or value.get("phase") == "cleanup"
-                    or time.time() - value.get("job_started_at", value["started_at"]) > NIGHTLY_YIELD_MAX_SECONDS
-                    or ci_service_state(value["unit"])[0] is False):
+            if not isinstance(value, dict) or value.get("ci_kinds") != ["nightly"] or value.get("busy") is not True:
+                continue
+            since = value.get("job_started_at", value.get("busy_observed_at"))
+            if (value.get("phase") == "cleanup" or not isinstance(since, (int, float))
+                    or time.time() - since > NIGHTLY_YIELD_MAX_SECONDS
+                    or ci_service_state(value["unit"])[0] is not True):
                 continue
         except (FleetError, OSError, ValueError, KeyError, TypeError):
             continue
@@ -1581,12 +1584,10 @@ class CISlot:
                       ci_enabled=config["ci_enabled"] and (recovery is not None or not capacity.unused(config, self.index))
                       and (self.index < capacity.jobs(config) if admitted is None else admitted))
         # `nightly`: the host's nightly slot is running its job (nightly_busy). With the
-        # yield option on, this slot's next guest takes no PR job; a recovery recreates an
-        # identity a queued job already targets, so it never yields.
-        yielding = (nightly and recovery is None and capacity.nightly_yield(config)
-                    and capacity.yield_kinds(config) != config["ci_kinds"])
-        if yielding:
-            config = dict(config, ci_kinds=capacity.yield_kinds(config), ci_nightly_yield=True)
+        # yield option on, a shared slot starts no new guest until it ends; nothing
+        # running or registered is touched. A recovery recreates an identity a queued
+        # job already targets, so it never yields.
+        held = nightly and recovery is None and capacity.yields_to_nightly(config)
         cooling = cooling or read(vm.slot_file(config, "ci-slot-backoff.json"), {}).get("until", 0) > time.time()
         path = vm.slot_file(config, "vm.json")
         value = read(path, {})
@@ -1663,14 +1664,10 @@ class CISlot:
                       retirement_to_online_seconds=max(0, value["online_observed_at"] - retired["at"]) if retired else None,
                       observation_interval_seconds=30)
             if value and own.get("busy") and not value.get("busy"):
-                value["busy"] = True
+                value.update(busy=True, busy_observed_at=time.time())
                 atomic(path, value)
-            # An idle guest registered for the other side of the nightly yield: one that
-            # could take a PR job while the nightly runs, or a staging-only one after it.
-            yield_change = bool(value) and (("pr" in (value.get("ci_kinds") or [])) if yielding
-                                            else bool(value.get("ci_nightly_yield")))
             if (value and value.get("phase") != "cleanup" and not value.get("busy")
-                    and (not config["ci_enabled"] or cooling or value.get("withdrawing_at") or yield_change
+                    and (not config["ci_enabled"] or cooling or value.get("withdrawing_at")
                          or native_runner.idle_expired(value, own)
                          or ci_pool.priority_surplus(value, own, time.time())
                          # infra-slots --pr-slots moves slots between PR and infra.
@@ -1680,12 +1677,7 @@ class CISlot:
                              and own.get("status") != "online"))
                     and (config.get("ci_idle_pool") or time.time() - value["started_at"] >= 60)):
                 surplus = ci_pool.priority_surplus(value, own, time.time())
-                if yield_change and not surplus:
-                    # Deregister first: GitHub refuses if a job won the idle race, and
-                    # the guest then keeps running it.
-                    value["routing_labels"] = ci_pool.labels(value, own)
-                    retired = vm.retire_idle(config, value)
-                elif surplus:
+                if surplus:
                     # Native retirement may finish its cleanup later; the slot's next guest
                     # is ordinary either way.
                     self.priority_retired_at = time.time()
@@ -1706,7 +1698,7 @@ class CISlot:
                     value = {}
                     self.close()
                     self.next_vm = time.time() + 5
-        if config["ci_enabled"] and config["ci_kinds"] and not cooling and not value and time.time() >= self.next_vm:
+        if config["ci_enabled"] and not held and not cooling and not value and time.time() >= self.next_vm:
             if not recovery and priority_only and time.time() - self.priority_retired_at >= ci_pool.PRIORITY_RETRY_SECONDS:
                 config = dict(config, ci_priority_only=True)
             value = vm.start(dict(config, ci_recover_instance=recovery["instance"],

@@ -78,7 +78,7 @@ def parser():
     infra.add_argument("--pr-slots", type=int, help="also set the PR slot count below them (0: infra only)")
     infra.add_argument("--json", action="store_true")
     yielding = sub.add_parser("nightly-yield",
-                              help="show or switch whether PR slots take no new PR job while the host's nightly slot runs its job")
+                              help="show or switch whether shared CI slots start no new guest while the host's nightly slot runs its job")
     yielding.add_argument("host")
     switch = yielding.add_mutually_exclusive_group()
     switch.add_argument("--on", dest="setting", action="store_const", const="on")
@@ -657,8 +657,8 @@ def main(argv=None, *, _status_results=None, _standalone=False):
                         print(f"Reserved for staging: {value['ci_staging_slots']} slots"
                               + (f", {value['ci_staging_memory_gib']} GiB RAM each" if value.get("ci_staging_memory_gib") else ""))
                     if value.get("ci_pr_yields_to_nightly"):
-                        print("PR slots yield to the nightly: " + ("no new PR job while it runs"
-                              if status.get("ci_pr_yielding_to_nightly") else "nightly not running, PR jobs taken"))
+                        print("Shared CI slots yield to the nightly: " + ("nightly running, no new guests start"
+                              if status.get("ci_pr_yielding_to_nightly") else "nightly not running"))
                     if value.get("ci_staging_reservation_error"):
                         print("Staging reservation invalid: " + value["ci_staging_reservation_error"])
                     memory = status.get("worker_memory")

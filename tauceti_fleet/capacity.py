@@ -180,10 +180,11 @@ def protected_slots(config):
 
 
 # Opt-in, per host: while a protected nightly slot's guest runs its job, the host's
-# shared PR slots take no new PR job. A running PR build finishes; staging keeps its
-# slot (the slot's next guest advertises staging only), so the merge queue never
-# waits behind a nightly. Decision 421: on tauchonki the nightly guest plus a PR
-# guest left 60 workers without memory for about 5 hours a day (18 Dec 2026).
+# shared slots start no new guest, so they take no new job. Nothing running or
+# registered is touched: a build finishes, and a guest already online may still take
+# one job. Staging on those slots waits too (see README). Decision 421: on tauchonki
+# the nightly guest plus a PR guest left 60 workers without memory for about 5 hours
+# a day (18 Dec 2026).
 NIGHTLY_YIELD = "ci_pr_yields_to_nightly"
 
 
@@ -193,7 +194,7 @@ def validate_nightly_yield(config):
 
 
 def nightly_yield(config):
-    """Whether this host's PR slots yield to its nightly slot; anything but true is off."""
+    """Whether this host's shared slots yield to its nightly slot; anything but true is off."""
     return config.get(NIGHTLY_YIELD) is True
 
 
@@ -205,16 +206,11 @@ def nightly_slots(config):
         return []
 
 
-def yield_kinds(config):
-    """The classes a slot's next guest advertises while PR yields to the nightly.
-
-    Only shared slots that take PR jobs yield: protected and reserved staging slots keep
-    their classes. The result drops PR; an empty list means the slot starts no guest.
-    """
-    kinds = config.get("ci_kinds") or []
-    if config.get("ci_slot_runner_group_id") is not None or "pr" not in kinds:
-        return kinds
-    return [kind for kind in kinds if kind != "pr"]
+def yields_to_nightly(config):
+    """Whether a slot (a capacity.for_slot config) holds new guests back for the nightly:
+    shared slots that take PR jobs, not protected or reserved staging slots."""
+    return (nightly_yield(config) and config.get("ci_slot_runner_group_id") is None
+            and "pr" in (config.get("ci_kinds") or []))
 
 
 def infra_slots(config):

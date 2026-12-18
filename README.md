@@ -296,21 +296,25 @@ update leaves running guests with the scores they started with. The nightly
 runs at the PR builds' CPU weight within the CI slice, which outranks the worker slice. Fleet
 has no on-demand protected slots: the guest stays warm, and PR recovery cannot borrow it.
 
-A host can make its shared PR slots stand aside while its nightly slot runs its job:
+A host can make its shared CI slots stand aside while its nightly slot runs its job:
 `tauceti-fleet nightly-yield HOST --on` (`--off` to stop, no flag to show the setting). It sets
 `ci_pr_yields_to_nightly` in `host.json`, is off by default, and applies live: no drain, no
-admission change, and no running build is touched. While the nightly guest is busy, each shared
-slot's next guest advertises staging only (a PR-only slot starts no guest), and an idle guest that
-could still take a PR job is deregistered first; GitHub refuses that if a job has just reached it,
-and the guest keeps that job. A running PR build finishes. When the nightly job ends, an idle
-staging-only guest is deregistered the same way and the slot returns to its configured classes.
-Staging keeps its slot because the merge queue should never wait up to 5 hours behind a nightly;
-while TauCeti's `staging_order` names another host, an idle staging guest costs only its boot
-memory. Anything uncertain behaves as without the option: no nightly slot, an unreadable nightly
-state, a stopped nightly guest, or a nightly job older than 8 hours. Recovery of a runner identity
-a queued job already targets never yields. `tauceti-fleet status` shows the setting and whether PR
-is currently held back. Decision 421 enabled it on tauchonki, whose nightly guest plus one PR guest
-left its 60 workers without memory for about 5 hours a day (December 2026).
+admission change, no guest restart. While the nightly guest is busy, each shared slot that takes
+PR jobs starts no new guest once its current one ends; when the nightly job ends, the slots start
+guests again within a controller pass. Nothing running or registered is touched: a PR build
+finishes, and a guest already online when the nightly starts may still take one job. Retiring idle
+runners was rejected: a deregistration can race a job GitHub is assigning, and a replacement may
+not fit the memory left. A recovery that recreates a runner identity a queued job already targets
+never waits. Staging on those slots waits too. Advertising staging only during the nightly would
+need the slot's guest swapped twice a day, with the same retirement risks, and a staging-only guest
+left behind (for example after a rollback) would hold the slot until a staging job came. TauCeti's
+`staging_order` sends staging only to tauchonki2, so on a host outside it nothing waits; do not
+enable the option on a host that `staging_order` names. Anything uncertain behaves as without the
+option: no nightly slot, an unreadable or foreign nightly state, no known job start, a nightly unit
+systemd does not confirm active, or a nightly job older than 8 hours. Protected and reserved
+staging slots never wait. `tauceti-fleet status` shows the setting and whether the nightly is
+holding new guests back. Decision 421 enabled it on tauchonki, whose nightly guest plus one PR
+guest left its 60 workers without memory for about 5 hours a day (December 2026).
 
 PR-status reconciliation can reserve `ci_protected_slots` with `kind = "pr-status"`
 in a separate `TauCetiPRStatus` runner group. These disposable guests have two CPUs
