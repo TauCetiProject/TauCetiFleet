@@ -69,6 +69,19 @@ class MemoryTests(unittest.TestCase):
         caps["memory_available"] = 27 * GIB
         self.assertEqual(memory_pressure(memory, caps, recovering=True, reserve=20 * GIB), [])
 
+    def test_host_headroom_can_resume_at_the_reserve_without_the_margin(self):
+        memory = self.measured()
+        caps = dict(memory_available=21 * GIB, memory_total=125 * GIB)
+        self.assertEqual(memory_pressure(memory, caps, recovering=True, reserve=20 * GIB, margin=False), [])
+        caps["memory_available"] = 19 * GIB
+        self.assertEqual(memory_pressure(memory, caps, recovering=True, reserve=20 * GIB, margin=False),
+                         ["host memory headroom low"])
+        # The working-set hysteresis is independent of the host headroom margin.
+        caps["memory_available"] = 80 * GIB
+        memory["pinned"] = 41 * GIB
+        self.assertEqual(memory_pressure(memory, caps, recovering=True, margin=False),
+                         ["worker working set near hard memory limit"])
+
     def test_swapped_memory_is_counted_in_working_set(self):
         original = self.measured()
         stats = dict(
