@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -837,6 +838,342 @@ class Isolated(unittest.TestCase):
             self.assertEqual(os.environ["TAUCETI_WORKER_OOM_SCORE_ADJ"], "500")
             self.assertEqual(os.environ["TAUCETI_GITHUB_STATE_URL"], "https://state.example")
             self.assertEqual(os.environ["TAUCETI_GITHUB_STATE_TOKEN_FILE"], str(self.root / "state-client-token"))
+        self.assertEqual(store.read(store.state_dir() / "worker-manager.json"),
+                         dict(binary=launch.call_args.args[0], github_token_sha256=host.token_digest("fake-selected-token")))
+
+    FORGEJO_HALT = dict(halt_reason="forgejo:invalid-credentials",
+                        failure_reason="Forgejo https://git.example.org rejected the credential for user 3 (HTTP 401)")
+
+    def write_workers(self, forgejo=(), unreported=(), **states):
+        # A halt without `forgejo` uses the unqualified reason of a worker release before Forgejo checks.
+        # A halted runner reports its record and configuration unless it is in `unreported`.
+        definitions = store.config_dir() / "workers.toml"
+        for name, state in states.items():
+            row = dict(id=name, state=state, alive=state != "halted", detail="authoring", halt_reason=None)
+            if state == "halted":
+                row.update(halt_reason="account-halt", failure_reason="GitHub reports the account suspended", detail="rc=84")
+                if name in forgejo:
+                    row.update(self.FORGEJO_HALT)
+                if name not in unreported:
+                    row.update(halt_file=str(self.root / "data/state" / name / "halt.json"),
+                               workers_config=str(definitions.resolve()))
+            store.atomic(store.state_dir() / "workers" / f"{name}.json", row)
+        definitions.parent.mkdir(parents=True, exist_ok=True)
+        definitions.write_text("version = 1\n" + "".join(f'\n[[workers]]\nid = "{w}"\n' for w in ("w1", "w2", "w3")))
+
+    def test_status_shows_a_halted_worker_with_its_reason_and_the_command_that_clears_it(self):
+        self.write_workers(w1="running")
+        unhalted = host.worker_statuses()
+        self.assertNotIn("halt_reason", unhalted[0])
+        self.write_workers(w2="halted", w3="halted", forgejo=("w3",))
+        workers = sorted(host.worker_statuses(), key=lambda w: w["id"])
+        self.assertEqual((workers[1]["halt_reason"], workers[1]["halt_forge"], workers[1]["failure_reason"]),
+                         ("account-halt", "github", "GitHub reports the account suspended"))
+        self.assertEqual((workers[2]["halt_reason"], workers[2]["halt_forge"]), ("forgejo:invalid-credentials", "forgejo"))
+        self.assertEqual(workers[0], unhalted[0])
+        entry = dict(machine_id="a", target="big")
+
+        def status(workers, *flags):
+            output = io.StringIO()
+            value = dict(machine_id="a", status=dict(workers=workers))
+            with (
+                patch.object(remote, "inventory", return_value={"big": entry}),
+                patch.object(remote, "call", return_value=value),
+                patch("sys.stdout", output),
+            ):
+                self.assertEqual(main(["status", *flags]), 0)
+            return output.getvalue()
+
+        text = status(workers)
+        self.assertIn("  w2: halted (GitHub account-halt) — GitHub reports the account suspended\n"
+                      "    Have GitHub lift the suspension or lock on the worker's account, then clear the halt: "
+                      "tauceti-fleet clear-halt big w2\n", text)
+        self.assertIn("  w3: halted (Forgejo invalid-credentials) — " + self.FORGEJO_HALT["failure_reason"] + "\n"
+                      "    Issue a new Forgejo token for the worker's user and write it to the file "
+                      "TAUCETI_FORGEJO_TOKEN_FILE names on the host, then clear the halt: tauceti-fleet clear-halt big w3\n",
+                      text)
+        self.assertNotIn("halt", status(unhalted))
+        self.assertEqual(json.loads(status(workers, "--json"))["big"]["status"]["workers"][1]["halt_reason"], "account-halt")
+
+    def test_clear_halt_clears_and_restarts_halted_workers_through_the_running_managers_runtime(self):
+        self.write_workers(w1="halted", w2="running", w3="halted")
+        store.atomic(store.state_dir() / "worker-manager.json", dict(binary="/runtime/old/bin/tauceti"))
+        calls, active = [], 0
+
+        def fake(args, **kwargs):
+            calls.append([str(a) for a in args])
+            if args[0] == "systemctl":
+                return subprocess.CompletedProcess(args, active)
+            self.assertEqual(kwargs["env"]["TAUCETI_WORKERS_STATE_DIR"], str(store.state_dir() / "workers"))
+            self.assertEqual(kwargs["env"]["TAUCETI_RUNTIME_DIR"], str(store.state_dir() / "worker-runtime"))
+            return subprocess.CompletedProcess(args, 0)
+
+        def commands(*workers):
+            config = str(store.config_dir() / "workers.toml")
+            return [
+                ["/runtime/old/bin/tauceti", "workers", "--config", config, command, w]
+                for w in workers
+                for command in ("clear-halt", "restart")
+            ]
+
+        with (
+            patch.object(host, "run", side_effect=fake),
+            patch.object(host, "executable", return_value="/runtime/new/bin/tauceti"),
+            patch.object(host, "manager_process", return_value=None),
+        ):
+            with self.assertRaisesRegex(store.FleetError, "w2 is not halted"):
+                host.rpc(dict(action="clear-halt", worker="w2"))
+            self.assertEqual(calls, [])
+            self.assertEqual(host.rpc(dict(action="clear-halt", worker="w3"))["cleared"], ["w3"])
+            self.assertEqual(calls[2:], commands("w3"))
+            del calls[:]
+            self.assertEqual(sorted(host.rpc(dict(action="clear-halt"))["cleared"]), ["w1", "w3"])
+            self.assertEqual(sorted(calls[2:]), sorted(commands("w1", "w3")))
+            del calls[:]
+            active = 3
+            with self.assertRaisesRegex(store.FleetError, "manager is not running"):
+                host.rpc(dict(action="clear-halt"))
+            self.assertEqual([c[0] for c in calls], ["systemctl"])
+            self.write_workers(w1="running", w3="running")
+            self.assertEqual(host.rpc(dict(action="clear-halt"))["cleared"], [])
+            self.assertEqual(len(calls), 1)
+        entry = dict(machine_id="a", target="big")
+        with (
+            patch.object(remote, "inventory", return_value={"big": entry}),
+            patch.object(remote, "resolve", return_value=entry),
+            patch.object(remote, "call", return_value=dict(cleared=["w3"])) as call,
+            patch("sys.stdout", io.StringIO()),
+        ):
+            self.assertEqual(main(["clear-halt", "big", "w3"]), 0)
+        self.assertEqual(call.call_args.args[1], dict(action="clear-halt", worker="w3"))
+
+    def test_clear_halt_without_the_workers_own_clear_runs_in_the_workers_definition_environment(self):
+        legacy = str(self.root / "legacy-data")
+        store.update_host(max_workers=1, worker_env={"TAUCETI_LEGACY_DATA_ROOT": legacy})
+        with patch.object(host, "shared_attempts_ready", return_value=False):
+            [wid] = host._worker_config(store.host_config())
+        store.atomic(store.state_dir() / "workers" / f"{wid}.json",
+                     dict(id=wid, state="halted", alive=False, halt_reason="forgejo:account-halt"))
+        argv = ["/runtime/old/bin/python", "/runtime/old/bin/tauceti", "workers", "--config", "w.toml", "manager"]
+        manager = dict(TAUCETI_DATA_HOME="/manager/data", TAUCETI_LEGACY_DATA_ROOT="/manager/legacy")
+        envs = {}
+
+        def fake(args, **kwargs):
+            envs[tuple(str(a) for a in args[1:])] = kwargs.get("env")
+            return subprocess.CompletedProcess(args, 2 if args[-1] == "--help" else 0)
+
+        with (
+            patch.dict(os.environ, TAUCETI_LEGACY_DATA_ROOT="/fleet/legacy"),
+            patch.object(host, "run", side_effect=fake),
+            patch.object(host, "manager_process", return_value=(argv, manager)),
+        ):
+            self.assertEqual(host.rpc(dict(action="clear-halt"))["cleared"], [wid])
+        clear = envs[("work", "--worker-id", wid, "--clear-halt")]
+        self.assertEqual((clear["TAUCETI_LEGACY_DATA_ROOT"], clear["TAUCETI_DATA_HOME"]), (legacy, "/manager/data"))
+        # Without a definition there is no environment to clear the halt in.
+        (store.config_dir() / "workers.toml").write_text("version = 1\n")
+        envs.clear()
+        with patch.object(host, "run", side_effect=fake), patch.object(host, "manager_process", return_value=(argv, manager)):
+            with self.assertRaisesRegex(store.FleetError, f"{wid} has no definition"):
+                host.rpc(dict(action="clear-halt"))
+        self.assertNotIn(("work", "--worker-id", wid, "--clear-halt"), envs)
+
+    def test_clear_halt_without_the_workers_own_clear_ignores_a_data_root_set_only_for_fleet(self):
+        # The Fleet process answering the RPC has its own data roots; the manager and the definition have none.
+        self.write_workers(w1="halted")
+        argv = ["/runtime/old/bin/python", "/runtime/old/bin/tauceti", "workers", "--config", "w.toml", "manager"]
+        manager = dict(TAUCETI_DATA_HOME="/manager/data", PATH="/manager/bin")
+        calls = {}
+
+        def fake(args, **kwargs):
+            calls[tuple(str(a) for a in args[1:])] = kwargs.get("env")
+            return subprocess.CompletedProcess(args, 2 if args[-1] == "--help" else 0)
+
+        with (
+            patch.dict(os.environ, TAUCETI_LEGACY_DATA_ROOT="/fleet/legacy", XDG_DATA_HOME="/fleet/xdg"),
+            patch.object(host, "run", side_effect=fake),
+        ):
+            with patch.object(host, "manager_process", return_value=(argv, manager)):
+                self.assertEqual(host.rpc(dict(action="clear-halt"))["cleared"], ["w1"])
+            clear = calls[("work", "--worker-id", "w1", "--clear-halt")]
+            self.assertNotIn("TAUCETI_LEGACY_DATA_ROOT", clear)
+            self.assertNotIn("XDG_DATA_HOME", clear)
+            self.assertEqual((clear["TAUCETI_DATA_HOME"], clear["PATH"]), ("/manager/data", "/manager/bin"))
+            # Without the manager's environment, from its process or (never) its record, the
+            # fallback refuses before it clears or restarts anything.
+            store.atomic(store.state_dir() / "worker-manager.json", dict(binary="/runtime/old/bin/tauceti"))
+            for process in ((argv, None), None):
+                calls.clear()
+                with patch.object(host, "manager_process", return_value=process):
+                    with self.assertRaisesRegex(store.FleetError, "Cannot read the running manager's environment.*for w1$"):
+                        host.rpc(dict(action="clear-halt"))
+                self.assertEqual(list(calls), [("--user", "is-active", "--quiet", "tauceti-fleet-workers.service"),
+                                               ("workers", "clear-halt", "--help")])
+
+    def test_clear_halt_uses_the_workers_own_clear_when_the_worker_offers_it(self):
+        self.write_workers(w1="halted")
+        store.atomic(store.state_dir() / "worker-manager.json", dict(binary="/runtime/old/bin/tauceti"))
+        calls = []
+
+        def fake(args, **kwargs):
+            calls.append([str(a) for a in args])
+            return subprocess.CompletedProcess(args, 0)
+
+        with patch.object(host, "run", side_effect=fake), patch.object(host, "manager_process", return_value=None):
+            host.rpc(dict(action="clear-halt"))
+        config = str(store.config_dir() / "workers.toml")
+        self.assertEqual(calls[1:], [
+            ["/runtime/old/bin/tauceti", "workers", "clear-halt", "--help"],
+            ["/runtime/old/bin/tauceti", "workers", "--config", config, "clear-halt", "w1"],
+            ["/runtime/old/bin/tauceti", "workers", "--config", config, "restart", "w1"],
+        ])
+
+    def test_clear_halt_without_the_managers_environment_clears_only_records_the_runner_reported(self):
+        # `workers clear-halt` falls back to `work --clear-halt` in its caller's environment for a
+        # runner that reported no record, or reported it under another configuration; this
+        # process's data root is not the manager's.
+        self.write_workers(w1="halted", w2="halted", w3="halted", unreported=("w2",))
+        w3 = store.state_dir() / "workers/w3.json"
+        store.atomic(w3, dict(store.read(w3), workers_config=str(self.root / "other/workers.toml")))
+        store.atomic(store.state_dir() / "worker-manager.json", dict(binary="/runtime/old/bin/tauceti"))
+        config = str(store.config_dir() / "workers.toml")
+        calls = []
+
+        def fake(args, **kwargs):
+            calls.append([str(a) for a in args])
+            return subprocess.CompletedProcess(args, 0)
+
+        with (
+            patch.dict(os.environ, TAUCETI_LEGACY_DATA_ROOT="/fleet/legacy"),
+            patch.object(host, "run", side_effect=fake),
+        ):
+            for process in (None, (["/runtime/old/bin/tauceti", "workers"], None)):
+                for worker, refused in ((None, "w2, w3"), ("w2", "w2"), ("w3", "w3")):
+                    del calls[:]
+                    with patch.object(host, "manager_process", return_value=process):
+                        with self.assertRaisesRegex(store.FleetError, f"Cannot read the running manager's environment.*for {refused}$"):
+                            host.rpc(dict(action="clear-halt", worker=worker))
+                    self.assertEqual(calls[1:], [["/runtime/old/bin/tauceti", "workers", "clear-halt", "--help"]])
+                del calls[:]
+                with patch.object(host, "manager_process", return_value=process):
+                    self.assertEqual(host.rpc(dict(action="clear-halt", worker="w1"))["cleared"], ["w1"])
+                self.assertEqual(calls[2:], [["/runtime/old/bin/tauceti", "workers", "--config", config, command, "w1"]
+                                             for command in ("clear-halt", "restart")])
+            # With the manager's environment the worker's own clear runs in it, reported record or not.
+            del calls[:]
+            with patch.object(host, "manager_process", return_value=(["/runtime/old/bin/tauceti", "workers"], {})):
+                self.assertEqual(host.rpc(dict(action="clear-halt", worker="w2"))["cleared"], ["w2"])
+            self.assertIn(["/runtime/old/bin/tauceti", "workers", "--config", config, "clear-halt", "w2"], calls)
+
+    def test_clear_halt_without_a_record_uses_the_runtime_the_manager_process_runs(self):
+        # The manager started before Fleet recorded its runtime, and a live update has since moved
+        # the installed link to another runtime.
+        self.write_workers(w1="halted")
+        secret = self.root / "token"
+        secret.write_text("token-a\n")
+        store.update_host(github_token_file=str(secret))
+        calls = []
+
+        def fake(args, **kwargs):
+            calls.append([str(a) for a in args])
+            return subprocess.CompletedProcess(args, 2 if args[-1] == "--help" else 0)
+
+        argv = ["/runtime/old/bin/python", "/runtime/old/bin/tauceti", "workers", "--config", "w.toml", "manager"]
+        with (
+            patch.object(host, "run", side_effect=fake),
+            patch.object(host, "executable", return_value="/runtime/new/bin/tauceti"),
+            patch.object(host, "manager_process", return_value=(argv, dict(GH_TOKEN="token-a"))),
+        ):
+            host.rpc(dict(action="clear-halt"))
+        self.assertEqual({c[0] for c in calls[1:]}, {"/runtime/old/bin/tauceti"})
+        self.assertIn(["/runtime/old/bin/tauceti", "work", "--worker-id", "w1", "--clear-halt"], calls)
+        del calls[:]
+        # The live process outranks a record left by an earlier manager.
+        store.atomic(store.state_dir() / "worker-manager.json",
+                     dict(binary="/runtime/stale/bin/tauceti", github_token_sha256=host.token_digest("token-z")))
+        with (
+            patch.object(host, "run", side_effect=fake),
+            patch.object(host, "manager_process", return_value=(argv, dict(GH_TOKEN="token-a"))),
+        ):
+            host.rpc(dict(action="clear-halt"))
+        self.assertEqual({c[0] for c in calls[1:]}, {"/runtime/old/bin/tauceti"})
+        (store.state_dir() / "worker-manager.json").unlink()
+        del calls[:]
+        with (
+            patch.object(host, "run", side_effect=fake),
+            patch.object(host, "executable", return_value="/runtime/new/bin/tauceti"),
+            patch.object(host, "manager_process", return_value=None),
+        ):
+            with self.assertRaisesRegex(store.FleetError, "Cannot tell which worker runtime.*systemctl --user restart tauceti-fleet-workers.service"):
+                host.rpc(dict(action="clear-halt"))
+        self.assertEqual([c[0] for c in calls], ["systemctl"])
+
+    @unittest.skipUnless(Path("/proc/self/cmdline").exists(), "needs /proc")
+    def test_manager_process_reads_the_services_main_process(self):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "workers"],
+                                 env=dict(os.environ, GH_TOKEN="token-a"))
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        # A spawned child can still show its parent's command line for a moment after Popen returns.
+        deadline = time.monotonic() + 10
+        while b"time.sleep(30)" not in Path(f"/proc/{child.pid}/cmdline").read_bytes() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        shown = subprocess.CompletedProcess([], 0, f"{child.pid}\n")
+        with patch.object(host, "run", return_value=shown):
+            argv, environ = host.manager_process()
+        self.assertEqual(argv[1:], ["-c", "import time; time.sleep(30)", "workers"])
+        self.assertEqual(environ["GH_TOKEN"], "token-a")
+        read_bytes = Path.read_bytes
+
+        def hidden_environ(path):
+            if path.name == "environ":
+                raise PermissionError(path)
+            return read_bytes(path)
+
+        with patch.object(host, "run", return_value=shown), patch.object(Path, "read_bytes", hidden_environ):
+            self.assertEqual(host.manager_process(), (argv, None))
+        with patch.object(host, "run", return_value=subprocess.CompletedProcess([], 0, "0\n")):
+            self.assertIsNone(host.manager_process())
+
+    def test_clear_halt_refuses_until_the_manager_has_read_a_replaced_token(self):
+        self.write_workers(w1="halted")
+        secret = self.root / "token"
+        secret.write_text("token-a")
+        store.update_host(github_token_file=str(secret))
+        with patch.object(host, "executable", return_value="/runtime/old/bin/tauceti"), patch.object(host.os, "execv"):
+            host.run_workers()
+        secret.write_text("token-b")
+        calls = []
+
+        def fake(args, **kwargs):
+            calls.append([str(a) for a in args])
+            return subprocess.CompletedProcess(args, 0)
+
+        with patch.object(host, "run", side_effect=fake), patch.object(host, "manager_process", return_value=None):
+            with self.assertRaisesRegex(store.FleetError, "differs from the token the worker manager started with.*"
+                                        "systemctl --user restart.*Workers in their own scopes keep running"):
+                host.rpc(dict(action="clear-halt"))
+            self.assertEqual([c[0] for c in calls], ["systemctl"])
+            with patch.object(host, "executable", return_value="/runtime/old/bin/tauceti"), patch.object(host.os, "execv"):
+                host.run_workers()
+                self.assertEqual(os.environ["GH_TOKEN"], "token-b")
+            self.assertEqual(host.rpc(dict(action="clear-halt"))["cleared"], ["w1"])
+
+    def test_clear_halt_of_a_forgejo_halt_needs_no_manager_restart_for_a_replaced_github_token(self):
+        self.write_workers(w1="halted", w2="halted", forgejo=("w2",))
+        secret = self.root / "token"
+        secret.write_text("token-a")
+        store.update_host(github_token_file=str(secret))
+        with patch.object(host, "executable", return_value="/runtime/old/bin/tauceti"), patch.object(host.os, "execv"):
+            host.run_workers()
+        secret.write_text("token-b")
+        with (
+            patch.object(host, "run", return_value=subprocess.CompletedProcess([], 0)),
+            patch.object(host, "manager_process", return_value=None),
+        ):
+            with self.assertRaisesRegex(store.FleetError, "which w1 would restart with"):
+                host.rpc(dict(action="clear-halt"))
+            self.assertEqual(host.rpc(dict(action="clear-halt", worker="w2"))["cleared"], ["w2"])
 
     def test_worker_definitions_carry_the_shared_attempt_budget_and_its_overrides(self):
         import tomllib
