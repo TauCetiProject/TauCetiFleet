@@ -463,6 +463,28 @@ def doctor(config=None, *, probe=True):
             "Worker supports live roadmap focus" if supported else "Installed worker ignores the configured roadmap focus",
             "Install a Worker release with roadmap_focus protocol support using a live update", roles=("workers",),
         )
+    from .host import forgejo_credential_path, require_forgejo_credential
+
+    try:
+        credential, refusal = forgejo_credential_path(config), None
+    except FleetError as error:
+        credential, refusal = None, str(error)
+    if credential is not None or refusal:
+        supported = compatible and protocol.get("source_selection") == 1
+        add(
+            "worker-forgejo-slots", "ok" if supported and not refusal else "blocked",
+            refusal or ("Worker selects Forgejo sources" if supported
+                        else "Installed worker cannot run the host's Forgejo-routed slots"),
+            "Correct the worker environment with workers --env or --unset-env, or set the Forgejo slot counts to 0"
+            if refusal else "Drain and run prepare to install a Worker release with source_selection protocol support",
+            roles=("workers",),
+        )
+    if credential is not None:
+        try:
+            require_forgejo_credential(credential)
+            add("forgejo-token", "ok", f"{credential} is present and private", roles=("workers",))
+        except FleetError as error:
+            add("forgejo-token", "blocked", str(error), "Write the token there with chmod 600", roles=("workers",))
     if config.get("roadmap_targets"):
         from .targets import status as target_list
 
