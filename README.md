@@ -438,6 +438,23 @@ runs staging in its reserved slots only: they and any `ci_protected_slots` keep 
 guests, while each other slot retires its idle runner and lets a busy one finish its
 job, then stays empty. Nothing is cancelled.
 
+The reverse is live too: `tauceti-fleet enable HOST --ci both --max-jobs N` adds PR
+without a drain to a staging-only host that has a staging reservation, or whose
+current slots are all `ci_protected_slots` (such as a host running only a nightly
+slot), provided the guest shape is unchanged and N is no lower than the current slot
+count. The reserved and protected slots keep their guests, labels and CPU weight, so
+staging keeps its priority over PR builds. The other slots start PR guests (disk-native
+PR-only runners on a host with a staging reservation, which can lease the shared build
+tree when `ci-tree HOST --on` is set; PR-and-staging VMs otherwise); a staging guest
+still in one of them finishes its job first. The broker enrollment must already allow
+PR; otherwise the command fails before changing anything. On a host with infra slots,
+keep the slot count (omit `--max-jobs`) so the infra slots stay on top.
+`tauceti-fleet enable HOST --ci staging` undoes this live on a host with a staging
+reservation, even while low available memory would block enabling more CI (only
+while CI is enabled and the host is not draining; every other readiness check still
+applies); a host
+widened only through its protected slots has no reservation, so undoing it needs a drain.
+
 Reserved staging slots used to keep a persistent `warm.qcow2` disk for reusing a
 batch's build tree between attempts. TauCetiTools no longer uses it, so guests get no
 such disk, and a slot deletes its leftover `warm.qcow2` when it next starts a guest
@@ -456,7 +473,7 @@ shared ceiling unless a specific constraint calls for less.
 Increase `--max-jobs` live when the guest shape and accepted job classes are
 unchanged: existing builds keep running and the controller starts the added
 slots independently. Enabling does not restart the controller. Other changes to guest
-shape or job classes (apart from dropping PR from a reserved host, above), and
+shape or job classes (apart from dropping or adding PR on a reserved host, above), and
 reductions in the slot count, still require retiring the current guests first. Each host chooses its runner count with local
 `--max-jobs`; there is no separate broker or dispatcher ceiling for a machine.
 Enrollment authorizes job classes, and a host can select a subset of them.
