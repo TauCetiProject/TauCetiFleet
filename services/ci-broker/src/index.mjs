@@ -396,7 +396,10 @@ export class FleetRegistry extends DurableObject {
 export default {
   async fetch(req, env) {
     try {
-      if (Number(req.headers.get('Content-Length') || 0) > 16384) return json({error: 'request too large'}, 413);
+      // A public monitoring observation (128 slots, 128 workers, 32 drives) can exceed 64 KB;
+      // monitoring.mjs enforces its own 128,000-byte limit.
+      const limit=new URL(req.url).pathname==='/v1/monitoring' ? 128000 : 16384;
+      if (Number(req.headers.get('Content-Length') || 0) > limit) return json({error: 'request too large'}, 413);
       if (req.body) {
         const reader=req.body.getReader();
         const chunks=[]; let size=0;
@@ -404,7 +407,7 @@ export default {
           const {done,value}=await reader.read();
           if (done) break;
           size+=value.length;
-          if (size>16384) { await reader.cancel(); return json({error:'request too large'},413); }
+          if (size>limit) { await reader.cancel(); return json({error:'request too large'},413); }
           chunks.push(value);
         }
         const body=new Uint8Array(size); let offset=0;

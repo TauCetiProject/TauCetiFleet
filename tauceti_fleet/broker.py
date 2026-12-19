@@ -5,6 +5,8 @@ import json
 import re
 import secrets
 import socket
+import ssl
+import sys
 import time
 import urllib.error
 import urllib.parse
@@ -75,8 +77,62 @@ def request(config, path, *, method="GET", data=None, token=None):
             return json.loads(raw)
     except urllib.error.HTTPError as exc:
         raise FleetError(f"CI broker returned HTTP {exc.code}; check enrollment, host capacity, and operator service status") from None
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        if isinstance(reason, ssl.SSLError):
+            raise FleetError(tls_failure(reason)) from None
         raise FleetError("CI broker unavailable; retry after checking connectivity") from None
+
+
+def tls_failure(exc, python=None):
+    detail = getattr(exc, "verify_message", None) or getattr(exc, "reason", None) or type(exc).__name__
+    paths = ssl.get_default_verify_paths()
+    return (f"CI broker TLS failed under {python or sys.executable} ({detail}); "
+            f"its CA file is {paths.cafile or paths.openssl_cafile}")
+
+
+def handshake(url, timeout=20):
+    """Exit 3 with a message if this interpreter cannot verify the broker's certificate."""
+    origin = urllib.parse.urlsplit(validate_url(url))
+    try:
+        port = origin.port or 443
+        context = ssl.create_default_context()
+        with socket.create_connection((origin.hostname, port), timeout=timeout) as raw:
+            with context.wrap_socket(raw, server_hostname=origin.hostname):
+                pass
+    except ssl.SSLCertVerificationError as exc:
+        print(tls_failure(exc))
+        raise SystemExit(3) from None
+    except (OSError, ValueError):
+        # Unreachable, reset, or a malformed port: not this interpreter's CA
+        # store. The new controller reports these itself.
+        pass
+
+
+def check_tls(config, python, environment, *, timeout=40):
+    """Refuse an interpreter that cannot verify the broker's certificate.
+
+    A live update writes the interpreter running it into the controller's
+    launcher. Under `uvx` that can be a uv-managed CPython, which looks for CA
+    certificates in /etc/ssl/cert.pem; NixOS has none there, so every broker
+    call from the new controller failed and the update rolled back (tauchonki,
+    17 Dec 2026). The handshake runs under that interpreter with the
+    controller unit's environment, so a CA or proxy setting only in the
+    updater's shell does not count. Only a TLS handshake is made, no HTTP
+    request, so the broker's per-host rate limit is untouched.
+    """
+    import subprocess
+
+    root = str(Path(__file__).resolve().parent.parent)
+    code = ("import sys; sys.path.insert(0, sys.argv[1]); from tauceti_fleet import broker; "
+            "broker.handshake(sys.argv[2])")
+    try:
+        result = subprocess.run([python, "-c", code, root, config["ci_broker_url"]], env=environment,
+                                capture_output=True, text=True, timeout=timeout, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    if result.returncode == 3:
+        raise FleetError(result.stdout.strip()[:400] or f"CI broker TLS failed under {python}")
 
 
 def invitation(token_file=None, *, target="local"):

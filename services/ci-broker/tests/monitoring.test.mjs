@@ -34,6 +34,50 @@ test('host telemetry keeps enrollment credential at broker and never reads GitHu
  assert.equal((await telemetry(request(other),env,storage)).status,400);
 });
 
+test('worker task counts and drive rates are public only in their numeric, kernel-named form',async t=>{
+ let forwarded;
+ t.mock.method(globalThis,'fetch',async (url,options)=>{forwarded={url,options};return Response.json({accepted:true});});
+ const env={OPERATIONS_PUBLIC_HOSTS:JSON.stringify([{machine_id:id,alias}]),OPERATIONS_INGEST_TOKEN:'telemetry-only'};
+ const storage={get:async()=>({machine_id:id,hash,revoked:false})};
+ const drive=(device)=>({device,writes_per_second:120.5,write_mib_per_second:3.2,write_latency_ms:0.418,reads_per_second:0,read_mib_per_second:0,read_latency_ms:null,utilization:0.25,in_flight:2});
+ const full=structuredClone(frame);
+ full.hosts[0].worker_tasks={current:4100,maximum:null,peak:6666,rejected:3,new_rejections:0,sample_seconds:15.02,last_rejection_at:1797400000.5};
+ full.hosts[0].drive_io={observed_at:'2026-11-06T00:00:00.123456Z',interval_seconds:60.1,drives:['nvme0n1','sda','md127','dm-0','vdb','xvda','dm-10000','md1048575','nvme12n3','sdaaa',null].map(drive)};
+ const status=async value=>{forwarded=null;const response=await telemetry(request(value),env,storage);return response.status;};
+ assert.equal(await status(full),200);
+ assert.deepEqual(JSON.parse(forwarded.options.body).hosts[0].drive_io,full.hosts[0].drive_io);
+ const unknown=structuredClone(full);unknown.hosts[0].worker_tasks={current:null,maximum:null,peak:null,rejected:null,new_rejections:null,sample_seconds:null,last_rejection_at:null};unknown.hosts[0].drive_io=null;
+ assert.equal(await status(unknown),200);
+ const mutate=[
+  v=>{v.worker_tasks.cgroup='/sys/fs/cgroup/user.slice';},
+  v=>{v.worker_tasks.current=1.5;},
+  v=>{v.worker_tasks.rejected=-1;},
+  v=>{v.worker_tasks.peak='6666';},
+  v=>{v.worker_tasks.sample_seconds=-1;},
+  v=>{v.drive_io.drives[0].device='nvme0n1p2';},
+  v=>{v.drive_io.drives[0].device='/dev/disk/by-id/nvme-Samsung_SSD_990_S7KG';},
+  v=>{v.drive_io.drives[0].device='loop0';},
+  v=>{v.drive_io.drives[0].device='SDA';},
+  v=>{v.drive_io.drives[0].device='dm-0001';},
+  v=>{v.drive_io.drives[0].device='nvme0n0';},
+  v=>{v.drive_io.drives[0].write_latency_ms=1e19;},
+  v=>{v.drive_io.observed_at='2026-12-01 (private serial 123)';},
+  v=>{v.drive_io.observed_at='2026-12-01T00:00:00+11:00';},
+  v=>{v.drive_io.drives[0].serial='S7KGNJ0W';},
+  v=>{v.drive_io.drives[0].utilization=1.5;},
+  v=>{v.drive_io.drives[0].in_flight=0.5;},
+  v=>{v.drive_io.drives[0].write_latency_ms='slow';},
+  v=>{v.drive_io.mountpoints=['/home'];},
+  v=>{v.drive_io.observed_at='yesterday';},
+  v=>{v.drive_io.drives=Array.from({length:33},()=>drive('sda'));},
+  v=>{v.drive_io.drives={};},
+ ];
+ for (const change of mutate) {
+  const bad=structuredClone(full);change(bad.hosts[0]);
+  assert.equal(await status(bad),400,change.toString());assert.equal(forwarded,null);
+ }
+});
+
 test('ordinary enable discovers its public alias from broker policy without GitHub or a second token',async t=>{
  let fetches=0;t.mock.method(globalThis,'fetch',async()=>{fetches++;throw new Error('policy must be local');});
  const env={OPERATIONS_PUBLIC_HOSTS:JSON.stringify([{machine_id:id,alias}]),OPERATIONS_INGEST_TOKEN:'relay'};
