@@ -122,14 +122,15 @@ def worker_memory():
     return memory
 
 
-def memory_pressure(memory, caps, *, recovering=False, reserve=None):
+def memory_pressure(memory, caps, *, recovering=False, reserve=None, margin=True):
     reasons = []
     floor = reserve if reserve is not None else max(4 * GIB, int(caps["memory_total"] * 0.1))
-    if recovering:
+    if recovering and margin:
         # Resuming admits every worker at once, and their surveys alone use
         # gigabytes. Without a margin, availability hovering at the floor
         # flaps admission: rounds start, survey, then stop before inference
         # (tauchonki, 27 Nov 2026: about 100 such rounds per half hour).
+        # `margin=False` is for callers that bound the resumed workers instead.
         floor += max(2 * GIB, int(caps["memory_total"] * 0.05))
     if caps["memory_available"] < floor:
         reasons.append("host memory headroom low")
