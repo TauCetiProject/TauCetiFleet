@@ -79,7 +79,7 @@ def refresh_shared_tree(wait=SHARED_TREE_WAIT):
     deadline = time.monotonic() + wait
     while time.monotonic() < deadline:
         try:
-            answer = json.loads((LINK / "shared-tree-lease.json").read_text())
+            answer = json.loads((LINK / f"shared-tree-lease-{request}.json").read_text())
         except (OSError, ValueError):
             answer = None
         if isinstance(answer, dict) and answer.get("request") == request:

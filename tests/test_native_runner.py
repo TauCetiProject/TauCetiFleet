@@ -375,6 +375,10 @@ class NativeRunner(unittest.TestCase):
         requests = []
         lines, _ = native.hook_lines(self.root, 0, requests)
         self.assertEqual((lines, requests), ([started], ["0123456789abcdef"]))
+        path.write_bytes(started + b'{"kind":"shared_tree_refresh","request":"0123456789abcdef"}\n' * 9)
+        requests = []
+        native.hook_lines(self.root, 0, requests)
+        self.assertEqual(len(requests), native.SHARED_TREE_REFRESHES)
         self.assertEqual(native.hook_lines(self.root)[0], [started])
 
     def test_supervisor_answers_a_shared_tree_request_with_the_guests_pid(self):
@@ -382,11 +386,15 @@ class NativeRunner(unittest.TestCase):
             '{"kind":"ci_started","run_id":"42"}\n'
             + ''.join('{"kind":"shared_tree_refresh","request":"%016x"}\n' % n for n in range(6)))
         child = Mock(pid=4242)
-        child.poll.side_effect = [None] * 7 + [0, 0]
+        polls = iter([None] * 16)
+        child.poll.side_effect = lambda: next(polls, 0)
         child.wait.return_value = 0
+        running = Mock()
+        # One refresh at a time: the first is still running on the next pass.
+        running.poll.side_effect = [None, 0, 0, 0, 0, 0, 0, 0]
         with patch.object(native, "materialize"), patch.object(native, "publish_memory"), \
                 patch.object(subprocess, "Popen", return_value=child), \
-                patch.object(native, "refresh_shared_tree") as refresh:
+                patch.object(native, "start_refresh", return_value=running) as refresh:
             self.assertEqual(native.serve(self.root), 0)
         # Bounded: a guest cannot make the supervisor lease and bind without end.
         self.assertEqual([c.args for c in refresh.call_args_list],
@@ -403,7 +411,8 @@ class NativeRunner(unittest.TestCase):
 
             def host_answers(_seconds):
                 request = json.loads((link / "events.jsonl").read_text().splitlines()[-1])
-                store.atomic(link / "shared-tree-lease.json", dict(request=request["request"], refreshed=True, entry="new"))
+                store.atomic(link / f"shared-tree-lease-{request['request']}.json",
+                             dict(request=request["request"], refreshed=True, entry="new"))
             with patch.object(native_inside.time, "sleep", side_effect=host_answers):
                 native_inside.hook("ci_started")
         kinds = [json.loads(line)["kind"] for line in (link / "events.jsonl").read_text().splitlines()]
@@ -413,7 +422,7 @@ class NativeRunner(unittest.TestCase):
         link = self.root / "control"
         tree = self.root / "tree"
         tree.mkdir()
-        store.atomic(link / "shared-tree-lease.json", dict(request="someone else's", refreshed=True))
+        (link / "events.jsonl").touch()
         with patch.object(native_inside, "LINK", link), patch.object(native_inside, "SHARED_TREE", tree):
             self.assertIsNone(native_inside.refresh_shared_tree(wait=0.3))
 

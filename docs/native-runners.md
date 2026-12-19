@@ -325,9 +325,9 @@ for its job well after it is staged, and an entry published in between would go 
 every job would restore all of main's changes since the older entry into its own upper
 layer. So the job-start hook asks the unit's supervisor for the newest entry, through the
 control link's `events.jsonl`, and waits up to 30 seconds for its answer in
-`shared-tree-lease.json`, before any step reads the tree. If a newer entry exists, the
-supervisor leases it under the collection lock and binds it read-only over the first, from
-a child that joins the guest's user namespace, clones the entry where the host's files are
+`shared-tree-lease-<request>.json`, before any step reads the tree. If a newer entry exists,
+a child of the supervisor leases it under the collection lock and, unless 20 seconds have
+passed since the request, binds it read-only over the first, from a child that joins the guest's user namespace, clones the entry where the host's files are
 still visible and attaches the clone in the guest's mount namespace. `native.json` then
 records the new entry, and the first as `shared_tree_at_start`. The first entry stays
 leased, since its bind remains beneath the new one. A guest command,
