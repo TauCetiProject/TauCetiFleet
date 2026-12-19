@@ -1,4 +1,6 @@
 import json
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -51,6 +53,87 @@ class Monitoring(unittest.TestCase):
         result = monitoring.project(entry, value, 130, False)
         self.assertFalse(result["connected"])
         self.assertEqual(result["observed_at"], "1970-01-01T00:01:40Z")
+
+    @unittest.skipUnless(shutil.which("node"), "node is needed to run the CI broker's validator")
+    def test_the_ci_broker_accepts_every_field_the_projection_publishes(self):
+        """Every public field must be on the broker's allowlist, or each publication is rejected."""
+        entry = dict(alias="yael", machine_id="a" * 32, target="local")
+        value = dict(
+            machine_id="a" * 32,
+            ci_enabled=True,
+            workers_enabled=True,
+            ci_max_jobs=4,
+            ci_kinds=["pr", "staging"],
+            status=dict(
+                observed_at=100,
+                controller_release="/releases/" + "c" * 40,
+                resources=dict(cpus=16, memory_total=1000, memory_available=200),
+                cpu_idle_fraction=0.5,
+                memory_pressure=False,
+                active_worker_limit=8,
+                worker_memory=dict(
+                    working_set=123, charged=456, maximum=900, high=800, swap=0, oom_kill=2, stall_some=0.1,
+                    stall_full=0.0,
+                    tasks=dict(current=40, maximum=None, peak=6666, rejected=3, new_rejections=1,
+                               sample_seconds=15.0, last_rejection_at=1797400000.5, at=1797400000.5),
+                ),
+                worker_admission=dict(state="paused", reason="host memory headroom below reserve"),
+                ci_cooldown=dict(until=140),
+                drive_io=dict(at=100, interval_seconds=60.0, drives=[
+                    dict(device=d, writes_per_second=1.5, write_mib_per_second=0.1, write_latency_ms=0.4,
+                         reads_per_second=0.0, read_mib_per_second=0.0, read_latency_ms=None, utilization=0.2,
+                         in_flight=1)
+                    for d in ("nvme0n1", "sda", "md127", "dm-0", "dm-10000", "private-disk")
+                ]),
+                ci_vms=[dict(slot=1, instance="f" * 16, runner_id=55, runner_name="runner", phase="busy", busy=True,
+                             started_at=90, vcpus=4, memory_gib=16)],
+                workers=[dict(worker="w1", alive=True, state="running", heartbeat_at=99)],
+            ),
+            lean_host_pressure=dict(at=100, waiting_guests=0, guests=1, healthy=True),
+            lean_statistics=dict(instances={"f" * 16: dict(observed_at=100, waiting_now=0, running_now=1)}),
+            activity=dict(summary=dict(prepared_at=100, rounds={"24h": {"w1": dict(finished=3, failed=1, unknown=0)}})),
+        )
+        host = monitoring.project(entry, value, 115, True)
+        self.assertEqual(host["worker_tasks"]["peak"], 6666)
+        self.assertEqual([d["device"] for d in host["drive_io"]["drives"]],
+                         ["nvme0n1", "sda", "md127", "dm-0", "dm-10000", None])
+        self.assertNotIn("private-disk", json.dumps(host))
+        # The largest host the projection can publish: 128 slots, 128 workers and 32 drives.
+        status = value["status"]
+        largest = dict(value, status=dict(
+            status,
+            ci_vms=[dict(status["ci_vms"][0], slot=i, runner_name="r" * 100, phase="p" * 40) for i in range(128)],
+            workers=[dict(worker="w" * 100, alive=True, state="s" * 40, heartbeat_at=99)] * 128,
+            drive_io=dict(status["drive_io"], drives=status["drive_io"]["drives"][:1] * 32),
+        ))
+        for projected in (host, monitoring.project(entry, largest, 115, True)):
+            with self.subTest(slots=len(projected["slots"])):
+                self.assertEqual(self.broker_status(projected), "200")
+
+    def broker_status(self, host):
+        frame = dict(schema="tauceti.operations.hosts-update/v1",
+                     source=dict(id="0" * 8 + "-0000-4000-8000-" + "0" * 12, epoch=1, sequence=1),
+                     observed_at="1970-01-01T00:01:55Z", hosts=[host])
+        broker = Path(__file__).parents[1] / "services/ci-broker/src/monitoring.mjs"
+        script = """
+            const [module, body] = [process.argv[1], process.argv[2]];
+            const {telemetry} = await import(module);
+            const token = 'host-secret', id = 'a'.repeat(32);
+            const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(token));
+            const hash = Array.from(new Uint8Array(digest)).map(v => v.toString(16).padStart(2, '0')).join('');
+            globalThis.fetch = async () => Response.json({accepted: true});
+            const request = new Request('https://broker/v1/monitoring', {method: 'POST', body,
+              headers: {Authorization: 'Bearer ' + token, 'X-Fleet-Machine': id}});
+            const env = {OPERATIONS_PUBLIC_HOSTS: JSON.stringify([{machine_id: id, alias: 'yael'}]),
+                         OPERATIONS_INGEST_TOKEN: 'relay'};
+            const response = await telemetry(request, env, {get: async () => ({hash, revoked: false})});
+            console.log(response.status);
+        """
+        # The publisher's own encoding (tauceti_fleet.broker.request).
+        result = subprocess.run(["node", "--input-type=module", "-e", script, broker.as_uri(), json.dumps(frame)],
+                                capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
 
     def test_wrong_machine_cannot_replace_a_host_and_every_explicit_host_can_be_unobserved(self):
         entry = dict(alias="worker-only", machine_id="b" * 32, target="local")
