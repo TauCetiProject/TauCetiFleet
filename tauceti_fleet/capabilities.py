@@ -477,6 +477,15 @@ def doctor(config=None, *, probe=True):
             "Install a Worker release with roadmap_targets protocol support, or replace the list with targets HOST --file or remove it with targets HOST --clear",
             roles=("workers",),
         )
+    if config.get("goal"):
+        supported = protocol.get("goal") == 1
+        # The manager loads no worker from definitions that carry a key it does not know.
+        add(
+            "goal", "ok" if supported else "blocked",
+            f"Workers author from goal {config['goal']}" if supported else "Installed worker has no goal support",
+            "Install a Worker release with goal protocol support, or remove the goal with goal HOST --clear",
+            roles=("workers",),
+        )
     image = data_dir() / "images/prepared.json"
     add(
         "ci-image",

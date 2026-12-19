@@ -357,15 +357,49 @@ class DocsGuestLaunch(unittest.TestCase):
         self.assertIn("ManagedOOMPreference=avoid", launch)
         self.assertNotIn("OOMScoreAdjust=1000", launch)
 
+    def test_launch_puts_shared_pr_guests_ahead_of_the_nightly_in_oom_order(self):
+        # A reserved staging slot keeps the default score.
+        self.config = store.update_host(ci_max_jobs=3, ci_protected_slots={"2": dict(kind="nightly", runner_group_id=10)})
+        value, launch = self.launch(0, "b" * 16)
+        self.assertEqual(value["ci_kinds"], ["staging"])
+        self.assertFalse(any(p.startswith("OOMScoreAdjust=") for p in launch))
+        # Without a staging reservation, a shared PR/staging slot is a VM, as on tauchonki.
+        self.config = store.update_host(ci_staging_slots=0)
+        value, launch = self.launch(1, "a" * 16)
+        self.assertEqual(value["ci_kinds"], ["pr", "staging"])
+        self.assertIn("OOMScoreAdjust=500", launch)
+        self.assertIn("ManagedOOMPreference=avoid", launch)
+        value, launch = self.launch(2, "c" * 16)
+        self.assertEqual(value["ci_kinds"], ["nightly"])
+        self.assertIn("OOMScoreAdjust=100", launch)
+
+    def test_oom_order_puts_pr_guests_before_the_nightly(self):
+        def score(kinds):
+            props = vm.oom_properties(dict(ci_kinds=kinds))
+            values = [p.split("=", 1)[1] for p in props if p.startswith("OOMScoreAdjust=")]
+            return int(values[0]) if values else None, "ManagedOOMPreference=avoid" in props
+
+        self.assertEqual(score(["docs"]), (1000, False))
+        self.assertEqual(score(["nightly"]), (100, True))
+        self.assertEqual(score(["pr"]), (500, True))
+        self.assertEqual(score(["pr", "staging"]), (500, True))
+        # A native slot keeps native_runner's own score; no second assignment.
+        props = vm.oom_properties(dict(ci_kinds=["pr"]), native=True)
+        self.assertEqual(props, ["-p", "ManagedOOMPreference=avoid"])
+        # Staging-only and control guests keep the user manager's default.
+        for kinds in (["staging"], ["control"], ["queue-control"], ["pr-status"], ["infra"]):
+            self.assertEqual(score(kinds), (None, True))
+
     def test_nightly_guest_is_a_fixed_vm_with_its_own_disk(self):
         self.config = store.update_host(ci_max_jobs=3, ci_disk_gib=100,
                                         ci_protected_slots={"2": dict(kind="nightly", runner_group_id=10)})
         value, launch = self.launch(2, "f" * 16)
         self.assertEqual((value["ci_kinds"], value["vcpus"], value["memory_gib"]), (["nightly"], 48, 64))
         self.assertNotIn("runtime", value)
-        # Workers, not the nightly, are the preferred OOM victims, as for PR guests.
+        # Workers, not the nightly, are systemd-oomd's preferred victims, and at the
+        # shared ceiling the kernel takes a PR guest before the nightly.
         self.assertIn("ManagedOOMPreference=avoid", launch)
-        self.assertNotIn("OOMScoreAdjust=1000", launch)
+        self.assertIn("OOMScoreAdjust=100", launch)
         self.assertIn("CPUWeight=100", launch)
         self.assertEqual(launch[launch.index("-m") + 1], str(64 * 1024))
         self.assertEqual(launch[launch.index("-smp") + 1], "48")
