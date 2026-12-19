@@ -179,6 +179,40 @@ def protected_slots(config):
     return result
 
 
+# Opt-in, per host: while a protected nightly slot's guest runs its job, the host's
+# shared slots start no new guest, so they take no new job. Nothing running or
+# registered is touched: a build finishes, and a guest already online may still take
+# one job. Staging on those slots waits too (see README). Decision 421: on tauchonki
+# the nightly guest plus a PR guest left 60 workers without memory for about 5 hours
+# a day (18 Dec 2026).
+NIGHTLY_YIELD = "ci_pr_yields_to_nightly"
+
+
+def validate_nightly_yield(config):
+    if type(config.get(NIGHTLY_YIELD, False)) is not bool:
+        raise FleetError(f"{NIGHTLY_YIELD} must be true or false")
+
+
+def nightly_yield(config):
+    """Whether this host's shared slots yield to its nightly slot; anything but true is off."""
+    return config.get(NIGHTLY_YIELD) is True
+
+
+def nightly_slots(config):
+    """Protected nightly slot numbers; none when the protected slot map is invalid."""
+    try:
+        return sorted(i for i, v in protected_slots(config).items() if v["kind"] == "nightly")
+    except FleetError:
+        return []
+
+
+def yields_to_nightly(config):
+    """Whether a slot (a capacity.for_slot config) holds new guests back for the nightly:
+    shared slots that take PR jobs, not protected or reserved staging slots."""
+    return (nightly_yield(config) and config.get("ci_slot_runner_group_id") is None
+            and "pr" in (config.get("ci_kinds") or []))
+
+
 def infra_slots(config):
     """Protected infra slot numbers. They sit above the PR slots, so ci_max_jobs
     minus their count is the host's PR slot count."""
