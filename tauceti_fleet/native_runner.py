@@ -397,8 +397,12 @@ def shared_json(path, default=None):
         return default
 
 
-def hook_lines(directory, offset=0):
-    """Only consume complete, bounded records; hooks are replayable after a restart."""
+def hook_lines(directory, offset=0, requests=None):
+    """Only consume complete, bounded records; hooks are replayable after a restart.
+
+    A guest's shared-tree refresh requests are collected into `requests` when given, and are
+    never part of the job's hook history.
+    """
     path = Path(directory) / "control/events.jsonl"
     if not path.exists():
         return [], offset
@@ -418,12 +422,121 @@ def hook_lines(directory, offset=0):
                 notice = json.loads(line)
             except ValueError:
                 continue
+            if (requests is not None and isinstance(notice, dict) and notice.get("kind") == SHARED_TREE_REQUEST
+                    and isinstance(notice.get("request"), str) and re.fullmatch(r"[0-9a-f]{16,64}", notice["request"])
+                    and len(requests) < SHARED_TREE_REFRESHES):
+                requests.append(notice["request"])
             if not isinstance(notice, dict) or notice.get("kind") not in ("ci_started", "ci_completed"):
                 continue
             lines.append(line)
             if offset > 65536:
                 raise FleetError("Native job hook history is too large")
     return lines, offset
+
+
+SHARED_TREE_REQUEST = "shared_tree_refresh"
+# The answer to each refresh request, in the guest's control link (`{}` is the request).
+SHARED_TREE_ANSWER = "shared-tree-lease-{}.json"
+# A refresh never binds later than this after the supervisor sees the request: the guest waits
+# 30 seconds (native_inside.SHARED_TREE_WAIT) and then goes on with the entry it has.
+SHARED_TREE_REFRESH_SECONDS = 20
+# A guest asks when its job starts; more than this many requests in one unit are ignored.
+SHARED_TREE_REFRESHES = 4
+
+
+def start_refresh(directory, pid, request):
+    """Answer one refresh request in a child, so the collection lock never holds the supervisor."""
+    deadline = time.time() + SHARED_TREE_REFRESH_SECONDS
+    return subprocess.Popen([sys.executable, "-m", "tauceti_fleet.native_runner", "refresh", str(directory), str(pid),
+                             request, repr(deadline)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def refresh_shared_tree(directory, pid, request, deadline=None):
+    """Bind the newest shared-tree entry over a running guest's lease, if a newer one exists.
+
+    A guest's lease is taken when it is staged, and its job may start long after: an entry
+    published in between would go unused, and the job would restore everything since the older
+    entry's commit into its own upper layer. The guest asks when its job starts, before any step
+    reads the tree. The new entry is leased under the collection lock before it is bound, and
+    the older lease stays until cleanup, since the older bind stays beneath the new one.
+    """
+    directory = Path(directory)
+    deadline = deadline if deadline is not None else time.time() + SHARED_TREE_REFRESH_SECONDS
+    answer = dict(request=request, at=time.time(), refreshed=False)
+    try:
+        native = read(directory / "native.json", {})
+        current = native.get("shared_tree")
+        if ci_tree.guest_bind(current) is None:
+            answer["reason"] = "not-leased"
+        else:
+            leased = ci_tree.refresh(directory.name, current)
+            if leased is None:
+                answer.update(reason="newest", entry=current.get("entry"), commit=current.get("commit"))
+            elif time.time() >= deadline:
+                # The guest may already be reading its entry; the extra lease ends at cleanup.
+                answer.update(reason="late", entry=current.get("entry"), commit=current.get("commit"))
+            else:
+                run([sys.executable, "-m", "tauceti_fleet.native_runner", "inject", str(pid), leased["path"],
+                     repr(deadline)], timeout=max(1, deadline - time.time()) + 5)
+                native.setdefault("shared_tree_at_start", current)
+                native.update(shared_tree=leased, shared_tree_refreshed_at=time.time())
+                atomic(directory / "native.json", native)
+                answer.update(refreshed=True, entry=leased["entry"], commit=leased.get("commit"),
+                              previous=current.get("entry"))
+    except (FleetError, OSError, ValueError) as error:
+        answer["reason"] = "error: " + str(error)[:200]
+    try:
+        atomic(directory / "control" / SHARED_TREE_ANSWER.format(request), answer, mode=0o644)
+    except OSError:
+        pass
+    return answer
+
+
+class MountAttributes(ctypes.Structure):
+    _fields_ = [("attr_set", ctypes.c_uint64), ("attr_clr", ctypes.c_uint64),
+                ("propagation", ctypes.c_uint64), ("userns_fd", ctypes.c_uint64)]
+
+
+CLONE_NEWNS = 0x00020000
+CLONE_NEWUSER = 0x10000000
+
+
+def inject(pid, source, deadline=None):
+    """Bind one pool entry read-only over a running guest's /opt/tauceti-shared-tree.
+
+    Runs in its own single-threaded process, which joins the guest's user namespace (this account
+    owns it), clones the entry in a private mount namespace that still sees the host's files, makes
+    the clone read-only, nosuid, nodev and private, and attaches it in the guest's mount namespace.
+    The guest never sees the pool, only the entry, as with the bind made when its unit starts.
+    """
+    source = Path(source)
+    if ci_tree.guest_bind(dict(entry=source.name, path=str(source))) is None:
+        raise FleetError("Not a shared-tree entry")
+    if os.readlink(f"/proc/{pid}/ns/user") == os.readlink("/proc/self/ns/user"):
+        raise FleetError("The guest has no user namespace of its own")
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def check(result, what):
+        if result < 0:
+            error = ctypes.get_errno()
+            raise OSError(error, what + ": " + os.strerror(error))
+        return result
+    user = os.open(f"/proc/{pid}/ns/user", os.O_RDONLY | os.O_CLOEXEC)
+    mount = os.open(f"/proc/{pid}/ns/mnt", os.O_RDONLY | os.O_CLOEXEC)
+    # libc rather than os.setns/os.unshare, which need Python 3.12.
+    check(libc.setns(user, CLONE_NEWUSER), "setns user")
+    check(libc.unshare(CLONE_NEWNS), "unshare mount")
+    # open_tree(AT_FDCWD, source, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC)
+    tree = check(libc.syscall(428, -100, bytes(source), 1 | os.O_CLOEXEC), "open_tree")
+    # MOUNT_ATTR_RDONLY | NOSUID | NODEV, MS_PRIVATE; mount_setattr(tree, "", AT_EMPTY_PATH, ...)
+    attributes = MountAttributes(1 | 2 | 4, 0, 1 << 18, 0)
+    check(libc.syscall(442, tree, b"", 0x1000, ctypes.byref(attributes), ctypes.c_size_t(ctypes.sizeof(attributes))),
+          "mount_setattr")
+    check(libc.setns(mount, CLONE_NEWNS), "setns mount")
+    if deadline is not None and time.time() >= deadline:
+        raise FleetError("Shared-tree refresh is too late; the guest keeps its entry")
+    # move_mount(tree, "", AT_FDCWD, GUEST_PATH, MOVE_MOUNT_F_EMPTY_PATH): over the guest's bind.
+    check(libc.syscall(429, tree, b"", -100, ci_tree.GUEST_PATH.encode(), 4), "move_mount")
 
 
 def reconcile_events(config, value):
@@ -671,6 +784,7 @@ def serve(directory, *, offline=False):
     previous_signal = signal.getsignal(signal.SIGTERM)
     started, offset, next_sample = time.time(), 0, 0
     transport_ended = None
+    refreshing, waiting, refreshes = None, [], 0
     code, failed = 75, {}
     requested_stop = False
     def stop(*_):
@@ -723,12 +837,24 @@ def serve(directory, *, offline=False):
                             client.close()
                     except BlockingIOError:
                         pass
+                    requests = []
                     try:
-                        lines, offset = hook_lines(directory, offset)
+                        lines, offset = hook_lines(directory, offset, requests)
                     except (OSError, ValueError, FleetError):
                         # Telemetry cannot kill useful work or block other slots.
-                        lines = []
+                        lines, requests = [], []
                     history.extend(lines)
+                    for request in requests:
+                        if refreshes < SHARED_TREE_REFRESHES:
+                            refreshes += 1
+                            waiting.append(request)
+                    if refreshing is not None and refreshing.poll() is not None:
+                        refreshing = None
+                    if refreshing is None and waiting and child.poll() is None:
+                        try:
+                            refreshing = start_refresh(directory, child.pid, waiting.pop(0))
+                        except OSError:
+                            pass
                     for client in list(clients):
                         try:
                             for line in lines:
@@ -756,6 +882,9 @@ def serve(directory, *, offline=False):
     except (OSError, ValueError, FleetError) as error:
         failed = dict(reason="native supervisor failure", error=type(error).__name__)
     finally:
+        if refreshing is not None and refreshing.poll() is None:
+            refreshing.kill()
+            refreshing.wait()
         if child and child.poll() is None:
             child.terminate()
             try:
@@ -803,6 +932,12 @@ def serve(directory, *, offline=False):
 
 
 def main():
+    if sys.argv[1:2] == ["inject"]:
+        inject(int(sys.argv[2]), sys.argv[3], float(sys.argv[4]))
+        return 0
+    if sys.argv[1:2] == ["refresh"]:
+        refresh_shared_tree(sys.argv[2], int(sys.argv[3]), sys.argv[4], float(sys.argv[5]))
+        return 0
     action, directory = sys.argv[1:]
     if action == "payload":
         payload(directory)
