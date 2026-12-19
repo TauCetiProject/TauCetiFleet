@@ -338,6 +338,26 @@ update leaves running guests with the scores they started with. The nightly
 runs at the PR builds' CPU weight within the CI slice, which outranks the worker slice. Fleet
 has no on-demand protected slots: the guest stays warm, and PR recovery cannot borrow it.
 
+A host can make its shared CI slots stand aside while its nightly slot runs its job:
+`tauceti-fleet nightly-yield HOST --on` (`--off` to stop, no flag to show the setting). It sets
+`ci_pr_yields_to_nightly` in `host.json`, is off by default, and applies live: no drain, no
+admission change, no guest restart. While the nightly guest is busy, each shared slot that takes
+PR jobs starts no new guest once its current one ends; when the nightly job ends, the slots start
+guests again within a controller pass. Nothing running or registered is touched: a PR build
+finishes, and a guest already online when the nightly starts may still take one job. Retiring idle
+runners was rejected: a deregistration can race a job GitHub is assigning, and a replacement may
+not fit the memory left. A recovery that recreates a runner identity a queued job already targets
+never waits. Staging on those slots waits too. Advertising staging only during the nightly would
+need the slot's guest swapped twice a day, with the same retirement risks, and a staging-only guest
+left behind (for example after a rollback) would hold the slot until a staging job came. TauCeti's
+`staging_order` sends staging only to tauchonki2, so on a host outside it nothing waits; do not
+enable the option on a host that `staging_order` names. Anything uncertain behaves as without the
+option: no nightly slot, an unreadable or foreign nightly state, no known job start, a nightly unit
+systemd does not confirm active, or a nightly job older than 8 hours. Protected and reserved
+staging slots never wait. `tauceti-fleet status` shows the setting and whether the nightly is
+holding new guests back. Decision 421 enabled it on tauchonki, whose nightly guest plus one PR
+guest left its 60 workers without memory for about 5 hours a day (December 2026).
+
 PR-status reconciliation can reserve `ci_protected_slots` with `kind = "pr-status"`
 in a separate `TauCetiPRStatus` runner group. These disposable guests have two CPUs
 and 4 GiB RAM, stay warm independently of the build backlog, and cannot be borrowed
@@ -383,16 +403,34 @@ completions and memory events when choosing concurrency. Workers use currently
 available memory under the same parent ceiling. CI receives
 priority over this fleet, not an entitlement over other users' allocations.
 
+Choosing slot types: for PR build capacity, use native PR slots (`--ci pr`).
+They are the recommended default for typical hosts. The host reclaims a native
+job's clean file cache directly, while a VM guest's file cache stays charged to
+QEMU until the guest releases it and reports the freed pages, and every ordinary
+VM exposes the shared CI RAM ceiling (or `--ci-memory-gib` if higher; that flag
+is a floor, not a cap). In practice the same hardware runs many more native
+builds: chungus5 (96 threads, 125 GiB) runs 15 native PR slots, while verdandi,
+the same model, stalled on memory with 7 VM slots on 18 Dec 2026. Native jobs
+run in a private rootless namespace, which shares the host kernel. VM slots are
+the paranoid option: staging-capable registrations (`--ci staging` or `--ci both`)
+use them, and on a mixed host `reserve-staging` keeps the remaining ordinary
+slots native. Choose VMs for PR work only when a host's owner specifically
+requires VM isolation, and then size them by measured guest memory.
+
 Example CI configurations for dedicated volunteer hosts:
 
 ```sh
-# 64 cores / 500 GB RAM: 12 jobs, 408 GiB including guest overhead.
+# Typical prepared PR build host (recommended): up to 12 native PR slots. Tune the
+# ceiling by completed builds per hour, job latency and memory pressure.
+tauceti-fleet enable local --ci pr --max-jobs 12
+# VM examples, for hosts that must also take staging:
+# 64 cores / 500 GB RAM: up to 12 VM jobs.
 tauceti-fleet enable local --ci both --max-jobs 12 --ci-vcpus 16 --ci-memory-gib 32
-# 88 cores / 1 TB RAM: 24 jobs, 816 GiB including guest overhead.
+# 88 cores / 1 TB RAM: up to 24 VM jobs.
 tauceti-fleet enable local --ci both --max-jobs 24 --ci-vcpus 16 --ci-memory-gib 32
-# 32 cores / 128 GB RAM: 3 jobs, 102 GiB including guest overhead.
+# 32 cores / 128 GB RAM: up to 3 VM jobs.
 tauceti-fleet enable local --ci both --max-jobs 3 --ci-vcpus 16 --ci-memory-gib 32
-# Explicit memory-overcommit trial; 384 GiB virtual RAM shares an 80 GiB CI ceiling.
+# Explicit memory-overcommit trial: up to 12 VMs at 80 GiB of virtual RAM each share an 80 GiB physical CI ceiling.
 tauceti-fleet enable local --ci both --max-jobs 12 --ci-vcpus 16 --ci-memory-gib 32 --ci-memory-budget-gib 80
 ```
 
@@ -1230,6 +1268,39 @@ A worker under a target list takes no roadmap focus. With both set, `focus`,
 `targets` and `status` say that the focus share is not applied; it applies again
 after `targets HOST --clear`.
 
+## Goals
+
+A goal is a target list kept in the roadmap repository as `goals/NAME-items.md`
+(the roadmap repository's `goals/README.md` describes goals, and TauCetiWorker's
+`docs/target-lists.md` how a worker chooses from one). Have every worker on a
+host author from it:
+
+```sh
+tauceti-fleet goal big-server                  # show the goal
+tauceti-fleet goal big-server some-goal        # author from goals/some-goal-items.md
+tauceti-fleet goal big-server --only           # with no eligible item, author nothing
+tauceti-fleet goal big-server --clear          # workers choose areas themselves again
+```
+
+With no eligible item a round authors an ordinary roadmap round in one of the
+goal's areas; `--only` makes it author nothing instead, and `--no-only` undoes
+that. Either may accompany a name. A name is letters, digits, `_` and `-`,
+starting with a letter or digit. A goal and a target list are exclusive: `goal`
+refuses while a list is set and names `targets HOST --clear`, and `targets`
+refuses while a goal is set and names `goal HOST --clear`.
+
+The host saves `goal` and `goal_only` in `host.json`, and the controller writes
+them into every worker definition on its next pass. No drain is needed: the
+worker manager restarts each worker once its round in flight finishes. Each
+round reads the items file from its own roadmap checkout, so Fleet never opens
+it and shows no item counts; `goal HOST` and `status` show the name, whether
+`--only` is set, and the rounds in progress that hold an item. Setting a goal
+needs the installed TauCetiWorker to report `goal` in its Fleet protocol and a
+running manager to advertise `goal` and `graceful_restart` for the same
+`workers.toml`; clearing needs only `graceful_restart`. `doctor` blocks worker
+activation while a goal is set and the installed worker has no goal support.
+As under a target list, workers take no roadmap focus while a goal is set.
+
 ## Weekly schedule
 
 Admit new worker rounds only during chosen parts of the week:
@@ -1391,7 +1462,10 @@ private SSH targets and credentials. Configure both readers before starting
 producers; empty/unconfigured public scopes fail closed.
 
 Public projections contain permanent host and VM/runner identities, coarse
-worker states, prepared CPU/memory/compiler pressure and source freshness. They
+worker states, prepared CPU/memory/compiler pressure, worker task counts and
+task-limit rejections, per-drive I/O rates and latency under kernel device names
+(`nvme0n1`, `sda`, `md127`, `dm-0`; the broker rejects any other name) and source
+freshness. They
 exclude private paths, raw errors, process arguments, credentials, environment,
 prompts and model output. Unsupported metrics remain unknown. Slot absence and
 observer failure do not establish free capacity. Historical telemetry starts only
