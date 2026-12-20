@@ -5,6 +5,14 @@ with a disk-backed Actions workspace. Spare RAM caches files and remains
 reclaimable by the host. This is the standard backend for PR-dedicated slots.
 Staging and mixed PR/staging registrations use VMs. There is one native implementation.
 
+Native PR slots are the recommended choice for PR build capacity on typical hosts.
+VM slots are the paranoid option with a large capacity cost: every ordinary VM
+exposes the shared CI RAM ceiling and its file cache stays charged to QEMU until the
+guest releases it, so a host runs far fewer VM builds than native ones (96 threads /
+125 GiB: 15 native slots on chungus5, while 7 VM slots stalled on memory on
+verdandi). Staging-capable registrations use VMs; for PR work choose them only when
+a host's owner specifically requires VM isolation.
+
 Native instances use the existing broker/JIT registration, durable ownership,
 job hooks, slot recovery, idle retirement, priority, startup lock and spacing.
 Population, execution and cleanup count against the ordinary total runner ceiling.
@@ -239,7 +247,7 @@ Only PR-class slots are offered an entry; staging, infra and the protected speci
 keep today's path. `--slots even` (or `odd`) leaves the other half of the PR slots unbound, so
 they build the same PRs on the same drives at the same time without the tree: a control group
 for measurement (TauCetiWorker decision 216). The default is `all`. A guest leases when it
-starts, so a change reaches each slot at its next guest.
+starts, so a change of the split reaches each slot at its next guest.
 
 The split needs this revision on both ends. `--slots` sets the split on its own first and
 refuses to go on unless the host echoes it back. The controller reports the split it applies
@@ -312,9 +320,20 @@ The entry's key (`ready.json`) names everything that decides whether a job's tra
 
 When a PR guest is staged, Fleet leases the newest entry under the collection lock and
 records it in `native.json`. The guest's namespace then binds that one entry read-only
-(`ro,nosuid,nodev`) at `/opt/tauceti-shared-tree`, never the whole pool. Native cleanup
-releases the lease only once the unit, and so every process that could hold a mount, has
-stopped. Collection keeps every leased entry and the newest two. It retires the rest by
+(`ro,nosuid,nodev`) at `/opt/tauceti-shared-tree`, never the whole pool. A guest can wait
+for its job well after it is staged, and an entry published in between would go unused:
+every job would restore all of main's changes since the older entry into its own upper
+layer. So the job-start hook asks the unit's supervisor for the newest entry, through the
+control link's `events.jsonl`, and waits up to 30 seconds for its answer in
+`shared-tree-lease-<request>.json`, before any step reads the tree. If a newer entry exists,
+a child of the supervisor leases it under the collection lock and, unless 20 seconds have
+passed since the request, binds it read-only over the first, from a child that joins the guest's user namespace, clones the entry where the host's files are
+still visible and attaches the clone in the guest's mount namespace. `native.json` then
+records the new entry, and the first as `shared_tree_at_start`. The first entry stays
+leased, since its bind remains beneath the new one. A guest command,
+`tauceti_native_inside.py shared-tree-refresh`, asks the same question later in a job; at
+most four requests per unit are answered. Native cleanup releases every lease the guest
+holds only once the unit, and so every process that could hold a mount, has stopped. Collection keeps every leased entry and the newest two. It retires the rest by
 renaming them out of `entries/` under the lock, and removes them in a background unit.
 The guest's disk scan excludes the bind.
 

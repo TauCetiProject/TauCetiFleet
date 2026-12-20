@@ -2,7 +2,9 @@
 
 import json
 import os
+import pwd
 import re
+import shutil
 import signal
 import socket
 import sys
@@ -21,6 +23,7 @@ from . import (
     drive_io,
     focus,
     github,
+    goal,
     lean_pressure,
     native_runner,
     targets,
@@ -74,12 +77,18 @@ def units():
     return path
 
 
-def install_service(*, restart=True):
-    args = " ".join(unit_argument(a) for a in [Path.home() / ".local/bin/tauceti-fleet", "host-daemon"])
+def controller_environment():
+    """The whole environment the controller unit is given."""
     environment = dict(PATH=os.environ.get("PATH", "/usr/bin:/bin"))
     for name in ("TAUCETI_FLEET_CONFIG", "TAUCETI_FLEET_STATE", "TAUCETI_FLEET_DATA"):
         if name in os.environ:
             environment[name] = os.environ[name]
+    return environment
+
+
+def install_service(*, restart=True):
+    args = " ".join(unit_argument(a) for a in [Path.home() / ".local/bin/tauceti-fleet", "host-daemon"])
+    environment = controller_environment()
     text = "[Unit]\nDescription=TauCeti fleet host controller\n\n[Service]\nType=simple\n"
     text += "ExecStart=" + args + "\n"
     text += "".join("Environment=" + unit_argument(k + "=" + v) + "\n" for k, v in environment.items())
@@ -564,9 +573,11 @@ def worker_fields(config):
     )
     if config.get("self_tested"):
         fields["self_tested"] = True
-    for key in ("author_model", "author_effort", "github_state_url", "github_state_token_file", "roadmap_targets", "sandbox", "pace"):
+    for key in ("author_model", "author_effort", "github_state_url", "github_state_token_file", "roadmap_targets", "goal", "sandbox", "pace"):
         if config.get(key):
             fields[key] = config[key]
+    if config.get("goal") and config.get("goal_only"):
+        fields["goal_only"] = True
     if config.get("worker_env"):
         fields["env"] = dict(sorted(config["worker_env"].items()))
     return fields
@@ -610,7 +621,7 @@ def worker_config(config):
         config = dict(config)
         for field in ("self_tested", "forgejo_workers", "maintenance_workers", "both_forge_workers",
                       "github_first_workers", "review_first_workers", "forgejo_first_workers", "worker_env",
-                      "roadmap_targets"):
+                      "roadmap_targets", "goal", "goal_only"):
             if field in current:
                 config[field] = current[field]
         return _worker_config(config)
@@ -653,6 +664,8 @@ MAINTENANCE_STAGES = ("rebase", "bump", "lint-repair", "progress", "fix-ci", "fi
 def _worker_config(config):
     if config.get("roadmap_targets"):
         targets.require_support()
+    if config.get("goal"):
+        goal.support()
     # Existing worker definitions and the operator's manager are never rewritten.
     fields = worker_fields(config)
     import tomllib
@@ -879,6 +892,23 @@ def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None,
     return dict(ci_enabled=value["ci_enabled"], workers_enabled=value["workers_enabled"],
                 ci_kinds=capacity.kinds(value), ci_max_jobs=capacity.jobs(value),
                 ci_memory_budget_gib=capacity.memory_budget_gib(value))
+
+
+def set_nightly_yield(setting):
+    """Show, or switch live, whether PR slots yield to this host's nightly slot.
+
+    Only future guests are affected: a running build finishes, and no admission,
+    guest or slot count changes. `setting` is "on", "off" or None (show).
+    """
+    if setting is not None:
+        if setting not in ("on", "off"):
+            raise FleetError("Choose --on or --off")
+        update_host(validate=capacity.validate_nightly_yield, **{capacity.NIGHTLY_YIELD: setting == "on"})
+        event("ci_nightly_yield_setting", value=setting)
+    config = host_config()
+    return dict(ci_pr_yields_to_nightly=capacity.nightly_yield(config),
+                nightly_slots=capacity.nightly_slots(config),
+                nightly_busy=nightly_busy(config))
 
 
 def reserve_staging(maximum, memory_gib=None):
@@ -1141,6 +1171,8 @@ def set_worker_policy(payload):
     growing = maximum is not None and maximum > current["max_workers"]
     if current.get("roadmap_targets") and (spec_changes or growing):
         targets.require_support()  # Admission-only decreases need no definition change.
+    if current.get("goal") and (spec_changes or growing):
+        goal.support()
     changes = {}
     if local is not None:
         changes["self_tested"] = local
@@ -1470,6 +1502,98 @@ class Scaler:
         )
 
 
+# Free space the controller keeps on every filesystem its workers write. On 6 Dec 2026 mimir's
+# root reached 0 bytes: publications failed part way through a write and their workers sat out
+# retry waits for hours. The host configuration key worker_disk_floor_gib overrides it; 0 turns
+# the check off.
+WORKER_DISK_FLOOR_GIB = 20
+def worker_disk_floor(config):
+    value = config.get("worker_disk_floor_gib", WORKER_DISK_FLOOR_GIB)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return WORKER_DISK_FLOOR_GIB
+    return value
+
+
+def worker_store_paths(config):
+    """Where this host's workers keep data. Each line follows the worker's own rule for that store,
+    read from the environment its manager builds: the host's worker_env laid over the controller's,
+    where a name set to the empty string selects the default."""
+    env = {**os.environ, **(config.get("worker_env") or {})}
+    # The worker anchors its defaults, and a leading ~/, at the login home, whatever HOME says.
+    login = Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+    def placed(name, default):
+        value = env.get(name)
+        if not value:
+            return default
+        return login / value[2:] if value.startswith("~/") else Path(value)
+
+    # The worker takes an explicit root first and looks no further (paths.py: legacy_data_root).
+    root = placed("TAUCETI_LEGACY_DATA_ROOT", None)
+    if root is None:
+        xdg = Path(env.get("XDG_DATA_HOME") or "").expanduser()
+        if xdg.is_absolute():
+            user = xdg / "tauceti"
+        elif sys.platform == "darwin":
+            user = login / "Library/Application Support/tauceti/data"
+        else:
+            user = login / ".local/share/tauceti"
+        fleet = data_dir() / "worker-data/root"
+        # A worker that already has state under its user data root keeps it there until Fleet's root has some.
+        root = user if (user / "state").is_dir() and not (fleet / "state").exists() else fleet
+    shared = placed("TAUCETI_GITHUB_SHARED_DIR",
+                    Path(env.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "tauceti/github-shared")
+    # Worker's migration moves each part of a root (state, checkouts, logs, ...) on its own, leaving a
+    # link at the old name, so a part can sit on another filesystem than its root.
+    try:
+        parts = sorted(part for part in root.iterdir() if part.is_dir())
+    except OSError:
+        parts = []
+    return [
+        root,
+        *parts,
+        placed("TAUCETI_BUILD_CACHE_ROOT", login / ".cache/tauceti/builds"),
+        placed("TAUCETI_SHARED_MATHLIB_ROOT", login / ".cache/tauceti/mathlib-builds"),
+        placed("TAUCETI_SHARED_REPOSITORIES_DIR", shared / "repositories"),
+        shared,
+    ]
+
+
+def worker_disk_shortfall(config):
+    """Why new worker rounds wait for disk space, or None: the fullest filesystem under the floor
+    among the home directory, Fleet's state and data, and the workers' stores."""
+    floor = worker_disk_floor(config)
+    if not floor:
+        return None
+    try:
+        stores = worker_store_paths(config)
+    except (OSError, RuntimeError) as exc:
+        # An XDG_DATA_HOME naming an unknown account's ~, or an unreadable candidate root: the workers
+        # cannot place their data either. Only worker admission waits; the controller and CI carry on.
+        return f"cannot tell where the workers keep their data: {exc}"
+    free = {}
+    for path in (Path.home(), state_dir(), data_dir(), *stores):
+        # A store nothing has created yet will be written on its nearest existing ancestor's filesystem,
+        # and a link to one is created at the link's target.
+        target = Path(os.path.realpath(path))
+        for present in (target, *target.parents):
+            try:
+                device = present.stat().st_dev
+                if device not in free:
+                    free[device] = (shutil.disk_usage(present).free, path)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                pass
+            break
+    if not free:
+        return None
+    least, path = min(free.values(), key=lambda item: item[0])
+    if least >= floor * GIB:
+        return None
+    return f"{least / GIB:.1f} GiB free at {path}, under the {floor:g} GiB worker disk floor"
+
+
 # How long the controller keeps AI workers admitted while the CI runner list is unavailable.
 # On 3 Dec 2026 the CI broker returned HTTP 503 in three bursts of one to two minutes, and every
 # pass that failed to fetch the list paused all AI workers on tauchonki and chungus5. The host
@@ -1554,6 +1678,35 @@ class InventoryGrace:
                     grace_until=self.deadline(config), held_workers=self.held)
 
 
+# A nightly job that has run longer than this no longer holds other slots back: a
+# stuck or forgotten guest must not take a host's PR capacity indefinitely. The build
+# step takes 4.5 to 5 hours on tauchonki (Dec 2026); each re-run is a new job.
+NIGHTLY_YIELD_MAX_SECONDS = 8 * 3600
+
+
+def nightly_busy(config):
+    """Whether a protected nightly slot's guest is running its job, for the yield option.
+
+    Anything uncertain counts as not busy, so the other slots behave as without the
+    option: no nightly slot, an unreadable or foreign slot state, no known job start,
+    a guest systemd does not confirm active, or a job older than NIGHTLY_YIELD_MAX_SECONDS.
+    """
+    for index in capacity.nightly_slots(config):
+        try:
+            value = read(vm.slot_file({"ci_slot": index}, "vm.json"), {})
+            if not isinstance(value, dict) or value.get("ci_kinds") != ["nightly"] or value.get("busy") is not True:
+                continue
+            since = value.get("job_started_at", value.get("busy_observed_at"))
+            if (value.get("phase") == "cleanup" or not isinstance(since, (int, float))
+                    or time.time() - since > NIGHTLY_YIELD_MAX_SECONDS
+                    or ci_service_state(value["unit"])[0] is not True):
+                continue
+        except (FleetError, OSError, ValueError, KeyError, TypeError):
+            continue
+        return True
+    return False
+
+
 class CISlot:
     """Independent guest lifecycle; all slots share the machine's admission limit."""
 
@@ -1572,11 +1725,16 @@ class CISlot:
         self.buffer = b""
 
     def step(self, config, *, inventory, refresh, cooling, admitted=None, reservations=None, recovery=None, priority=False,
-             priority_only=False):
+             priority_only=False, nightly=False):
         config = dict(capacity.for_slot(config, self.index),
                       # An unused slot still recreates a retired identity a queued job targets.
                       ci_enabled=config["ci_enabled"] and (recovery is not None or not capacity.unused(config, self.index))
                       and (self.index < capacity.jobs(config) if admitted is None else admitted))
+        # `nightly`: the host's nightly slot is running its job (nightly_busy). With the
+        # yield option on, a shared slot starts no new guest until it ends; nothing
+        # running or registered is touched. A recovery recreates an identity a queued
+        # job already targets, so it never yields.
+        held = nightly and recovery is None and capacity.yields_to_nightly(config)
         cooling = cooling or read(vm.slot_file(config, "ci-slot-backoff.json"), {}).get("until", 0) > time.time()
         path = vm.slot_file(config, "vm.json")
         value = read(path, {})
@@ -1653,7 +1811,7 @@ class CISlot:
                       retirement_to_online_seconds=max(0, value["online_observed_at"] - retired["at"]) if retired else None,
                       observation_interval_seconds=30)
             if value and own.get("busy") and not value.get("busy"):
-                value["busy"] = True
+                value.update(busy=True, busy_observed_at=time.time())
                 atomic(path, value)
             if (value and value.get("phase") != "cleanup" and not value.get("busy")
                     and (not config["ci_enabled"] or cooling or value.get("withdrawing_at")
@@ -1687,7 +1845,7 @@ class CISlot:
                     value = {}
                     self.close()
                     self.next_vm = time.time() + 5
-        if config["ci_enabled"] and not cooling and not value and time.time() >= self.next_vm:
+        if config["ci_enabled"] and not held and not cooling and not value and time.time() >= self.next_vm:
             if not recovery and priority_only and time.time() - self.priority_retired_at >= ci_pool.PRIORITY_RETRY_SECONDS:
                 config = dict(config, ci_priority_only=True)
             value = vm.start(dict(config, ci_recover_instance=recovery["instance"],
@@ -1910,6 +2068,7 @@ def daemon():
                 circuit = read(state_dir() / "ci-backoff.json", {})
                 cooling = circuit.get("until", 0) > time.time()
                 stale = grace.stale
+                nightly = capacity.nightly_yield(config) and nightly_busy(config)
                 values = []
                 slot_errors = {"pool": pool_error} if pool_error else {}
                 if stale:
@@ -1921,7 +2080,8 @@ def daemon():
                         value = slot.step(config, inventory=inventory, refresh=refresh and not stale,
                                           cooling=cooling or stale,
                                           admitted=index in admitted, reservations=reservations, recovery=recovery_slots.get(index), priority=True,
-                                          priority_only=priority_wanted > 0 and ci_pool.priority_slot(config, index))
+                                          priority_only=priority_wanted > 0 and ci_pool.priority_slot(config, index),
+                                          nightly=nightly)
                         if value.get("ci_priority_only") and value.get("instance") not in live_instances:
                             priority_wanted -= 1
                     except (FleetError, OSError, ValueError, KeyError) as exc:
@@ -1935,7 +2095,7 @@ def daemon():
                 # Without a fresh list an idle guest may have taken a job unobserved: count it busy.
                 busy = any(v.get("busy") for v in values) or (stale and bool(values))
                 if config["workers_enabled"]:
-                    listed = config.get("roadmap_targets")
+                    listed = (config.get("roadmap_targets"), config.get("goal"), bool(config.get("goal_only")))
                     if not ids or len(ids) < config["max_workers"] or listed != applied_targets:
                         ids, applied_targets = worker_config(config), listed
                         start_workers()
@@ -1950,6 +2110,9 @@ def daemon():
                 window = schedule.state(config)
                 outside = window.get("reason") if config["workers_enabled"] else None
                 if outside:
+                    maximum = 0
+                disk = worker_disk_shortfall(config) if config["workers_enabled"] else None
+                if disk:
                     maximum = 0
                 memory = worker_memory() if config["workers_enabled"] or any(w.get("alive") for w in worker_statuses()) else None
                 if memory:
@@ -1968,7 +2131,7 @@ def daemon():
                 pressure = memory_pressure(memory, caps, recovering=memory_paused, reserve=reserve) if memory else []
                 memory_paused = bool(pressure)
                 pause_reason = (
-                    "; ".join(pressure) if pressure else ("worker admission lease expired" if lease_expired else outside)
+                    "; ".join(pressure) if pressure else ("worker admission lease expired" if lease_expired else outside or disk)
                 )
                 target, reason = scaler.step(
                     now=time.time(),
@@ -2017,6 +2180,7 @@ def daemon():
                         roadmap_focus=roadmap_focus,
                         roadmap_focus_error=roadmap_focus.get("error"),
                         roadmap_targets=targets.status(config, statuses),
+                        goal=goal.status(config, statuses),
                         scaling_reason=reason,
                         worker_admission=scaler.decision,
                         worker_schedule=window,
@@ -2041,6 +2205,8 @@ def daemon():
                         ci_staging_slots=capacity.reservation(config)[0],
                         ci_staging_memory_gib=config.get("ci_staging_memory_gib"),
                         ci_staging_reservation_error=capacity.reservation(config)[1],
+                        ci_pr_yields_to_nightly=capacity.nightly_yield(config),
+                        ci_pr_yielding_to_nightly=bool(nightly),
                         ci_errors=slot_errors,
                         ci_inventory_grace=grace.status(config),
                     ),
@@ -2097,6 +2263,7 @@ def status_report(config):
         ci_staging_slots=capacity.reservation(config)[0],
         ci_staging_memory_gib=config.get("ci_staging_memory_gib"),
         ci_staging_reservation_error=capacity.reservation(config)[1],
+        ci_pr_yields_to_nightly=capacity.nightly_yield(config),
         ci_enrolled=bool(config.get("ci_broker_url")),
         workers_enabled=config["workers_enabled"],
         max_workers=config["max_workers"],
@@ -2198,6 +2365,8 @@ def rpc(payload):
             event("ci_shared_tree_setting", value=payload.get("setting"), slots=payload.get("slots"))
         config = host_config()
         return dict(ci_tree.status(), enabled=ci_tree.enabled(config), slots=ci_tree.slots(config))
+    if action == "nightly-yield":
+        return set_nightly_yield(payload.get("setting"))
     if action == "configure":
         return configure(payload)
     if action == "enroll":
@@ -2232,6 +2401,8 @@ def rpc(payload):
         return focus.configure(payload)
     if action == "targets":
         return targets.configure(payload, worker_statuses())
+    if action == "goal":
+        return goal.configure(payload, worker_statuses())
     if action == "workers":
         return set_worker_policy(payload)
     if action == "schedule":
