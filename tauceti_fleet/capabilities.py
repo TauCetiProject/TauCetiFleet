@@ -161,7 +161,10 @@ def host_memory_psi(path=None):
         for line in Path(path).read_text().splitlines():
             name, *fields = line.split()
             if name == "full":
-                values = dict(field.split("=", 1) for field in fields)
+                pairs = [field.split("=", 1) for field in fields]
+                values = dict(pairs)
+                if len(values) != len(pairs):
+                    return None
                 psi = {key: float(values[key]) for key in ("avg10", "avg60", "avg300")}
                 if all(0 <= value <= 100 for value in psi.values()):
                     return psi

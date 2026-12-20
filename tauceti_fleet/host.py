@@ -2019,9 +2019,11 @@ class Scaler:
         self.clear_since = None
         # Whether the last step found the headroom under the reserve.
         self.short = False
-        # When memory pressure (PSI) last cut the allowance, and the last reading.
+        # When memory pressure (PSI) last cut the allowance, the last reading, and whether it was
+        # confirmed high (psi_cut).
         self.psi_cut_at = None
         self.psi = None
+        self.pressed = False
         decision = previous.get("worker_admission") or {}
         if not isinstance(decision, dict):
             decision = {}
@@ -2035,6 +2037,9 @@ class Scaler:
             self.limited = decision.get("state") in MEMORY_LIMITED_STATES or (
                 decision.get("state") == "paused" and bool(previous.get("memory_pressure"))
             )
+        # The pacing of pressure cuts outlives the memory limit: a full allowance can be cut again.
+        psi_cut = decision.get("psi_cut_at")
+        self.psi_cut_at = psi_cut if type(psi_cut) in (int, float) else None
         if self.limited:
             self.target = target if type(target) is int and target > 0 else 0
             changed = decision.get("changed_at")
@@ -2047,8 +2052,6 @@ class Scaler:
             self.cut_for = cut if type(cut) is int and cut > 0 else None
             since = decision.get("short_since")
             self.short_since = since if type(since) in (int, float) else None
-            psi_cut = decision.get("psi_cut_at")
-            self.psi_cut_at = psi_cut if type(psi_cut) in (int, float) else None
 
     def _result(self, published, state, reason, next_increase_at=None, next_worker_limit=None):
         # `target` is the memory allowance while memory limits it; `published` what other pauses
@@ -2065,7 +2068,7 @@ class Scaler:
             changed_at=self.changed_at if self.limited else None,
             shortfall_workers=self.cut_for if self.limited else None,
             short_since=self.short_since if self.limited else None,
-            psi_cut_at=self.psi_cut_at if self.limited else None,
+            psi_cut_at=self.psi_cut_at,
             memory_psi=self.psi,
         )
         return published, reason
@@ -2073,30 +2076,40 @@ class Scaler:
     def hold(self, limit):
         """Another cap (the stale runner list's) bound the published allowance below this one.
 
-        While memory is short, cuts are from what was actually published, so lifting that cap does
+        While memory is short or under high pressure, cuts are from what was actually published, so lifting that cap does
         not release workers the shortfall should have cut.
         """
-        if self.limited and self.short and limit < self.target:
+        if self.limited and (self.short or self.pressed) and limit < self.target:
             self.target = limit
             self.decision["memory_target"] = limit
 
-    def psi_cut(self, now, base):
-        """`base` less the cut high memory pressure calls for now, if one is due (see PSI_CUT)."""
-        psi = self.psi
-        if psi_level(psi) != "high" or psi["avg10"] < PSI_CUT or base <= 0:
+    def psi_cut(self, now, base, held=None):
+        """`base` less the cut high memory pressure calls for now, if one is due (see PSI_CUT).
+
+        `held` is what another cap (the stale runner list's) lets be published: the cut is from it.
+        It paces growth (step) but not the shortfall's cuts, which keep their own interval.
+        """
+        if not self.pressed:
             return base
-        if self.psi_cut_at is not None and now < self.psi_cut_at + RAMP_INTERVAL:
+        if held is not None:
+            base = min(base, held)
+        if base <= 0 or (self.psi_cut_at is not None and now < self.psi_cut_at + RAMP_INTERVAL):
             return base
-        share = min(PSI_CUT_SHARE_MAX, psi["avg60"] / PSI_CUT_DIVISOR)
-        self.psi_cut_at = self.changed_at = now
-        return max(0, base - max(1, -int(-base * share // 1)))
+        # Rounded to a millionth first, so 17.6% of 25 cuts 5, not a float's 5.000000001 rounded up to 6.
+        share = min(PSI_CUT_SHARE_MAX, self.psi["avg60"] / PSI_CUT_DIVISOR)
+        self.psi_cut_at = now
+        return max(0, base - max(1, -int(-round(base * share, 6) // 1)))
 
     def step(self, *, now, enabled, ci_busy, available, reserve, idle, maximum, pause_reason=None, memory_pause=False,
-             footprint=WORKER_FOOTPRINT, psi=None):
+             footprint=WORKER_FOOTPRINT, psi=None, held=None):
         footprint = max(1, int(footprint))
         self.short = False
         self.psi = dict(psi) if psi else None
         level = psi_level(self.psi)
+        # High but no longer high now (avg10 under PSI_CUT): the last cut is working; treat as hold.
+        self.pressed = level == "high" and self.psi["avg10"] >= PSI_CUT
+        if level == "high" and not self.pressed:
+            level = "hold"
         if not enabled:
             if memory_pause:
                 self.limited = True
@@ -2107,6 +2120,9 @@ class Scaler:
             return self._result(0, "paused", pause_reason or "workers disabled or host draining")
         increment = max(1, -(-maximum // RAMP_STEPS))
         paced = self.changed_at is not None and now < self.changed_at + RAMP_INTERVAL
+        # Growth also waits an interval after a pressure cut.
+        last_change = max((t for t in (self.changed_at, self.psi_cut_at) if t is not None), default=None)
+        paced = paced or (self.psi_cut_at is not None and now < self.psi_cut_at + RAMP_INTERVAL)
         detail = (f"{available / GIB:.1f} GiB available against a {reserve / GIB:.1f} GiB reserve"
                   f" at {footprint / GIB:.1f} GiB per worker")
         if level:
@@ -2135,7 +2151,7 @@ class Scaler:
             else:
                 self.target = base
             if maximum:
-                self.target = self.psi_cut(now, self.target)
+                self.target = self.psi_cut(now, self.target, held)
             self.limited = True
             published = min(self.target, maximum)
             if not published:
@@ -2158,7 +2174,7 @@ class Scaler:
             return self._result(0, "paused", pause_reason or "configured worker ceiling is zero")
         if level == "high" and maximum:
             base = min(self.target, maximum) if self.limited else maximum
-            target = self.psi_cut(now, base)
+            target = self.psi_cut(now, base, held)
             if self.limited or target < base:
                 self.limited = True
                 self.target = target
@@ -2174,23 +2190,22 @@ class Scaler:
         if self.limited:
             base = min(self.target, maximum)
             room = int((available - reserve) // footprint)
-            if level in ("high", "hold"):
-                # Under pressure the allowance grows only to one step (PSI_CUT).
-                room = min(room, increment - base)
-            step = min(increment, room, maximum - base)
+            # Under pressure the allowance grows only to one step (PSI_CUT).
+            cap = increment if level in ("high", "hold") else maximum
+            step = min(increment, room, cap - base, maximum - base)
             if step > 0 and not paced:
                 self.target = base + step
-                self.changed_at = now
+                self.changed_at = last_change = now
                 self.cut_for = None
             else:
                 self.target = base
             if self.target < maximum:
-                room = min(increment, room)
+                room = min(increment, room, cap - self.target)
                 lead = "host memory headroom recovering" if room > 0 else "host memory headroom near reserve"
                 return self._result(
                     self.target, "reduced" if self.target else "paused",
                     f"{lead}: {detail}; {self.target} of {maximum} workers allowed",
-                    (self.changed_at + RAMP_INTERVAL if self.changed_at is not None else now) if room > 0 else None,
+                    (last_change + RAMP_INTERVAL if last_change is not None else now) if room > 0 else None,
                     min(maximum, self.target + room) if room > 0 else None,
                 )
         self.limited = False
@@ -2967,6 +2982,8 @@ def daemon():
                     memory_pause=bool(hard),
                     footprint=worker_footprint(memory, statuses, now=time.time()),
                     psi=psi,
+                    # A pressure cut is from what a stale runner list lets be published.
+                    held=grace.limit(maximum),
                 )
                 # Capped after the scaler, so a memory recovery it is part way through keeps its pace;
                 # a shortfall's cuts are from the held count (Scaler.hold).

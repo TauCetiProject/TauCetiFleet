@@ -320,14 +320,80 @@ class PressureCut(unittest.TestCase):
         self.assertEqual(step(scaler, 100, 40, psi=psi(20)), 30)
         # avg60 still high but avg10 has fallen under 10%: the last cut is working, so hold.
         self.assertEqual(step(scaler, 130, 40, psi=psi(15, avg10=6)), 30)
-        self.assertTrue(scaler.decision["reason"].startswith("host memory pressure high"))
+        self.assertTrue(scaler.decision["reason"].startswith("host memory pressure holding admission"))
         self.assertIsNone(scaler.decision["next_increase_at"])
+
+    def test_easing_pressure_after_a_hard_pause_allows_one_step(self):
+        scaler = at_ceiling()
+        scaler.step(now=100, enabled=False, ci_busy=True, available=40 * GIB, reserve=BUSY_RESERVE, idle=0,
+                    maximum=60, pause_reason="worker working set near hard memory limit", memory_pause=True)
+        self.assertEqual(step(scaler, 130, 40, psi=psi(12, avg10=5)), 10)
+        self.assertEqual(scaler.decision["next_worker_limit"], None)
+        self.assertEqual(step(scaler, 160, 40, psi=psi(12, avg10=5)), 10)
+        # Confirmed high again: cut from there.
+        self.assertEqual(step(scaler, 165, 40, psi=psi(12)), 7)
+
+    def test_growth_to_one_step_does_not_forecast_past_it(self):
+        scaler = at_ceiling()
+        for now in range(100, 400, 30):
+            step(scaler, now, 0)
+        self.assertEqual(step(scaler, 400, 40, psi=psi(7)), 10)
+        self.assertIsNone(scaler.decision["next_worker_limit"])
+        scaler = at_ceiling()
+        for now in range(100, 400, 30):
+            step(scaler, now, 0)
+        # Without pressure the forecast is the next step.
+        self.assertEqual(step(scaler, 400, 40, psi=psi(1)), 10)
+        self.assertEqual(scaler.decision["next_worker_limit"], 20)
+
+    def test_a_pressure_cut_does_not_delay_a_shortfall_cut(self):
+        scaler = at_ceiling()
+        self.assertEqual(step(scaler, 100, 40, psi=psi(10)), 45)
+        self.assertEqual(step(scaler, 105, 19.0, psi=psi(5)), 44)
+        self.assertEqual(step(scaler, 130, 19.0, psi=psi(10)), 33)
+        # The shortfall's next cut is due 30 s after its own, at 135, with or without a reading.
+        self.assertEqual(step(scaler, 135, 19.0), 32)
+
+    def test_a_cut_is_from_what_a_stale_runner_list_holds(self):
+        scaler = at_ceiling()
+        self.assertEqual(step(scaler, 100, 0.0), 50)
+        published = step(scaler, 130, 40.0, psi=psi(1))
+        self.assertEqual(published, 60)
+        scaler.hold(20)
+        # The list still holds 20: 20% PSI halves the 20 published, not the 60 behind it.
+        self.assertEqual(step(scaler, 135, 40.0, psi=psi(20), held=20), 10)
+        scaler.hold(10)
+        # The list recovers under moderate pressure: no jump back above the cut.
+        self.assertEqual(step(scaler, 140, 40.0, psi=psi(6)), 10)
+
+    def test_the_rounding_of_a_cut(self):
+        scaler = host.Scaler()
+        # 17.6% is a share of 0.44: 11 of 25, which a float makes 11.000000000000002.
+        self.assertEqual(step(scaler, 0, 40, maximum=25, psi=psi(17.6)), 14)
 
     def test_pressure_hovering_at_the_threshold_cuts_once_an_interval(self):
         scaler = at_ceiling()
         limits = [step(scaler, 100 + t, 40, psi=psi(10.5 if t % 10 else 9.5)) for t in range(0, 120, 5)]
         changes = [t for t, (a, b) in zip(range(105, 220, 5), zip(limits, limits[1:])) if a != b]
         self.assertTrue(all(b - a >= host.RAMP_INTERVAL for a, b in zip(changes, changes[1:])), changes)
+
+    def test_a_restart_keeps_the_pacing_of_a_cut_back_at_the_ceiling(self):
+        scaler = at_ceiling()
+        self.assertEqual(step(scaler, 100, 40, psi=psi(20)), 30)
+        # A lowered ceiling reached under moderate pressure ends the memory limit.
+        self.assertEqual(step(scaler, 105, 40, maximum=30, psi=psi(6)), 30)
+        self.assertFalse(scaler.decision["memory_limited"])
+        restarted = host.Scaler(dict(worker_admission=scaler.decision, active_worker_limit=30, memory_pressure=[]))
+        self.assertEqual(step(restarted, 110, 40, maximum=30, psi=psi(20)), 30)
+        self.assertEqual(step(restarted, 130, 40, maximum=30, psi=psi(20)), 15)
+
+    def test_a_lost_reading_after_a_cut_is_the_memavailable_rule(self):
+        scaler = at_ceiling()
+        self.assertEqual(step(scaler, 100, 40, psi=psi(20)), 30)
+        # The reading goes: growth resumes on the MemAvailable rule, after the cut's interval.
+        self.assertEqual(step(scaler, 110, 40), 30)
+        self.assertEqual(step(scaler, 130, 40), 40)
+        self.assertEqual(step(scaler, 160, 40), 50)
 
     def test_a_restart_keeps_the_pacing_of_the_last_cut(self):
         scaler = at_ceiling()
@@ -413,7 +479,7 @@ class UnreadablePressure(unittest.TestCase):
             path.write_text("some avg10=7.43 avg60=8.32 avg300=12.97 total=21909273624\n"
                             "full avg10=7.12 avg60=8.01 avg300=12.95 total=21259584124\n")
             self.assertEqual(capabilities.host_memory_psi(path), dict(avg10=7.12, avg60=8.01, avg300=12.95))
-            for broken in ("", "some avg10=1 avg60=1 avg300=1 total=1\n", "full avg10=x avg60=1 avg300=1\n",
+            for broken in ("", "full avg10=20 avg60=1 avg60=20 avg300=20 total=1\n", "some avg10=1 avg60=1 avg300=1 total=1\n", "full avg10=x avg60=1 avg300=1\n",
                            "full avg10=1 avg300=1\n", "full avg10=nan avg60=1 avg300=1\n", "full avg10=120 avg60=1 avg300=1\n"):
                 path.write_text(broken)
                 self.assertIsNone(capabilities.host_memory_psi(path), broken)
