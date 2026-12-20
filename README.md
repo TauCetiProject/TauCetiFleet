@@ -853,6 +853,28 @@ schedule, disk or drain pause keeps while it lasts and a restarted controller re
 stale CI runner list holds admission below the memory allowance during a shortfall, cuts are
 from the held count.
 
+Host memory pressure acts on the same allowance, with the available-memory reserve above as its
+floor. The controller reads the "full" line of `/proc/pressure/memory` (the share of time every
+non-idle task stalled on memory) each pass. When its 60-second average is at or above 10% and
+the 10-second average is too, the allowance is cut at once by avg60 / 40 of itself, rounded up
+(a quarter at 10%, at most half from 20%), and again every 30 seconds while both stay there;
+no pressure cut comes within 30 seconds of the last one, and a restarted controller resumes
+that pacing. A pressure cut delays growth, not the shortfall's own cuts. While a stale CI runner
+list holds admission, the cut is taken from the held count. When avg60 is still at or above 10%
+but avg10 has dropped below it, the earlier cuts are working, and the hold below applies. Between 3 and 10% the allowance holds: available memory can still cut it but not grow
+it, except that an allowance below a sixth of the maximum may grow back to that sixth, so a
+host whose CI alone keeps pressure in that band does not sit at 0 workers. With both averages
+below 3% available memory alone decides, as above. A full allowance is left alone below 10%.
+Without a reading (no PSI support, an unreadable or malformed file) the rule above applies
+unchanged. The reason names the pressure, for example `host memory pressure high: 40.0 GiB
+available against a 20.0 GiB reserve at 2.0 GiB per worker, memory pressure 20.0% (PSI full
+avg60); 30 of 60 workers allowed`, and the decision records the reading as `memory_psi`. The
+levels come from 20 Dec 2026: avg60 sat at 3 to 9% on tauchonki and chungus4 in normal
+running and at 15 to 34% on chungus5 with all 35 workers admitted on more than 20 GiB
+available; at 22 to 27% on chungus4 the shortfall cut alone took 2 minutes to go from 28 to
+19 of 50 workers. Admission gates new sessions, not running ones, so pressure falls as those
+finish; the 10-second confirmation stops repeated cuts once it does.
+
 Ad hoc scheduling, capacity experiments and their reports belong to external
 operator scripts. The dated script under `experiments/` records the October 2026
 capacity investigation and is excluded from installed releases.

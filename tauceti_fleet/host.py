@@ -35,7 +35,8 @@ from . import (
     vm,
     worker_view,
 )
-from .capabilities import GIB, clean_file_bytes, doctor, memory_pressure, resources, task_observation, worker_memory
+from .capabilities import (GIB, clean_file_bytes, doctor, host_memory_psi, memory_pressure, resources, task_observation,
+                           worker_memory)
 from .process import executable, run
 from .report import budget_environment, budget_path, snapshot
 from .store import (
@@ -1956,6 +1957,40 @@ WORKER_FOOTPRINT = 2 * GIB
 WORKER_FOOTPRINT_MAX = 6 * GIB
 # Fewer rounds than this under way make the per-round average too noisy to use.
 FOOTPRINT_MIN_ROUNDS = 4
+# Host memory pressure (/proc/pressure/memory "full": the share of wall time every non-idle task
+# stalled on memory) acts on the allowance next to MemAvailable, which stays the floor. Workers
+# hold most of their memory in rounds already under way, so a cut relieves pressure only as those
+# sessions finish; avg60 is the trigger, avg10 tells whether the pressure is still there now.
+# - avg60 at or above PSI_CUT, with avg10 too: cut the allowance at once by avg60 / PSI_CUT_DIVISOR
+#   of itself (a quarter at 10%, at most half from 20%), again each RAMP_INTERVAL while both stay
+#   there. chungus4, 20 Dec 2026: at 22 to 27% the shortfall-only cut went from 28 to 19 of 50 in
+#   2 min; this goes from 28 to 14 at once and to 3 within a minute.
+# - Below PSI_CUT down to PSI_GROW: hold, whatever MemAvailable allows, except that an allowance
+#   below one growth step (ceil(maximum / RAMP_STEPS)) may grow back to it, so a host whose CI
+#   alone keeps PSI in the band is not left at 0 workers.
+# - avg60 and avg10 both under PSI_GROW: MemAvailable decides, as without PSI.
+# Live baselines on 20 Dec 2026 (ref-445, ref-481): avg60 3 to 9% on tauchonki and chungus4 in
+# normal running, 15 to 34% on chungus5 with every worker admitted. The 3 to 10% hold band covers
+# the normal level, so PSI alone moves the allowance only for the pressure that has been costing
+# rounds; a host whose PSI never falls below PSI_GROW keeps what it has instead of growing.
+# An unreadable or unparsable PSI file leaves the MemAvailable rule alone.
+PSI_CUT = 10.0
+PSI_GROW = 3.0
+PSI_CUT_DIVISOR = 40.0
+PSI_CUT_SHARE_MAX = 0.5
+
+
+def psi_level(psi):
+    """The band of a host_memory_psi reading, "high", "hold" or "low"; None without one."""
+    if not psi:
+        return None
+    if psi["avg60"] >= PSI_CUT:
+        return "high"
+    if psi["avg60"] < PSI_GROW and psi["avg10"] < PSI_GROW:
+        return "low"
+    return "hold"
+
+
 # Decision states that mean the allowance is limited by memory. "ramping" is the name a controller
 # before proportional admission gave its recovery, read from its status on a live handover.
 MEMORY_LIMITED_STATES = ("reduced", "ramping")
@@ -2014,6 +2049,11 @@ class Scaler:
         self.clear_since = None
         # Whether the last step found the headroom under the reserve.
         self.short = False
+        # When memory pressure (PSI) last cut the allowance, the last reading, and whether it was
+        # confirmed high (psi_cut).
+        self.psi_cut_at = None
+        self.psi = None
+        self.pressed = False
         decision = previous.get("worker_admission") or {}
         if not isinstance(decision, dict):
             decision = {}
@@ -2027,6 +2067,9 @@ class Scaler:
             self.limited = decision.get("state") in MEMORY_LIMITED_STATES or (
                 decision.get("state") == "paused" and bool(previous.get("memory_pressure"))
             )
+        # The pacing of pressure cuts outlives the memory limit: a full allowance can be cut again.
+        psi_cut = decision.get("psi_cut_at")
+        self.psi_cut_at = psi_cut if type(psi_cut) in (int, float) else None
         if self.limited:
             self.target = target if type(target) is int and target > 0 else 0
             changed = decision.get("changed_at")
@@ -2055,23 +2098,48 @@ class Scaler:
             changed_at=self.changed_at if self.limited else None,
             shortfall_workers=self.cut_for if self.limited else None,
             short_since=self.short_since if self.limited else None,
+            psi_cut_at=self.psi_cut_at,
+            memory_psi=self.psi,
         )
         return published, reason
 
     def hold(self, limit):
         """Another cap (the stale runner list's) bound the published allowance below this one.
 
-        While memory is short, cuts are from what was actually published, so lifting that cap does
+        While memory is short or under high pressure, cuts are from what was actually published, so lifting that cap does
         not release workers the shortfall should have cut.
         """
-        if self.limited and self.short and limit < self.target:
+        if self.limited and (self.short or self.pressed) and limit < self.target:
             self.target = limit
             self.decision["memory_target"] = limit
 
+    def psi_cut(self, now, base, held=None):
+        """`base` less the cut high memory pressure calls for now, if one is due (see PSI_CUT).
+
+        `held` is what another cap (the stale runner list's) lets be published: the cut is from it.
+        It paces growth (step) but not the shortfall's cuts, which keep their own interval.
+        """
+        if not self.pressed:
+            return base
+        if held is not None:
+            base = min(base, held)
+        if base <= 0 or (self.psi_cut_at is not None and now < self.psi_cut_at + RAMP_INTERVAL):
+            return base
+        # Rounded to a millionth first, so 17.6% of 25 cuts 5, not a float's 5.000000001 rounded up to 6.
+        share = min(PSI_CUT_SHARE_MAX, self.psi["avg60"] / PSI_CUT_DIVISOR)
+        self.psi_cut_at = now
+        return max(0, base - max(1, -int(-round(base * share, 6) // 1)))
+
     def step(self, *, now, enabled, ci_busy, available, reserve, idle, maximum, workers=(), pause_reason=None,
-             memory_pause=False, footprint=WORKER_FOOTPRINT):
+             memory_pause=False, footprint=WORKER_FOOTPRINT, psi=None, held=None):
         footprint = max(1, int(footprint))
         self.short = False
+        self.psi = dict(psi) if psi else None
+        level = psi_level(self.psi)
+        # High but no longer high now (avg10 under PSI_CUT): the last cut is working; treat as hold.
+        self.pressed = level == "high" and self.psi["avg10"] >= PSI_CUT
+        if level == "high" and not self.pressed:
+            level = "hold"
         if not enabled:
             if memory_pause:
                 self.limited = True
@@ -2082,8 +2150,13 @@ class Scaler:
             return self._result(0, "paused", pause_reason or "workers disabled or host draining")
         increment = max(1, -(-maximum // RAMP_STEPS))
         paced = self.changed_at is not None and now < self.changed_at + RAMP_INTERVAL
+        # Growth also waits an interval after a pressure cut.
+        last_change = max((t for t in (self.changed_at, self.psi_cut_at) if t is not None), default=None)
+        paced = paced or (self.psi_cut_at is not None and now < self.psi_cut_at + RAMP_INTERVAL)
         detail = (f"{available / GIB:.1f} GiB available against a {reserve / GIB:.1f} GiB reserve"
                   f" at {footprint / GIB:.1f} GiB per worker")
+        if level:
+            detail += f", memory pressure {self.psi['avg60']:.1f}% (PSI full avg60)"
         if available < reserve:
             self.short = True
             self.clear_since = None
@@ -2107,6 +2180,8 @@ class Scaler:
                 self.changed_at = now
             else:
                 self.target = base
+            if maximum:
+                self.target = self.psi_cut(now, self.target, held)
             self.limited = True
             published = min(self.target, maximum)
             if not published:
@@ -2127,23 +2202,40 @@ class Scaler:
         if self.limited and not maximum:
             # Another policy closed admission; keep the pending memory recovery as it stands.
             return self._result(0, "paused", pause_reason or "configured worker ceiling is zero")
+        if level == "high" and maximum:
+            base = min(self.target, maximum) if self.limited else maximum
+            target = self.psi_cut(now, base, held)
+            if self.limited or target < base:
+                self.limited = True
+                self.target = target
+                return self._result(target, "reduced" if target else "paused",
+                                    f"host memory pressure high: {detail}; {target} of {maximum} workers allowed")
+        if self.limited and level == "hold" and min(self.target, maximum) >= increment:
+            # Moderate pressure: no growth, except back to one step (below) so it never holds at 0.
+            self.target = min(self.target, maximum)
+            if self.target < maximum:
+                return self._result(self.target, "reduced",
+                                    f"host memory pressure holding admission: {detail};"
+                                    f" {self.target} of {maximum} workers allowed")
         if self.limited:
             base = min(self.target, maximum)
             room = int((available - reserve) // footprint)
-            step = min(increment, room, maximum - base)
+            # Under pressure the allowance grows only to one step (PSI_CUT).
+            cap = increment if level in ("high", "hold") else maximum
+            step = min(increment, room, cap - base, maximum - base)
             if step > 0 and not paced:
                 self.target = base + step
-                self.changed_at = now
+                self.changed_at = last_change = now
                 self.cut_for = None
             else:
                 self.target = base
             if self.target < maximum:
-                room = min(increment, room)
+                room = min(increment, room, cap - self.target)
                 lead = "host memory headroom recovering" if room > 0 else "host memory headroom near reserve"
                 return self._result(
                     self.target, "reduced" if self.target else "paused",
                     f"{lead}: {detail}; {self.target} of {maximum} workers allowed",
-                    (self.changed_at + RAMP_INTERVAL if self.changed_at is not None else now) if room > 0 else None,
+                    (last_change + RAMP_INTERVAL if last_change is not None else now) if room > 0 else None,
                     min(maximum, self.target + room) if room > 0 else None,
                 )
         self.limited = False
@@ -2904,6 +2996,7 @@ def daemon():
                     hard.insert(0, "host memory measurement unavailable")
                     pressure = [*hard, *(item for item in pressure if item not in hard)]
                 memory_paused = bool(hard)
+                psi = host_memory_psi()
                 pause_reason = (
                     "; ".join(hard) if hard else ("worker admission lease expired" if lease_expired else outside or disk)
                 )
@@ -2919,6 +3012,9 @@ def daemon():
                     pause_reason=pause_reason,
                     memory_pause=bool(hard),
                     footprint=worker_footprint(memory, statuses, now=time.time()),
+                    psi=psi,
+                    # A pressure cut is from what a stale runner list lets be published.
+                    held=grace.limit(maximum),
                 )
                 # Capped after the scaler, so a memory recovery it is part way through keeps its pace;
                 # a shortfall's cuts are from the held count (Scaler.hold).

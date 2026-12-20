@@ -289,6 +289,203 @@ class Handover(unittest.TestCase):
         self.assertEqual(step(restarted, 130, 15.0), 54)
 
 
+def psi(avg60, avg10=None, avg300=None):
+    return dict(avg10=float(avg60 if avg10 is None else avg10), avg60=float(avg60),
+                avg300=float(avg60 if avg300 is None else avg300))
+
+
+class PressureCut(unittest.TestCase):
+    """PSI full avg60 at or above 10% cuts the allowance at once, whatever MemAvailable says."""
+
+    def test_high_pressure_cuts_a_share_at_once_and_again_each_interval(self):
+        scaler = at_ceiling()
+        # 40 GiB available, so the floor would admit all 60; 10% PSI cuts a quarter.
+        self.assertEqual(step(scaler, 100, 40, psi=psi(10)), 45)
+        self.assertEqual(scaler.decision["state"], "reduced")
+        self.assertTrue(scaler.decision["reason"].startswith("host memory pressure high: 40.0 GiB available"))
+        self.assertIn("memory pressure 10.0% (PSI full avg60); 45 of 60 workers allowed", scaler.decision["reason"])
+        self.assertEqual(scaler.decision["memory_psi"], psi(10))
+        # Within the interval it holds; after it, still high now, it cuts again.
+        self.assertEqual(step(scaler, 125, 40, psi=psi(12)), 45)
+        self.assertEqual(step(scaler, 130, 40, psi=psi(12)), 31)
+
+    def test_severe_pressure_halves_the_allowance(self):
+        # chungus4, 20 Dec 2026 19:57: PSI full 22 to 27% with 28 of 50 allowed.
+        scaler = host.Scaler()
+        limits = [step(scaler, 30 * n, 40, maximum=50, psi=psi(25, avg10=40)) for n in range(4)]
+        self.assertEqual(limits, [25, 12, 6, 3])
+
+    def test_easing_pressure_stops_the_cuts(self):
+        scaler = at_ceiling()
+        self.assertEqual(step(scaler, 100, 40, psi=psi(20)), 30)
+        # avg60 still high but avg10 has fallen under 10%: the last cut is working, so hold.
+        self.assertEqual(step(scaler, 130, 40, psi=psi(15, avg10=6)), 30)
+        self.assertTrue(scaler.decision["reason"].startswith("host memory pressure holding admission"))
+        self.assertIsNone(scaler.decision["next_increase_at"])
+
+    def test_easing_pressure_after_a_hard_pause_allows_one_step(self):
+        scaler = at_ceiling()
+        scaler.step(now=100, enabled=False, ci_busy=True, available=40 * GIB, reserve=BUSY_RESERVE, idle=0,
+                    maximum=60, pause_reason="worker working set near hard memory limit", memory_pause=True)
+        self.assertEqual(step(scaler, 130, 40, psi=psi(12, avg10=5)), 10)
+        self.assertEqual(scaler.decision["next_worker_limit"], None)
+        self.assertEqual(step(scaler, 160, 40, psi=psi(12, avg10=5)), 10)
+        # Confirmed high again: cut from there.
+        self.assertEqual(step(scaler, 165, 40, psi=psi(12)), 7)
+
+    def test_growth_to_one_step_does_not_forecast_past_it(self):
+        scaler = at_ceiling()
+        for now in range(100, 400, 30):
+            step(scaler, now, 0)
+        self.assertEqual(step(scaler, 400, 40, psi=psi(7)), 10)
+        self.assertIsNone(scaler.decision["next_worker_limit"])
+        scaler = at_ceiling()
+        for now in range(100, 400, 30):
+            step(scaler, now, 0)
+        # Without pressure the forecast is the next step.
+        self.assertEqual(step(scaler, 400, 40, psi=psi(1)), 10)
+        self.assertEqual(scaler.decision["next_worker_limit"], 20)
+
+    def test_a_pressure_cut_does_not_delay_a_shortfall_cut(self):
+        scaler = at_ceiling()
+        self.assertEqual(step(scaler, 100, 40, psi=psi(10)), 45)
+        self.assertEqual(step(scaler, 105, 19.0, psi=psi(5)), 44)
+        self.assertEqual(step(scaler, 130, 19.0, psi=psi(10)), 33)
+        # The shortfall's next cut is due 30 s after its own, at 135, with or without a reading.
+        self.assertEqual(step(scaler, 135, 19.0), 32)
+
+    def test_a_cut_is_from_what_a_stale_runner_list_holds(self):
+        scaler = at_ceiling()
+        self.assertEqual(step(scaler, 100, 0.0), 50)
+        published = step(scaler, 130, 40.0, psi=psi(1))
+        self.assertEqual(published, 60)
+        scaler.hold(20)
+        # The list still holds 20: 20% PSI halves the 20 published, not the 60 behind it.
+        self.assertEqual(step(scaler, 135, 40.0, psi=psi(20), held=20), 10)
+        scaler.hold(10)
+        # The list recovers under moderate pressure: no jump back above the cut.
+        self.assertEqual(step(scaler, 140, 40.0, psi=psi(6)), 10)
+
+    def test_the_rounding_of_a_cut(self):
+        scaler = host.Scaler()
+        # 17.6% is a share of 0.44: 11 of 25, which a float makes 11.000000000000002.
+        self.assertEqual(step(scaler, 0, 40, maximum=25, psi=psi(17.6)), 14)
+
+    def test_pressure_hovering_at_the_threshold_cuts_once_an_interval(self):
+        scaler = at_ceiling()
+        limits = [step(scaler, 100 + t, 40, psi=psi(10.5 if t % 10 else 9.5)) for t in range(0, 120, 5)]
+        changes = [t for t, (a, b) in zip(range(105, 220, 5), zip(limits, limits[1:])) if a != b]
+        self.assertTrue(all(b - a >= host.RAMP_INTERVAL for a, b in zip(changes, changes[1:])), changes)
+
+    def test_a_restart_keeps_the_pacing_of_a_cut_back_at_the_ceiling(self):
+        scaler = at_ceiling()
+        self.assertEqual(step(scaler, 100, 40, psi=psi(20)), 30)
+        # A lowered ceiling reached under moderate pressure ends the memory limit.
+        self.assertEqual(step(scaler, 105, 40, maximum=30, psi=psi(6)), 30)
+        self.assertFalse(scaler.decision["memory_limited"])
+        restarted = host.Scaler(dict(worker_admission=scaler.decision, active_worker_limit=30, memory_pressure=[]))
+        self.assertEqual(step(restarted, 110, 40, maximum=30, psi=psi(20)), 30)
+        self.assertEqual(step(restarted, 130, 40, maximum=30, psi=psi(20)), 15)
+
+    def test_a_lost_reading_after_a_cut_is_the_memavailable_rule(self):
+        scaler = at_ceiling()
+        self.assertEqual(step(scaler, 100, 40, psi=psi(20)), 30)
+        # The reading goes: growth resumes on the MemAvailable rule, after the cut's interval.
+        self.assertEqual(step(scaler, 110, 40), 30)
+        self.assertEqual(step(scaler, 130, 40), 40)
+        self.assertEqual(step(scaler, 160, 40), 50)
+
+    def test_a_restart_keeps_the_pacing_of_the_last_cut(self):
+        scaler = at_ceiling()
+        self.assertEqual(step(scaler, 100, 40, psi=psi(20)), 30)
+        restarted = host.Scaler(dict(worker_admission=scaler.decision, active_worker_limit=30, memory_pressure=[]))
+        self.assertEqual(step(restarted, 110, 40, psi=psi(20)), 30)
+        self.assertEqual(step(restarted, 130, 40, psi=psi(20)), 15)
+
+
+class PressureHold(unittest.TestCase):
+    """Between 3 and 10% the allowance holds; below 3% (avg60 and avg10) MemAvailable decides."""
+
+    def test_moderate_pressure_holds_a_reduced_allowance(self):
+        scaler = at_ceiling()
+        self.assertEqual(step(scaler, 100, 40, psi=psi(20)), 30)
+        for now in range(130, 600, 30):
+            self.assertEqual(step(scaler, now, 40, psi=psi(6)), 30)
+        self.assertTrue(scaler.decision["reason"].startswith("host memory pressure holding admission"))
+        # avg60 under 3% but avg10 not yet: still holding.
+        self.assertEqual(step(scaler, 630, 40, psi=psi(2, avg10=4)), 30)
+        # Both under 3%: growth as without PSI, a sixth of the maximum each interval.
+        self.assertEqual(step(scaler, 660, 40, psi=psi(2)), 40)
+        self.assertTrue(scaler.decision["reason"].startswith("host memory headroom recovering"))
+        self.assertEqual(step(scaler, 690, 40, psi=psi(2)), 50)
+
+    def test_moderate_pressure_leaves_a_full_allowance_alone(self):
+        scaler = at_ceiling()
+        self.assertEqual(step(scaler, 100, 40, psi=psi(9.9)), 60)
+        self.assertEqual(scaler.decision["state"], "at_ceiling")
+
+    def test_moderate_pressure_lets_an_allowance_at_zero_back_to_one_step(self):
+        scaler = at_ceiling()
+        for now in range(100, 400, 30):
+            step(scaler, now, 0)
+        self.assertEqual(scaler.target, 0)
+        # MemAvailable has recovered but PSI sits at 7%: back to one step (10 of 60), no further.
+        limits = [step(scaler, now, 40, psi=psi(7)) for now in range(400, 700, 30)]
+        self.assertEqual(set(limits), {10})
+
+    def test_low_pressure_changes_nothing(self):
+        plain, low = at_ceiling(), at_ceiling()
+        availability = [40, 17, 15, 15, 21, 26, 40, 40, 40, 40]
+        for n, available in enumerate(availability):
+            self.assertEqual(step(plain, 100 + 30 * n, available), step(low, 100 + 30 * n, available, psi=psi(1)))
+
+
+class PressureAndFloor(unittest.TestCase):
+    """MemAvailable under the reserve still cuts, whatever PSI says; high PSI cuts on top."""
+
+    def test_the_floor_cuts_under_low_pressure(self):
+        scaler = at_ceiling()
+        self.assertEqual(step(scaler, 100, 15.0, psi=psi(0)), 57)
+        self.assertTrue(scaler.decision["reason"].startswith("host memory headroom below reserve"))
+        limits = [step(scaler, 100 + t, 15.0, psi=psi(0)) for t in range(0, 900, 5)]
+        self.assertEqual(limits[-1], 0)
+
+    def test_high_pressure_cuts_on_top_of_a_shortfall(self):
+        scaler = at_ceiling()
+        # 5 GiB short is three workers, and 20% PSI halves what is left (57), rounding the cut up.
+        self.assertEqual(step(scaler, 100, 15.0, psi=psi(20)), 28)
+        self.assertTrue(scaler.decision["reason"].startswith("host memory headroom below reserve"))
+        self.assertIn("memory pressure 20.0%", scaler.decision["reason"])
+
+    def test_low_pressure_does_not_lift_the_floor(self):
+        scaler = at_ceiling()
+        self.assertEqual(step(scaler, 100, 21.0, psi=psi(0)), 60)
+        self.assertEqual(step(scaler, 105, 19.0, psi=psi(0)), 59)
+        self.assertEqual(step(scaler, 140, 21.0, psi=psi(0)), 59)
+
+
+class UnreadablePressure(unittest.TestCase):
+    def test_no_reading_is_the_memavailable_rule(self):
+        plain, unread = at_ceiling(), at_ceiling()
+        availability = [40, 17, 15, 15, 21, 26, 40, 0, 40, 40, 40]
+        for n, available in enumerate(availability):
+            now = 100 + 30 * n
+            self.assertEqual(step(plain, now, available), step(unread, now, available, psi=None))
+            self.assertEqual(plain.decision, unread.decision)
+
+    def test_the_reader(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "memory"
+            path.write_text("some avg10=7.43 avg60=8.32 avg300=12.97 total=21909273624\n"
+                            "full avg10=7.12 avg60=8.01 avg300=12.95 total=21259584124\n")
+            self.assertEqual(capabilities.host_memory_psi(path), dict(avg10=7.12, avg60=8.01, avg300=12.95))
+            for broken in ("", "full avg10=20 avg60=1 avg60=20 avg300=20 total=1\n", "some avg10=1 avg60=1 avg300=1 total=1\n", "full avg10=x avg60=1 avg300=1\n",
+                           "full avg10=1 avg300=1\n", "full avg10=nan avg60=1 avg300=1\n", "full avg10=120 avg60=1 avg300=1\n"):
+                path.write_text(broken)
+                self.assertIsNone(capabilities.host_memory_psi(path), broken)
+            self.assertIsNone(capabilities.host_memory_psi(Path(directory) / "missing"))
+
+
 class HeadroomMargin(unittest.TestCase):
     def test_the_controller_paces_recovery_itself(self):
         memory = dict(pinned=0, working_set=0, swap=0, maximum=100 * GIB)
@@ -316,8 +513,9 @@ class DaemonAdmission(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def run_passes(self, passes, caps=None):
-        """One controller pass per (MemAvailable GiB, worker pinned GiB) entry, 5 s apart."""
+    def run_passes(self, passes, caps=None, psi_reader=None):
+        """One controller pass per (MemAvailable GiB, worker pinned GiB[, PSI full avg10, avg60]) entry,
+        5 s apart; without the PSI pair the host's PSI file is unreadable."""
         clock = [1_000_000.0]
         published, handlers = [], {}
         ids = [f"w{n}" for n in range(1, 7)]
@@ -337,6 +535,11 @@ class DaemonAdmission(unittest.TestCase):
         def memory():
             return dict(pinned=current()[1] * GIB, working_set=current()[1] * GIB, swap=0, maximum=100 * GIB)
 
+        def psi():
+            if len(current()) < 4:
+                return None
+            return dict(avg10=float(current()[2]), avg60=float(current()[3]), avg300=float(current()[3]))
+
         with (
             patch.multiple(
                 host,
@@ -349,6 +552,7 @@ class DaemonAdmission(unittest.TestCase):
                 start_workers=Mock(),
                 worker_statuses=lambda: [dict(id=w, state="running", alive=True, heartbeat_at=clock[0]) for w in ids],
                 worker_memory=memory,
+                host_memory_psi=psi_reader or psi,
                 refresh_worker_memory=Mock(),
                 refresh_repair_memory=Mock(return_value={}),
                 worker_headroom=Mock(return_value=20 * GIB),
@@ -394,6 +598,47 @@ class DaemonAdmission(unittest.TestCase):
         self.assertEqual(published[1][0], 0)
         self.assertTrue(published[1][1].startswith("host memory headroom recovering"))
 
+
+    def test_pressure_cuts_holds_and_lets_growth_through(self):
+        store.update_host(workers_enabled=True, max_workers=6, ci_enabled=False)
+        published = self.run_passes([
+            (40, 12, 1, 1),  # at the ceiling
+            (40, 12, 30, 20),  # 20% PSI with ample MemAvailable: half at once
+            *[(40, 12, 30, 20)] * 5,  # within the interval: held
+            (40, 12, 30, 20),  # 30 s on, still high: half again
+            *[(40, 12, 6, 6)] * 12,  # moderate pressure: held, not grown
+            *[(40, 12, 1, 1)] * 7,  # low pressure: one more after the interval
+        ])
+        counts = [count for count, _ in published]
+        self.assertEqual(counts[:8], [6, 3, 3, 3, 3, 3, 3, 1])
+        self.assertTrue(published[1][1].startswith("host memory pressure high: 40.0 GiB available"))
+        self.assertIn("20.0% (PSI full avg60); 3 of 6 workers allowed", published[1][1])
+        self.assertEqual(set(counts[8:20]), {1})
+        self.assertTrue(published[19][1].startswith("host memory pressure holding admission"))
+        self.assertEqual(counts[20:], [2, 2, 2, 2, 2, 2, 3])
+
+    def test_pressure_and_the_floor_together(self):
+        store.update_host(workers_enabled=True, max_workers=6, ci_enabled=False)
+        published = self.run_passes([
+            (40, 12, 1, 1),
+            (17, 12, 1, 1),  # 3 GiB short, low PSI: the floor cuts two, as without PSI
+            (17, 12, 25, 25),  # the same shortfall and 25% PSI: half of the four left, at once
+        ])
+        self.assertEqual([count for count, _ in published], [6, 4, 2])
+        self.assertTrue(published[2][1].startswith("host memory headroom below reserve: 17.0 GiB available"))
+
+    def test_an_unreadable_pressure_file_keeps_the_memavailable_rule(self):
+        store.update_host(workers_enabled=True, max_workers=6, ci_enabled=False)
+        passes = [(40, 12), (17, 12), (21, 12), *[(40, 12)] * 8]
+        plain = self.run_passes(passes)
+        with tempfile.TemporaryDirectory() as directory:
+            broken = Path(directory) / "memory"
+            broken.write_text("full avg10=garbage\n")
+            unreadable = self.run_passes(passes, psi_reader=lambda: capabilities.host_memory_psi(broken))
+            missing = self.run_passes(passes, psi_reader=lambda: capabilities.host_memory_psi(Path(directory) / "x"))
+        self.assertEqual(unreadable, plain)
+        self.assertEqual(missing, plain)
+        self.assertEqual([count for count, _ in plain], [6, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5])
 
 if __name__ == "__main__":
     unittest.main()
