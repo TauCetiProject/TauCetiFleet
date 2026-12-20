@@ -675,11 +675,21 @@ def definition_env(config, shared_attempts=True):
 MAINTENANCE_STAGES = ("rebase", "bump", "lint-repair", "progress", "fix-ci", "fix", "review")
 
 
-def worker_plan(config, shared_attempts=True):
+def resting_workers(ids, statuses):
+    """Those of `ids` that are neither admitted nor in a round, which the manager can stop."""
+    if not ids:
+        return set()
+    admitted = set((read(state_dir() / "admission.json", {}) or {}).get("workers", []))
+    working = {w["id"] for w in statuses if w.get("alive") and w.get("state") not in IDLE_STATES}
+    return set(ids) - admitted - working
+
+
+def worker_plan(config, shared_attempts=True, statuses=None):
     """(id, definition keys, slot group or None) per worker, and the ids in admission order."""
     # Keep existing definitions when reducing admissions: removing a definition
     # makes the manager terminate its worker, including an admitted paid session.
-    preserve = config["workers_enabled"] or any(w.get("alive") for w in worker_statuses())
+    statuses = worker_statuses() if statuses is None else statuses
+    preserve = config["workers_enabled"] or any(w.get("alive") for w in statuses)
     old = written_workers() if preserve else []
 
     def fields(config):
@@ -693,14 +703,31 @@ def worker_plan(config, shared_attempts=True):
         admission = range(len(plan))
     ids = ["fleet-" + config["machine_id"][:8] + f"-{n + 1}" for n in range(len(plan))]
     order = [ids[n] for n in admission]
+    # The manager stops a disabled worker at once, so a position outside every group is
+    # disabled only between rounds. It then stays disabled, whatever its status says while
+    # it stops, until a group takes the position back.
+    grouped = bool(config.get("slots"))
+    outside = {wid for wid, (_, group) in zip(ids, plan, strict=True) if grouped and group is None}
+    disabled = {w["id"] for w in old if w.get("enabled") is False} & outside | resting_workers(outside, statuses)
     # The last forgejo_workers admissions under the ceiling are routed to Forgejo. Slot groups may
     # total fewer workers than the ceiling, and a pause may lower it below the count, so the tail
     # is taken from the workers the ceiling admits.
     eligible = order[: config["max_workers"]]
     routed = set(eligible[max(0, len(eligible) - config.get("forgejo_workers", 0)) :])
     definitions = []
-    for n, (wid, (fields, group)) in enumerate(zip(ids, plan, strict=True)):
+    # The both-forge and preference counts skip the positions outside every group. One of
+    # those keeps the routing it was written with, so a round in flight sees no change:
+    # an earlier shrink may have counted it at a lower number than its position.
+    placed = 0
+    for position, (wid, (fields, group)) in enumerate(zip(ids, plan, strict=True)):
+        n = placed
         slot = dict(fields)
+        if wid in outside:
+            slot.update((key, old[position][key]) for key in ROUTING_KEYS if key in old[position])
+            if wid in disabled:
+                slot["enabled"] = False
+            definitions.append((wid, slot, group))
+            continue
         # Not capped by this snapshot's maximum: a stale controller snapshot must not drop the
         # policy from slots it preserves, and set_worker_policy keeps the count within the maximum.
         maintenance = config.get("maintenance_workers", 0)
@@ -728,6 +755,9 @@ def worker_plan(config, shared_attempts=True):
                 slot["prefer_forge"] = "forgejo"
         elif wid in routed:
             slot.update(github=False, forgejo=True, new_pr_forge="forgejo")
+        if wid in disabled:
+            slot["enabled"] = False
+        placed += 1
         definitions.append((wid, slot, group))
     return definitions, order
 
@@ -746,9 +776,11 @@ def manifest_signature():
 # written, each kept with the manifest signature (and saved configuration) it
 # was built from.
 _manifest = dict(signature=None, workers=[], roles={}, shared_attempts=False)
-_written = dict(key=None, ids=[], shared=False, kinds={})
-# What a later layout reads back from a written definition: its place, agent and each slot-group key.
-SUMMARY_KEYS = ("id", "agent", *(name for name, *_ in slot_groups.KEYS.values()))
+_written = dict(key=None, ids=[], shared=False, kinds={}, finishing=[])
+# What a later layout reads back from a written definition: its place, agent, whether
+# it is disabled, and each slot-group key.
+ROUTING_KEYS = ("github", "forgejo", "new_pr_forge", "prefer_forge", "review_first")
+SUMMARY_KEYS = ("id", "agent", "enabled", *ROUTING_KEYS, *(name for name, *_ in slot_groups.KEYS.values()))
 
 
 def written_workers():
@@ -769,7 +801,8 @@ def written_workers():
         summary = {}
     workers = summary.get("workers")
     shared = summary.get("shared_attempts")
-    if summary.get("signature") == list(signature) and isinstance(workers, list) and isinstance(shared, bool) and all(
+    current = summary.get("signature") == list(signature) and summary.get("keys") == list(SUMMARY_KEYS)
+    if current and isinstance(workers, list) and isinstance(shared, bool) and all(
         isinstance(w, dict) and isinstance(w.get("id"), str) and set(w) <= set(SUMMARY_KEYS) for w in workers
     ):
         remember_manifest(signature, workers, share=False, shared_attempts=shared)
@@ -789,7 +822,7 @@ def remember_manifest(signature, workers, share=True, shared_attempts=None):
     _manifest.update(signature=signature, workers=workers, roles=roles, shared_attempts=shared_attempts)
     if share:
         atomic(state_dir() / "worker-summary.json",
-               dict(signature=list(signature), workers=workers, shared_attempts=shared_attempts))
+               dict(signature=list(signature), keys=list(SUMMARY_KEYS), workers=workers, shared_attempts=shared_attempts))
 
 
 def written_roles():
@@ -809,9 +842,12 @@ def worker_config(config):
 
 def write_worker_config(config):
     # Existing worker definitions and the operator's manager are never rewritten.
-    preserve = config["workers_enabled"] or any(w.get("alive") for w in worker_statuses())
+    statuses = worker_statuses()
+    preserve = config["workers_enabled"] or any(w.get("alive") for w in statuses)
     settings = json.dumps(config, sort_keys=True, default=str), preserve
-    current = _written["key"] == (*settings, manifest_signature())
+    # A worker outside every group that was left to finish its round is disabled once it rests.
+    current = (_written["key"] == (*settings, manifest_signature())
+               and not resting_workers(_written["finishing"], statuses))
     if current and _written["shared"]:
         return list(_written["ids"])
     # An install's workers act as one account, so they share one repair attempt budget per PR. It
@@ -829,7 +865,7 @@ def write_worker_config(config):
         targets.require_support()
     if config.get("goal"):
         goal.support()
-    definitions, ids = worker_plan(config, shared)
+    definitions, ids = worker_plan(config, shared, statuses)
     before = written_roles()
     changed = {wid for wid, fields, _ in definitions
                if wid in before and before[wid] != (fields["agent"], fields.get("only", []))}
@@ -869,9 +905,11 @@ def write_worker_config(config):
     # The definitions just rendered are what parsing the file would return.
     remember_manifest(signature, [dict(id=wid, **{k: v for k, v in fields.items() if v is not None})
                                   for wid, fields, _ in definitions])
+    finishing = [wid for wid, fields, group in definitions
+                 if config.get("slots") and group is None and "enabled" not in fields]
     # Workers with identical definitions and slot group are interchangeable for admission (allot).
     kinds = {wid: json.dumps([fields, group], sort_keys=True, default=str) for wid, fields, group in definitions}
-    _written.update(key=(*settings, signature), ids=list(ids), shared=shared, kinds=kinds)
+    _written.update(key=(*settings, signature), ids=list(ids), shared=shared, kinds=kinds, finishing=finishing)
     return ids
 
 
@@ -950,6 +988,11 @@ def configure_slots(payload):
         for index, group in enumerate(groups):
             workers = [wid for wid, _, placed in definitions if placed == index]
             result["slots"].append(dict(group, workers=workers, admitted=len(set(workers) & set(admitted))))
+        outside = [(wid, fields) for wid, fields, placed in definitions if placed is None]
+        if outside:
+            result["outside"] = dict(
+                stopped=[wid for wid, fields in outside if fields.get("enabled") is False],
+                finishing=[wid for wid, fields in outside if fields.get("enabled") is not False])
         total = sum(group["count"] for group in groups)
         if config["max_workers"] < total:
             result["detail"] = (f"The worker ceiling admits {config['max_workers']} of these {total} slots, "

@@ -171,11 +171,12 @@ class SlotGroups(unittest.TestCase):
         _, order, shape, changed = edit("4:auto", "4:claude:review")
         self.assertEqual(changed, {5, 6})
         self.assertEqual([n for n, own in shape.items() if own == ("claude", "review")], [5, 6, 7, 8])
-        # A smaller group gives up admissions and keeps its definitions.
+        # A smaller group gives up admissions; its definitions stay, disabled, since neither worker runs.
         result, order, shape, changed = edit("4:auto", "2:claude:review")
-        self.assertEqual((changed, sorted(order), len(shape)), (set(), [1, 2, 3, 4, 5, 6], 8))
+        self.assertEqual((changed, sorted(order), len(shape)), ({7, 8}, [1, 2, 3, 4, 5, 6], 8))
         self.assertEqual([[w.rsplit("-", 1)[1] for w in group["workers"]] for group in result["slots"]],
                          [list("1234"), list("56")])
+        self.assertEqual([w.rsplit("-", 1)[1] for w in result["outside"]["stopped"]], list("78"))
         # A new group takes the idle definitions before any is added.
         _, order, shape, changed = edit("4:auto", "2:claude:review", "3:codex:progress")
         self.assertEqual((changed, sorted(order), len(shape)), ({7, 8}, list(range(1, 10)), 9))
@@ -250,6 +251,141 @@ class SlotGroups(unittest.TestCase):
         self.assertEqual(order, [1])
         self.assertEqual({n: (w["agent"], w["claude_billing"], w["budget"]) for n, w in workers.items()},
                          {1: ("claude", "api", True), 2: ("claude", "api", True)})
+
+    def test_a_position_outside_every_group_is_disabled_between_rounds_and_enabled_when_a_group_takes_it(self):
+        store.update_host(workers_enabled=True, max_workers=12)
+        with patch.object(host, "require_source_selection_support"), patch.object(host, "require_forgejo_credential"):
+            host.rpc(dict(action="workers", both_forge_workers=12))
+        prefix = "fleet-" + store.host_config()["machine_id"][:8] + "-"
+        path = store.config_dir() / "workers.toml"
+        seen = []
+
+        def groups(first, last, maximum):
+            host.rpc(dict(action="slots", groups=[slot_groups.parse(group) for group in (
+                f"{first}:auto", "3:claude:review", "2:claude:fix", f"{last}:codex:progress")]))
+            store.update_host(max_workers=maximum)
+
+        def report(n, state="waiting-capacity", alive=True):
+            worker = self.definitions()[1][n]
+            store.atomic(store.state_dir() / "workers" / f"{prefix}{n}.json", dict(
+                id=f"{prefix}{n}", alive=alive, state=state,
+                applied_spec=dict(agent=worker["agent"], only=worker.get("only", []))))
+
+        def written():
+            workers = tomllib.loads(path.read_text())["workers"]
+            seen.append(path.read_text())
+            return ({n + 1 for n, w in enumerate(workers) if w.get("enabled") is False},
+                    {n + 1 for n, w in enumerate(workers) if w.get("github") and w.get("forgejo")})
+
+        def numbers(policy):
+            return sorted(int(wid.rsplit("-", 1)[1]) for wid in policy["workers"])
+
+        groups(6, 1, 12)
+        groups(6, 3, 14)
+        for n in range(1, 15):
+            report(n)
+        report(5, state="running")
+        self.assertEqual(numbers(self.daemon_pass()), list(range(1, 15)))
+        self.assertEqual(written(), (set(), set(range(1, 13))))
+        kept = set(range(1, 5)) | set(range(7, 15))
+        results = []
+        # Workers 5 and 6 leave their group while the admission of the pass before still names them.
+        # Worker 6 is disabled on the pass after that one, and worker 5 on the pass after its round ends.
+        policies = self.daemon_passes(lambda: groups(4, 3, 12), lambda: results.append(written()),
+                                      lambda: (results.append(written()), report(5)),
+                                      lambda: (results.append(written()), report(5, "stopping"), report(6, "stopping")),
+                                      lambda: (report(5, "stopped", alive=False), report(6, "stopped", alive=False)))
+        self.assertEqual([numbers(policy) for policy in policies], [list(range(1, 15))] + [sorted(kept)] * 5)
+        # The twelve both-forge places fall on the workers in a group; 5 and 6 keep the keys they had.
+        self.assertEqual(results, [(set(), set(range(1, 15))), ({6}, set(range(1, 15))), ({5, 6}, set(range(1, 15)))])
+        # Neither worker's stopping, nor its having stopped, changes the file again.
+        self.assertEqual(written(), results[-1])
+        self.assertEqual(seen[-1], seen[-2])
+        result = host.rpc(dict(action="slots"))
+        self.assertEqual(result["outside"], dict(stopped=[f"{prefix}5", f"{prefix}6"], finishing=[]))
+        self.assertEqual([len(group["workers"]) for group in result["slots"]], [4, 3, 2, 3])
+        stopped = path.read_text()
+        self.assertEqual(numbers(self.daemon_pass()), sorted(kept))
+        self.assertEqual(path.read_text(), stopped)
+        # The first group grows back into the two definitions, which no worker runs yet.
+        groups(6, 3, 14)
+        self.assertEqual(numbers(self.daemon_pass()), list(range(1, 15)))
+        self.assertEqual(written(), (set(), set(range(1, 13))))
+        self.assertEqual(self.shape(self.definitions()[1])[5], ("auto", ""))
+        self.assertNotIn("outside", host.rpc(dict(action="slots")))
+
+    def test_a_worker_finishing_after_a_second_shrink_keeps_the_routing_it_was_written_with(self):
+        store.update_host(workers_enabled=True, max_workers=5)
+        with patch.object(host, "require_source_selection_support"), patch.object(host, "require_forgejo_credential"):
+            host.rpc(dict(action="workers", both_forge_workers=3))
+        prefix = "fleet-" + store.host_config()["machine_id"][:8] + "-"
+        path = store.config_dir() / "workers.toml"
+
+        def groups(first, second):
+            host.rpc(dict(action="slots", groups=[slot_groups.parse(group) for group in (
+                f"{first}:auto", f"{second}:claude:review", "1:claude:fix")]))
+
+        def report(n, state="waiting-capacity"):
+            worker = self.definitions()[1][n]
+            store.atomic(store.state_dir() / "workers" / f"{prefix}{n}.json", dict(
+                id=f"{prefix}{n}", alive=True, state=state,
+                applied_spec=dict(agent=worker["agent"], only=worker.get("only", []))))
+
+        def written():
+            workers = tomllib.loads(path.read_text())["workers"]
+            return ({n + 1 for n, w in enumerate(workers) if w.get("enabled") is False},
+                    {n + 1 for n, w in enumerate(workers) if w.get("github") and w.get("forgejo")})
+
+        groups(2, 2)
+        for n in range(1, 6):
+            report(n)
+        report(4, state="running")
+        self.daemon_pass()
+        self.assertEqual(written(), (set(), {1, 2, 3}))
+        # Worker 2 leaves the first group and rests, so worker 4 is counted third.
+        groups(1, 2)
+        self.daemon_passes(lambda: None, lambda: None)
+        self.assertEqual(written(), ({2}, {1, 2, 3, 4}))
+        # Worker 4 leaves the second group in a round: it is outside now, past the third position.
+        groups(1, 1)
+        self.daemon_passes(lambda: None, lambda: None)
+        self.assertEqual(written(), ({2}, {1, 2, 3, 4, 5}))
+        report(4)
+        self.daemon_passes(lambda: None, lambda: None)
+        self.assertEqual(written(), ({2, 4}, {1, 2, 3, 4, 5}))
+
+    def test_only_a_position_outside_every_group_is_disabled(self):
+        store.update_host(workers_enabled=True, max_workers=2)
+        host.rpc(dict(action="slots", groups=[slot_groups.parse(group) for group in ("2:claude:review", "2:codex:progress")]))
+        self.definitions()
+        prefix = "fleet-" + store.host_config()["machine_id"][:8] + "-"
+
+        def report(state):
+            store.atomic(store.state_dir() / "workers" / f"{prefix}4.json", dict(id=f"{prefix}4", alive=True, state=state))
+
+        report("running")
+
+        def disabled():
+            return {n for n, w in self.definitions()[1].items() if w.get("enabled") is False}
+
+        # Workers beyond the ceiling stay in their groups and keep running.
+        self.assertEqual(disabled(), set())
+        host.rpc(dict(action="slots", groups=[slot_groups.parse("2:claude:review")]))
+        self.assertEqual(disabled(), {3})
+        self.assertEqual(host.rpc(dict(action="slots"))["outside"],
+                         dict(stopped=[f"{prefix}3"], finishing=[f"{prefix}4"]))
+        report("idle")
+        store.atomic(store.state_dir() / "admission.json", dict(version=1, expires_at=0, workers=[f"{prefix}4"]))
+        self.assertEqual(disabled(), {3})
+        store.atomic(store.state_dir() / "admission.json", dict(version=1, expires_at=0, workers=[]))
+        self.assertEqual(disabled(), {3, 4})
+        # A write for another reason finds worker 4 still stopping and leaves it disabled.
+        report("stopping")
+        store.update_host(max_workers=3)
+        self.assertEqual(disabled(), {3, 4})
+        # Without groups the ceiling alone says which definitions are admitted, and all of them run.
+        host.rpc(dict(action="slots", clear=True))
+        self.assertEqual((disabled(), len(self.definitions()[1])), (set(), 4))
 
     def test_controller_admits_groups_in_proportion_and_focuses_only_authoring_slots(self):
         host.configure(dict(slots=MIXED))
@@ -590,7 +726,10 @@ print(loads.call_count)
         store.update_host(workers_enabled=True, forgejo_workers=2)
         self.assertEqual(routed()[1:], ({7, 8}, 8))
         host.rpc(dict(action="slots", groups=[dict(count=4, agent="claude")]))
-        self.assertEqual(routed(), ([1, 2, 3, 4], {3, 4}, 8))
+        # The parked positions 5-8 are outside every group: they are disabled and keep the routing
+        # they were written with, so 7 and 8 still name Forgejo; the admitted tail is 3 and 4.
+        self.assertEqual(routed(), ([1, 2, 3, 4], {3, 4, 7, 8}, 8))
+        self.assertEqual({n for n, w in self.definitions()[1].items() if w.get("enabled") is False}, {5, 6, 7, 8})
         # Without groups a ceiling lowered below the count routes every slot under it, as by slot number.
         host.rpc(dict(action="slots", clear=True))
         store.update_host(forgejo_workers=3)
