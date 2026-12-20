@@ -125,10 +125,16 @@ def worker_memory():
     return memory
 
 
-def memory_pressure(memory, caps, *, recovering=False, reserve=None):
+def memory_pressure(memory, caps, *, recovering=False, reserve=None, headroom_margin=True):
+    """Why new worker rounds should wait for memory, as reasons.
+
+    `headroom_margin=False` leaves the resume margin off the host headroom test, for a caller
+    that paces its own recovery (the controller's proportional allowance, host.Scaler); the
+    working-set test keeps its 85% resume level either way.
+    """
     reasons = []
     floor = reserve if reserve is not None else max(4 * GIB, int(caps["memory_total"] * 0.1))
-    if recovering:
+    if recovering and headroom_margin:
         # Resuming admits every worker at once, and their surveys alone use
         # gigabytes. Without a margin, availability hovering at the floor
         # flaps admission: rounds start, survey, then stop before inference

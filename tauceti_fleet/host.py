@@ -1,6 +1,7 @@
 """Local user-service controller. All admission and resource decisions are local."""
 
 import collections
+import hashlib
 import json
 import os
 import pwd
@@ -15,6 +16,7 @@ from pathlib import Path
 
 from . import (
     activity,
+    attention,
     capacity,
     ci,
     ci_overview,
@@ -201,6 +203,8 @@ def configure(payload):
         "claude_billing",
         "sandbox",
         "pace",
+        "incidents",
+        "hold_declined",
         "slots",
         "runner_group_id",
         "github_state_url",
@@ -225,9 +229,11 @@ def configure(payload):
         raise FleetError("credentials must be a JSON object")
     current = host_config()
     capacity.staging_slots(dict(current, **updates))
+    attention.validate(updates)
     if updates.get("slots") is not None:
         updates["slots"] = slot_groups.validate(updates["slots"])
     loadable_workers(dict(current, **updates))
+    definition_env(dict(current, **updates))
     # Worker definition settings apply between rounds, like `workers`; the rest need a drain. Slot groups
     # change live too: the worker manager holds an agent or phase edit until the round ends.
     live = {"max_open_prs", "author_model", "author_effort", "github_state_url", "slots"}
@@ -263,7 +269,14 @@ def configure(payload):
             os.fsync(stream.fileno())
         os.replace(temporary, path)
         updates[key] = str(path)
-    value = update_host(validate=lambda merged: (capacity.staging_slots(merged), loadable_workers(merged)), **updates)
+    def validate(config):
+        # The checks above read an unlocked snapshot; a concurrent `workers --env` may have changed
+        # worker_env since. Recheck under the host.json lock.
+        capacity.staging_slots(config)
+        loadable_workers(config)
+        definition_env(config)
+
+    value = update_host(validate=validate, **updates)
     if not value["ci_allowed"]:
         value = update_host(ci_enabled=False)
     if value["workers_enabled"]:
@@ -599,7 +612,7 @@ def pace_curve(spec):
     return True
 
 
-def worker_fields(config):
+def worker_fields(config, shared_attempts=True):
     """Keys shared by every worker definition; unset profile keys give API-billed Claude workers.
 
     Rejects what the worker's own parser rejects: one invalid definition stops
@@ -637,8 +650,8 @@ def worker_fields(config):
             fields[key] = config[key]
     if config.get("goal") and config.get("goal_only"):
         fields["goal_only"] = True
-    if config.get("worker_env"):
-        fields["env"] = dict(sorted(config["worker_env"].items()))
+    if env := definition_env(config, shared_attempts):
+        fields["env"] = dict(sorted(env.items()))
     return fields
 
 
@@ -697,34 +710,77 @@ def shared_attempts_ready():
         return False
 
 
+def definition_env(config, shared_attempts=True):
+    """The env table of each worker definition: worker_env with the variables Fleet adds to it."""
+    env = dict(config.get("worker_env") or {})
+    if shared_attempts and SHARED_ATTEMPTS_ENV not in env:
+        env[SHARED_ATTEMPTS_ENV] = str(state_dir() / "worker-attempts")
+    env.update(attention.worker_env(config))
+    # The worker refuses to load a definition whose env table is larger than this.
+    if sum(len(k) + len(v) + 2 for k, v in env.items()) > 16 * 1024:
+        raise FleetError("worker_env and the incident variables Fleet adds to it exceed 16 KB; shorten worker_env")
+    return env
+
+
 # TauCetiWorker's unrestricted stages, without roadmap authoring: `progress` stays, since its globally
 # paced TauCetiRoadmap reports are not new mathematics. The overlap stages are left out:
 # overlap-fix opens repair PRs, and either one keeps a round off the worker's both-forge discovery.
 MAINTENANCE_STAGES = ("rebase", "bump", "lint-repair", "progress", "fix-ci", "fix", "review")
 
 
-def worker_plan(config):
+def resting_workers(ids, statuses):
+    """Those of `ids` that are neither admitted nor in a round, which the manager can stop."""
+    if not ids:
+        return set()
+    admitted = set((read(state_dir() / "admission.json", {}) or {}).get("workers", []))
+    working = {w["id"] for w in statuses if w.get("alive") and w.get("state") not in IDLE_STATES}
+    return set(ids) - admitted - working
+
+
+def worker_plan(config, shared_attempts=True, statuses=None):
     """(id, definition keys, slot group or None) per worker, and the ids in admission order."""
     # Keep existing definitions when reducing admissions: removing a definition
     # makes the manager terminate its worker, including an admitted paid session.
-    preserve = config["workers_enabled"] or any(w.get("alive") for w in worker_statuses())
+    statuses = worker_statuses() if statuses is None else statuses
+    preserve = config["workers_enabled"] or any(w.get("alive") for w in statuses)
     old = written_workers() if preserve else []
+
+    def fields(config):
+        return worker_fields(config, shared_attempts)
+
     if config.get("slots"):
-        plan = slot_groups.layout(config, old, worker_fields)
+        plan = slot_groups.layout(config, old, fields)
         admission = slot_groups.order([group for _, group in plan])
     else:
-        plan = [(worker_fields(config), None)] * max(1, config["max_workers"], len(old))
+        plan = [(fields(config), None)] * max(1, config["max_workers"], len(old))
         admission = range(len(plan))
     ids = ["fleet-" + config["machine_id"][:8] + f"-{n + 1}" for n in range(len(plan))]
     order = [ids[n] for n in admission]
+    # The manager stops a disabled worker at once, so a position outside every group is
+    # disabled only between rounds. It then stays disabled, whatever its status says while
+    # it stops, until a group takes the position back.
+    grouped = bool(config.get("slots"))
+    outside = {wid for wid, (_, group) in zip(ids, plan, strict=True) if grouped and group is None}
+    disabled = {w["id"] for w in old if w.get("enabled") is False} & outside | resting_workers(outside, statuses)
     # The last forgejo_workers admissions under the ceiling are routed to Forgejo. Slot groups may
     # total fewer workers than the ceiling, and a pause may lower it below the count, so the tail
     # is taken from the workers the ceiling admits.
     eligible = order[: config["max_workers"]]
     routed = set(eligible[max(0, len(eligible) - config.get("forgejo_workers", 0)) :])
     definitions = []
-    for n, (wid, (fields, group)) in enumerate(zip(ids, plan, strict=True)):
+    # The both-forge and preference counts skip the positions outside every group. One of
+    # those keeps the routing it was written with, so a round in flight sees no change:
+    # an earlier shrink may have counted it at a lower number than its position.
+    placed = 0
+    for position, (wid, (fields, group)) in enumerate(zip(ids, plan, strict=True)):
+        n = placed
         slot = dict(fields)
+        if wid in outside:
+            slot.update((key, old[position][key]) for key in ROUTING_KEYS if key in old[position])
+            if wid in disabled:
+                slot["enabled"] = False
+            definitions.append((wid, slot, group))
+            continue
         # Not capped by this snapshot's maximum: a stale controller snapshot must not drop the
         # policy from slots it preserves, and set_worker_policy keeps the count within the maximum.
         maintenance = config.get("maintenance_workers", 0)
@@ -752,6 +808,9 @@ def worker_plan(config):
                 slot["prefer_forge"] = "forgejo"
         elif wid in routed:
             slot.update(github=False, forgejo=True, new_pr_forge="forgejo")
+        if wid in disabled:
+            slot["enabled"] = False
+        placed += 1
         definitions.append((wid, slot, group))
     return definitions, order
 
@@ -770,9 +829,11 @@ def manifest_signature():
 # written, each kept with the manifest signature (and saved configuration) it
 # was built from.
 _manifest = dict(signature=None, workers=[], roles={}, shared_attempts=False)
-_written = dict(key=None, ids=[], shared=False, kinds={})
-# What a later layout reads back from a written definition: its place, agent and each slot-group key.
-SUMMARY_KEYS = ("id", "agent", *(name for name, *_ in slot_groups.KEYS.values()))
+_written = dict(key=None, ids=[], shared=False, kinds={}, finishing=[])
+# What a later layout reads back from a written definition: its place, agent, whether
+# it is disabled, and each slot-group key.
+ROUTING_KEYS = ("github", "forgejo", "new_pr_forge", "prefer_forge", "review_first")
+SUMMARY_KEYS = ("id", "agent", "enabled", *ROUTING_KEYS, *(name for name, *_ in slot_groups.KEYS.values()))
 
 
 def written_workers():
@@ -793,7 +854,8 @@ def written_workers():
         summary = {}
     workers = summary.get("workers")
     shared = summary.get("shared_attempts")
-    if summary.get("signature") == list(signature) and isinstance(workers, list) and isinstance(shared, bool) and all(
+    current = summary.get("signature") == list(signature) and summary.get("keys") == list(SUMMARY_KEYS)
+    if current and isinstance(workers, list) and isinstance(shared, bool) and all(
         isinstance(w, dict) and isinstance(w.get("id"), str) and set(w) <= set(SUMMARY_KEYS) for w in workers
     ):
         remember_manifest(signature, workers, share=False, shared_attempts=shared)
@@ -813,7 +875,7 @@ def remember_manifest(signature, workers, share=True, shared_attempts=None):
     _manifest.update(signature=signature, workers=workers, roles=roles, shared_attempts=shared_attempts)
     if share:
         atomic(state_dir() / "worker-summary.json",
-               dict(signature=list(signature), workers=workers, shared_attempts=shared_attempts))
+               dict(signature=list(signature), keys=list(SUMMARY_KEYS), workers=workers, shared_attempts=shared_attempts))
 
 
 def written_roles():
@@ -833,29 +895,30 @@ def worker_config(config):
 
 def write_worker_config(config):
     # Existing worker definitions and the operator's manager are never rewritten.
-    preserve = config["workers_enabled"] or any(w.get("alive") for w in worker_statuses())
+    statuses = worker_statuses()
+    preserve = config["workers_enabled"] or any(w.get("alive") for w in statuses)
     settings = json.dumps(config, sort_keys=True, default=str), preserve
-    current = _written["key"] == (*settings, manifest_signature())
+    # A worker outside every group that was left to finish its round is disabled once it rests.
+    current = (_written["key"] == (*settings, manifest_signature())
+               and not resting_workers(_written["finishing"], statuses))
     if current and _written["shared"]:
         return list(_written["ids"])
     # An install's workers act as one account, so they share one repair attempt budget per PR. It
     # lives in each definition, not the manager's environment, so the changed spec replaces workers
     # that outlive a manager restart. worker_env overrides it; an empty value turns sharing off.
     # Definitions written without it are asked again on every call, until the manager can take it.
-    env = dict(config.get("worker_env") or {})
+    env = config.get("worker_env") or {}
     shared = SHARED_ATTEMPTS_ENV in env or shared_attempts_ready()
     if current and not shared:
         return list(_written["ids"])
     if shared and SHARED_ATTEMPTS_ENV not in env:
-        attempts = state_dir() / "worker-attempts"
-        attempts.mkdir(parents=True, exist_ok=True, mode=0o700)
-        env[SHARED_ATTEMPTS_ENV] = str(attempts)
-    config = dict(config, worker_env=env)
+        # definition_env names it in each definition.
+        (state_dir() / "worker-attempts").mkdir(parents=True, exist_ok=True, mode=0o700)
     if config.get("roadmap_targets"):
         targets.require_support()
     if config.get("goal"):
         goal.support()
-    definitions, ids = worker_plan(config)
+    definitions, ids = worker_plan(config, shared, statuses)
     before = written_roles()
     changed = {wid for wid, fields, _ in definitions
                if wid in before and before[wid] != (fields["agent"], fields.get("only", []))}
@@ -895,9 +958,11 @@ def write_worker_config(config):
     # The definitions just rendered are what parsing the file would return.
     remember_manifest(signature, [dict(id=wid, **{k: v for k, v in fields.items() if v is not None})
                                   for wid, fields, _ in definitions])
+    finishing = [wid for wid, fields, group in definitions
+                 if config.get("slots") and group is None and "enabled" not in fields]
     # Workers with identical definitions and slot group are interchangeable for admission (allot).
     kinds = {wid: json.dumps([fields, group], sort_keys=True, default=str) for wid, fields, group in definitions}
-    _written.update(key=(*settings, signature), ids=list(ids), shared=shared, kinds=kinds)
+    _written.update(key=(*settings, signature), ids=list(ids), shared=shared, kinds=kinds, finishing=finishing)
     return ids
 
 
@@ -976,6 +1041,11 @@ def configure_slots(payload):
         for index, group in enumerate(groups):
             workers = [wid for wid, _, placed in definitions if placed == index]
             result["slots"].append(dict(group, workers=workers, admitted=len(set(workers) & set(admitted))))
+        outside = [(wid, fields) for wid, fields, placed in definitions if placed is None]
+        if outside:
+            result["outside"] = dict(
+                stopped=[wid for wid, fields in outside if fields.get("enabled") is False],
+                finishing=[wid for wid, fields in outside if fields.get("enabled") is not False])
         total = sum(group["count"] for group in groups)
         if config["max_workers"] < total:
             result["detail"] = (f"The worker ceiling admits {config['max_workers']} of these {total} slots, "
@@ -1023,6 +1093,7 @@ def manager_environment():
     return dict(
         TAUCETI_WORKERS_STATE_DIR=str(state_dir() / "workers"),
         TAUCETI_RUNTIME_DIR=str(state_dir() / "worker-runtime"),
+        TAUCETI_DATA_HOME=str(data_dir() / "worker-data"),
     )
 
 
@@ -1034,7 +1105,6 @@ def run_workers():
         TAUCETI_FLEET_MACHINE_ID=config["machine_id"],
         TAUCETI_FLEET_EVENTS=str(state_dir() / "worker-events.jsonl"),
         **manager_environment(),
-        TAUCETI_DATA_HOME=str(data_dir() / "worker-data"),
         TAUCETI_WORKER_SLICE="tauceti-fleet-workers.slice",
         # The manager runs at the user manager's floor (100). Each worker
         # wrapper raises itself before starting rounds, so workers stay the
@@ -1046,7 +1116,8 @@ def run_workers():
     for field in ("github_state_url", "github_state_token_file"):
         if config.get(field):
             os.environ["TAUCETI_" + field.upper()] = config[field]
-    os.environ["GH_TOKEN"] = Path(config["github_token_file"]).read_text().strip()
+    token = Path(config["github_token_file"]).read_text().strip()
+    os.environ["GH_TOKEN"] = token
     gh_config = state_dir() / "gh"
     gh_config.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.environ["GH_CONFIG_DIR"] = str(gh_config)
@@ -1057,20 +1128,151 @@ def run_workers():
     if not binary:
         raise FleetError("Pinned worker runtime is unavailable; run prepare")
     binary = str(Path(binary).resolve())
+    atomic(state_dir() / "worker-manager.json", dict(binary=binary, github_token_sha256=token_digest(token)))
     os.execv(binary, [binary, "workers", "--config", str(config_dir() / "workers.toml"), "manager"])
 
 
+def token_digest(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
 def manager_process():
-    """The running manager's argv, or None when its service process cannot be identified."""
+    """The running manager's argv and environment (None when unreadable), or None when its service
+    process cannot be identified."""
     result = run(["systemctl", "--user", "show", "-p", "MainPID", "--value", "tauceti-fleet-workers.service"], check=False, timeout=2)
     pid = result.stdout.strip() if result.returncode == 0 else ""
     if not pid.isdigit() or pid == "0":
         return None
     try:
-        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        argv = [os.fsdecode(a) for a in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0") if a]
     except OSError:
         return None
-    return [os.fsdecode(a) for a in argv if a], {}
+    try:
+        environ = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+    except OSError:
+        return argv, None
+    return argv, dict(os.fsdecode(e).split("=", 1) for e in environ if b"=" in e)
+
+
+def worker_definition_env(wid):
+    """The `env` table of this worker's definition in workers.toml, which the manager lays over its own."""
+    import tomllib
+
+    try:
+        specs = tomllib.loads((config_dir() / "workers.toml").read_text(encoding="utf-8")).get("workers", [])
+    except (OSError, ValueError) as exc:
+        raise FleetError(f"Cannot read the worker definitions: {type(exc).__name__}") from None
+    spec = next((s for s in specs if s.get("id") == wid), None)
+    if spec is None:
+        raise FleetError(f"Worker {wid} has no definition in workers.toml")
+    return {str(k): str(v) for k, v in (spec.get("env") or {}).items()}
+
+
+def running_manager():
+    """The runtime, environment and token digest of the running manager, read from its process before
+    its start record. The record holds no environment, so `environ` is None unless the process shows it."""
+    recorded = read(state_dir() / "worker-manager.json", {})
+    argv, environ = manager_process() or ([], None)
+    binary = next((argv[i - 1] for i in range(1, len(argv)) if argv[i] == "workers" and Path(argv[i - 1]).name == "tauceti"), None)
+    token = (environ or {}).get("GH_TOKEN")
+    return dict(binary=binary or recorded.get("binary"), environ=environ,
+                github_token_sha256=token_digest(token) if token else recorded.get("github_token_sha256"))
+
+
+RESTART_MANAGER = (
+    "on the host run `systemctl --user restart tauceti-fleet-workers.service`, then clear the halt again. "
+    "Workers in their own scopes keep running and the new manager adopts them; a worker whose status shows "
+    "degraded isolation runs inside the manager's service and its round ends with it"
+)
+
+
+# What to put right before clearing a halt, by the worker's reason and the forge it names.
+HALT_REMEDY = {
+    "identity-mismatch": dict(
+        github="Give the host a GitHub credential of the account github_account names, or correct github_account",
+        forgejo="Write a token of the Forgejo user TAUCETI_FORGEJO_USER_ID names to the file "
+                "TAUCETI_FORGEJO_TOKEN_FILE names on the host, or correct the user ID"),
+    "invalid-credentials": dict(
+        github="Replace the host's GitHub token (github_token_file, or the stored gh credential)",
+        forgejo="Issue a new Forgejo token for the worker's user and write it to the file "
+                "TAUCETI_FORGEJO_TOKEN_FILE names on the host"),
+    "account-halt": dict(
+        github="Have GitHub lift the suspension or lock on the worker's account",
+        forgejo="Have the Forgejo instance's administrator reinstate the worker's user, "
+                "or give its token the read:user scope"),
+}
+FORGE_NAMES = dict(github="GitHub", forgejo="Forgejo")
+
+
+def halt_forge(reason):
+    """The forge and verdict of a halt reason such as `forgejo:invalid-credentials`."""
+    # A worker release before Forgejo identity checks names GitHub's reasons without the forge.
+    forge, _, verdict = str(reason or "").rpartition(":")
+    return forge or "github", verdict
+
+
+def reported_halt_file(wid, workers_config):
+    """Whether the worker's runner, launched from this configuration, reported the halt record it
+    stopped on. `tauceti workers clear-halt` removes that file whatever its caller's environment,
+    and otherwise falls back to `work --clear-halt` in that environment."""
+    status = read(state_dir() / "workers" / f"{wid}.json", {})
+    path = status.get("halt_file")
+    return (isinstance(path, str) and status.get("workers_config") == str(Path(workers_config).expanduser().resolve())
+            and Path(path).is_absolute() and Path(path).name == "halt.json" and Path(path).parent.name == wid)
+
+
+def clear_halt(worker=None):
+    reasons = {w["id"]: w.get("halt_reason") for w in worker_statuses() if w.get("state") == "halted"}
+    halted = list(reasons)
+    if worker is not None and worker not in halted:
+        raise FleetError(f"Worker {worker} is not halted")
+    cleared = [worker] if worker else halted
+    if not cleared:
+        return dict(cleared=[], detail="No worker on this host is halted")
+    # `workers restart` starts a manager of its own, outside the worker slice, when it finds none.
+    if run(["systemctl", "--user", "is-active", "--quiet", "tauceti-fleet-workers.service"], check=False).returncode:
+        raise FleetError("The worker manager is not running; enable workers before clearing a halt")
+    # A worker keeps its halt record beside the runtime it runs from, and a live update leaves the
+    # running manager on the runtime it started with, so clear with that one.
+    manager = running_manager()
+    binary = manager.get("binary")
+    if not binary:
+        raise FleetError("Cannot tell which worker runtime the running manager uses; " + RESTART_MANAGER)
+    # Restarted workers inherit GH_TOKEN from the manager, which read the token file once. A Forgejo
+    # source reads TAUCETI_FORGEJO_TOKEN_FILE at every identity check, so the worker's restart suffices.
+    github = [wid for wid in cleared if halt_forge(reasons[wid])[0] == "github"]
+    token_file = host_config().get("github_token_file") if github else None
+    try:
+        current = token_file and token_digest(Path(token_file).read_text().strip())
+    except OSError as exc:
+        raise FleetError(f"Cannot read {token_file}: {type(exc).__name__}; repair it before clearing a halt") from None
+    if current and manager.get("github_token_sha256") != current:
+        raise FleetError(f"{token_file} differs from the token the worker manager started with, which "
+                         f"{', '.join(github)} would restart with; " + RESTART_MANAGER)
+    # A worker resolves its halt record's data root (TAUCETI_LEGACY_DATA_ROOT, XDG_DATA_HOME, ...) from
+    # the manager's environment under its definition's `env`. The commands run in the manager's
+    # environment in place of this process's, so a root set only for Fleet cannot redirect a clear.
+    environ = manager["environ"]
+    env = {**manager_environment(), **environ} if environ is not None else {**os.environ, **manager_environment()}
+    workers_config = config_dir() / "workers.toml"
+    managed = run([binary, "workers", "clear-halt", "--help"], env=env, check=False).returncode == 0
+    # The worker's own clear removes the record its runner reported; `work --clear-halt`, and the
+    # worker's own clear for a runner that reported none, find the record from the environment
+    # alone, so without the manager's they could clear another root's.
+    unreported = [wid for wid in cleared if not (managed and reported_halt_file(wid, workers_config))]
+    if unreported and environ is None:
+        raise FleetError("Cannot read the running manager's environment, which decides where a worker keeps "
+                         "its halt record unless its runner reported the record; on the host run `tauceti work "
+                         "--worker-id ID --clear-halt` in the manager's environment, then `tauceti workers restart ID`, "
+                         "for " + ", ".join(sorted(unreported)))
+    definitions = {} if managed else {wid: worker_definition_env(wid) for wid in cleared}
+    for wid in cleared:
+        if managed:
+            run([binary, "workers", "--config", workers_config, "clear-halt", wid], env=env)
+        else:
+            run([binary, "work", "--worker-id", wid, "--clear-halt"], env={**env, **definitions[wid]})
+        run([binary, "workers", "--config", workers_config, "restart", wid], env=env, timeout=60)
+    return dict(cleared=cleared, detail="Halt records removed and workers restarted; a worker whose account is still wrong halts again")
 
 
 def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None, disk_gib=None, memory_budget_gib=None):
@@ -1518,6 +1720,7 @@ def set_worker_policy(payload):
         config = {**config, **changes}
         loadable_workers(config)
         _preferences_within_maintenance(config)
+        definition_env(config)
         if forgejo_checked and config.get("forgejo_workers", 0) > config["max_workers"]:
             raise FleetError("Forgejo worker count exceeds the worker maximum; lower --forgejo-workers with --max")
         if tending_checked:
@@ -1600,6 +1803,9 @@ def worker_statuses():
             # Workers without focus reporting omit the key; status must not count them as unfocused.
             if "roadmap_focus" in value:
                 status["roadmap_focus"] = value["roadmap_focus"]
+            if value.get("state") == "halted":
+                status.update(halt_reason=value.get("halt_reason"), failure_reason=value.get("failure_reason"),
+                              halt_forge=halt_forge(value["halt_reason"])[0] if value.get("halt_reason") else None)
             if value.get("roadmap_target"):
                 status.update(roadmap_target=value["roadmap_target"], next_action_at=value.get("next_action_at"))
             values.append(status)
@@ -1760,27 +1966,106 @@ def collect_ci_results(config):
     atomic(path, remaining)
 
 
-# After a memory pause, admission returns in RAMP_STEPS increments RAMP_INTERVAL seconds apart.
-# Restoring every worker at once started dozens of rounds whose surveys alone took the
-# headroom back below the reserve; they then stopped before inference and admission
-# paused again (tauchonki, 27 Nov 2026: 60 workers cycling every two to three minutes).
+# A memory-limited allowance changes at most once per RAMP_INTERVAL seconds, and grows by at most
+# ceil(maximum / RAMP_STEPS) at a time. Restoring every worker at once started dozens of rounds
+# whose surveys alone took the headroom back below the reserve; they then stopped before inference
+# and admission paused again (tauchonki, 27 Nov 2026: 60 workers cycling every two to three minutes).
 RAMP_STEPS = 6
 RAMP_INTERVAL = 30
+# Memory the allowance counts for each worker: the workers slice's pinned memory per round under
+# way, never below WORKER_FOOTPRINT (also the figure without a measurement) nor above
+# WORKER_FOOTPRINT_MAX. Live on 20 Dec 2026 the slice held 0.7 to 1.6 GiB per round on tauchonki,
+# chungus4 and chungus5; a fix or roadmap round peaks at 2 to 6 GiB, a review at 0.3 (ref-445).
+WORKER_FOOTPRINT = 2 * GIB
+WORKER_FOOTPRINT_MAX = 6 * GIB
+# Fewer rounds than this under way make the per-round average too noisy to use.
+FOOTPRINT_MIN_ROUNDS = 4
+# Decision states that mean the allowance is limited by memory. "ramping" is the name a controller
+# before proportional admission gave its recovery, read from its status on a live handover.
+MEMORY_LIMITED_STATES = ("reduced", "ramping")
+
+
+def worker_footprint(memory, statuses, *, now):
+    """Memory one worker's round is counted at: see WORKER_FOOTPRINT."""
+    rounds = 0
+    for status in statuses or ():
+        if not isinstance(status, dict) or status.get("alive") is not True or status.get("state") in IDLE_STATES:
+            continue
+        # A dead wrapper can leave alive=True behind; only a fresh heartbeat counts.
+        beat = status.get("heartbeat_at")
+        if type(beat) in (int, float) and abs(now - beat) <= ADMISSION_HEARTBEAT_SECONDS:
+            rounds += 1
+    pinned = (memory or {}).get("pinned")
+    if type(pinned) is not int or rounds < FOOTPRINT_MIN_ROUNDS:
+        return WORKER_FOOTPRINT
+    return min(WORKER_FOOTPRINT_MAX, max(WORKER_FOOTPRINT, pinned // rounds))
 
 
 class Scaler:
+    """The worker allowance: the configured maximum, reduced in proportion to a memory shortfall.
+
+    Below the reserve (`worker_headroom`, which keeps CI's two-file compiler start), the allowance
+    drops by one worker per footprint of shortfall: at once when a shortfall begins or deepens,
+    and again each RAMP_INTERVAL it lasts without a break, so a lasting shortfall still reaches 0
+    while a dip costs only the workers it needs. The cut is credited until the headroom has stayed
+    at or above the reserve for a RAMP_INTERVAL: dips in between cut only for what is deeper.
+    At or above the reserve the allowance grows, every RAMP_INTERVAL after its last change, by one
+    worker per footprint of headroom above the reserve, at most ceil(maximum / RAMP_STEPS) at a
+    time and never past the maximum. Within one footprint of the reserve it holds. Rounding cuts up
+    and growth down, the one-footprint band and the interval keep it from oscillating. Before this,
+    any dip paused every worker and recovery needed 6.3 GiB above the reserve, so hosts got their
+    full allowance 5 to 21% of the time while above the reserve 38 to 82% of it (ref-445, 20 Dec
+    2026).
+
+    A pause for the workers' own hard limit (`memory_pause`) or a missing memory measurement
+    still takes the allowance to 0; it then grows back the same way. Other pauses (disabled,
+    draining, lease, schedule, disk) restore the allowance at once unless memory was already
+    limiting it, and keep that memory limit while they last. Every decision records the memory
+    limit (`memory_limited`, `memory_target`, `changed_at`, `shortfall_workers`, `short_since`) so a restarted
+    controller resumes it whatever else paused admission.
+    """
+
     def __init__(self, previous=None):
+        previous = previous or {}
         self.target = 0
         self.decision = {}
-        self.next_increase_at = None
-        # A restart or live handover resumes a memory recovery the previous controller left.
-        # Its last decision is the only record; a paused one with a memory reason, or a ramp.
-        decision = (previous or {}).get("worker_admission") or {}
-        self.ramping = decision.get("state") == "ramping" or (
-            decision.get("state") == "paused" and bool((previous or {}).get("memory_pressure"))
-        )
+        # When the memory-limited allowance last changed, and the shortfall (in workers) it was cut for.
+        self.changed_at = None
+        self.cut_for = None
+        # Since when the headroom has been continuously under, or at and above, the reserve.
+        self.short_since = None
+        self.clear_since = None
+        # Whether the last step found the headroom under the reserve.
+        self.short = False
+        decision = previous.get("worker_admission") or {}
+        if not isinstance(decision, dict):
+            decision = {}
+        if decision.get("memory_limited") is True:
+            target = decision.get("memory_target")
+            self.limited = True
+        else:
+            # A controller from before proportional admission: a ramping decision, or a paused one
+            # with a memory reason; it resumes from the allowance that controller published.
+            target = previous.get("active_worker_limit")
+            self.limited = decision.get("state") in MEMORY_LIMITED_STATES or (
+                decision.get("state") == "paused" and bool(previous.get("memory_pressure"))
+            )
+        if self.limited:
+            self.target = target if type(target) is int and target > 0 else 0
+            changed = decision.get("changed_at")
+            due = decision.get("next_increase_at")
+            if type(changed) in (int, float):
+                self.changed_at = changed
+            elif decision.get("state") == "ramping" and type(due) in (int, float):
+                self.changed_at = due - RAMP_INTERVAL
+            cut = decision.get("shortfall_workers")
+            self.cut_for = cut if type(cut) is int and cut > 0 else None
+            since = decision.get("short_since")
+            self.short_since = since if type(since) in (int, float) else None
 
-    def _result(self, state, reason, next_increase_at=None, next_worker_limit=None):
+    def _result(self, published, state, reason, next_increase_at=None, next_worker_limit=None):
+        # `target` is the memory allowance while memory limits it; `published` what other pauses
+        # and the ceiling leave of it.
         self.decision = dict(
             state=state,
             reason=reason,
@@ -1788,41 +2073,110 @@ class Scaler:
             cpu_idle_required=0,
             next_increase_at=next_increase_at,
             next_worker_limit=next_worker_limit,
+            memory_limited=self.limited,
+            memory_target=self.target if self.limited else None,
+            changed_at=self.changed_at if self.limited else None,
+            shortfall_workers=self.cut_for if self.limited else None,
+            short_since=self.short_since if self.limited else None,
         )
-        return self.target, reason
+        return published, reason
 
-    def step(self, *, now, enabled, ci_busy, available, reserve, idle, maximum, pause_reason=None, memory_pause=False):
-        if not enabled or available < reserve:
-            self.target = 0
-            if memory_pause or (enabled and available < reserve):
-                self.ramping = True
-            reason = pause_reason or (
-                "workers disabled or host draining" if not enabled else "host memory headroom below reserve"
+    def hold(self, limit):
+        """Another cap (the stale runner list's) bound the published allowance below this one.
+
+        While memory is short, cuts are from what was actually published, so lifting that cap does
+        not release workers the shortfall should have cut.
+        """
+        if self.limited and self.short and limit < self.target:
+            self.target = limit
+            self.decision["memory_target"] = limit
+
+    def step(self, *, now, enabled, ci_busy, available, reserve, idle, maximum, pause_reason=None, memory_pause=False,
+             footprint=WORKER_FOOTPRINT):
+        footprint = max(1, int(footprint))
+        self.short = False
+        if not enabled:
+            if memory_pause:
+                self.limited = True
+                self.changed_at = now
+                self.cut_for = None
+                self.target = 0
+            # A memory limit in force is kept, not published, while another pause lasts.
+            return self._result(0, "paused", pause_reason or "workers disabled or host draining")
+        increment = max(1, -(-maximum // RAMP_STEPS))
+        paced = self.changed_at is not None and now < self.changed_at + RAMP_INTERVAL
+        detail = (f"{available / GIB:.1f} GiB available against a {reserve / GIB:.1f} GiB reserve"
+                  f" at {footprint / GIB:.1f} GiB per worker")
+        if available < reserve:
+            self.short = True
+            self.clear_since = None
+            if self.short_since is None:
+                self.short_since = now
+            # The cut is from the allowance in force: the maximum unless memory already limits it
+            # (a zero ceiling from a lease, schedule or disk pause leaves that allowance as it was).
+            if not self.limited:
+                base = maximum
+            else:
+                base = min(self.target, maximum) if maximum else self.target
+            needed = -(-(reserve - available) // footprint)
+            lasting = now >= max(self.short_since, self.changed_at or self.short_since) + RAMP_INTERVAL
+            if self.cut_for is None or lasting:
+                cut = needed
+            else:
+                cut = max(0, needed - self.cut_for)
+            if cut:
+                self.target = max(0, base - cut)
+                self.cut_for = needed if self.cut_for is None or lasting else max(self.cut_for, needed)
+                self.changed_at = now
+            else:
+                self.target = base
+            self.limited = True
+            published = min(self.target, maximum)
+            if not published:
+                return self._result(0, "paused", pause_reason or (
+                    "configured worker ceiling is zero" if not maximum
+                    else f"host memory headroom below reserve: {detail}; 0 of {maximum} workers allowed"
+                ))
+            return self._result(
+                published, "reduced",
+                f"host memory headroom below reserve: {detail}; {published} of {maximum} workers allowed",
             )
-            return self._result("paused", reason)
-        if self.ramping and not maximum:
-            # Another policy closed admission; keep the pending memory recovery.
-            self.target = 0
-            return self._result("paused", pause_reason or "configured worker ceiling is zero")
-        if self.ramping:
-            increment = max(1, -(-maximum // RAMP_STEPS))
-            if self.target == 0 or now >= self.next_increase_at:
-                self.target = min(maximum, self.target + increment)
-                self.next_increase_at = now + RAMP_INTERVAL
-            self.target = min(self.target, maximum)
+        self.short_since = None
+        if self.clear_since is None:
+            self.clear_since = now
+        if now >= self.clear_since + RAMP_INTERVAL:
+            # At or above the reserve for a whole interval: the shortfall is over.
+            self.cut_for = None
+        if self.limited and not maximum:
+            # Another policy closed admission; keep the pending memory recovery as it stands.
+            return self._result(0, "paused", pause_reason or "configured worker ceiling is zero")
+        if self.limited:
+            base = min(self.target, maximum)
+            room = int((available - reserve) // footprint)
+            step = min(increment, room, maximum - base)
+            if step > 0 and not paced:
+                self.target = base + step
+                self.changed_at = now
+                self.cut_for = None
+            else:
+                self.target = base
             if self.target < maximum:
+                room = min(increment, room)
+                lead = "host memory headroom recovering" if room > 0 else "host memory headroom near reserve"
                 return self._result(
-                    "ramping",
-                    f"resuming after a memory pause: {self.target} of {maximum} workers allowed",
-                    self.next_increase_at,
-                    min(maximum, self.target + increment),
+                    self.target, "reduced" if self.target else "paused",
+                    f"{lead}: {detail}; {self.target} of {maximum} workers allowed",
+                    (self.changed_at + RAMP_INTERVAL if self.changed_at is not None else now) if room > 0 else None,
+                    min(maximum, self.target + room) if room > 0 else None,
                 )
-        self.ramping = False
+        self.limited = False
+        self.changed_at = None
+        self.cut_for = None
         # CPU scheduling gives CI first claim on contested resources. Idle CPU
         # and reclaim waits must not cap mostly network-bound inference sessions.
         self.target = maximum
         return self._result(
-            "at_ceiling" if maximum else "paused",
+            maximum, "at_ceiling" if maximum else "paused",
             "all configured workers allowed; CI has CPU priority"
             if maximum
             else (pause_reason or "configured worker ceiling is zero"),
@@ -1945,7 +2299,7 @@ def admission_order(ids, statuses, previous=(), *, now, held=()):
     stays the same size. In order it goes to:
 
     0. live workers it admitted last pass, rounds under way first, so the cohort only grows when
-       the allowance does (the memory ramp keeps pacing new work) and only changes when a worker
+       the allowance does (the memory allowance keeps pacing new work) and only changes when a worker
        dies or it shrinks; one with no status row yet keeps its place, since a worker admitted
        moments ago may not have reported;
     1. rounds holding prepared work for capacity, oldest hold first;
@@ -2404,7 +2758,8 @@ def daemon():
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
         signal.signal(signal.SIGHUP, reload_release)
-        scaler = Scaler(read(state_dir() / "status.json", {}))
+        last_status = read(state_dir() / "status.json", {})
+        scaler = Scaler(last_status)
         previous = cpu_sample()
         slots = {}
         last_github = 0
@@ -2417,7 +2772,10 @@ def daemon():
         ids = []
         manifest = None
         last_results = 0
-        memory_paused = False
+        last_attention = 0
+        # The working-set pause resumes at 85%, across a restart too.
+        memory_paused = isinstance(last_status, dict) and "worker working set near hard memory limit" in (
+            last_status.get("memory_pressure") or [])
         claims = shared_host.Heartbeat(announced_ci_busy)
         export = StatusExport()
         drives = drive_io.DriveIO()
@@ -2435,6 +2793,11 @@ def daemon():
         if (isinstance(handed, dict) and isinstance(handed.get("workers"), list)
                 and type(handed.get("expires_at")) in (int, float) and handed["expires_at"] > time.time()):
             admitted_before = [worker for worker in handed["workers"] if isinstance(worker, str)]
+            # So the first pass can order that cohort by work under way if it must shrink it.
+            try:
+                statuses = worker_statuses()
+            except (FleetError, OSError, ValueError):
+                statuses = None
         heartbeat = AdmissionHeartbeat()
         heartbeat.start()
         while not stopping:
@@ -2447,6 +2810,9 @@ def daemon():
                 if time.time() - last_results >= 60:
                     collect_ci_results(config)
                     last_results = time.time()
+                if time.time() - last_attention >= 60:
+                    attention.prepare(config)
+                    last_attention = time.time()
                 if time.time() - last_tree >= 60:
                     last_tree = time.time()
                     try:
@@ -2568,25 +2934,36 @@ def daemon():
                     repair_memory = refresh_repair_memory()
                 except (OSError, ValueError, KeyError) as exc:
                     repair_memory = dict(error=f"repair memory.high refresh failed: {exc}")
-                pressure = memory_pressure(memory, caps, recovering=memory_paused, reserve=reserve) if memory else []
-                memory_paused = bool(pressure)
+                # Host headroom under the reserve reduces the allowance in proportion (Scaler), with
+                # its own pacing in place of the resume margin; the workers' hard limit pauses them all.
+                pressure = memory_pressure(memory, caps, recovering=memory_paused, reserve=reserve,
+                                           headroom_margin=False) if memory else []
+                hard = [item for item in pressure if item != "host memory headroom low"]
+                if not caps.get("memory_total"):
+                    # resources() could not read the host: no shortfall to reduce in proportion to.
+                    hard.insert(0, "host memory measurement unavailable")
+                    pressure = [*hard, *(item for item in pressure if item not in hard)]
+                memory_paused = bool(hard)
                 pause_reason = (
-                    "; ".join(pressure) if pressure else ("worker admission lease expired" if lease_expired else outside or disk)
+                    "; ".join(hard) if hard else ("worker admission lease expired" if lease_expired else outside or disk)
                 )
                 target, reason = scaler.step(
                     now=time.time(),
-                    enabled=config["workers_enabled"] and not pressure,
+                    enabled=config["workers_enabled"] and not hard,
                     ci_busy=busy,
                     available=caps["memory_available"],
                     reserve=reserve,
                     idle=idle,
                     maximum=maximum,
                     pause_reason=pause_reason,
-                    memory_pause=bool(pressure),
+                    memory_pause=bool(hard),
+                    footprint=worker_footprint(memory, statuses, now=time.time()),
                 )
-                # Capped after the scaler, so a memory ramp it is part way through keeps its pace.
+                # Capped after the scaler, so a memory recovery it is part way through keeps its pace;
+                # a shortfall's cuts are from the held count (Scaler.hold).
                 if grace.limit(target) < target:
                     target = grace.limit(target)
+                    scaler.hold(target)
                     reason = f"CI runner list unavailable; holding admission at {target} workers"
                 deadline = grace.deadline(config)
                 with locked(state_dir() / "worker-definitions.lock"):
@@ -2726,6 +3103,7 @@ def status_report(config):
         status=read(state_dir() / "status.json", {}),
         activity=activity.cached(config["machine_id"]),
         ci_overview=ci_overview.cached(config),
+        **({"attention": needs} if (needs := attention.prepared()) or attention.enabled(config) else {}),
     )
 
 
@@ -2851,6 +3229,8 @@ def rpc(payload):
                       memory_budget_gib=payload.get("memory_budget_gib"))
     if action == "focus":
         return focus.configure(payload)
+    if action == "attention":
+        return attention.host_action(payload)
     if action == "slots":
         return configure_slots(payload)
     if action == "targets":
@@ -2869,6 +3249,8 @@ def rpc(payload):
         return set_infra_slots(payload["count"], payload.get("pr_slots"))
     if action == "drain":
         return drain()
+    if action == "clear-halt":
+        return clear_halt(payload.get("worker"))
     if action == "budget":
         return budget(payload)
     if action == "snapshot":
