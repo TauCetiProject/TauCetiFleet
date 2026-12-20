@@ -146,7 +146,29 @@ def memory_pressure(memory, caps, *, recovering=False, reserve=None, headroom_ma
         reasons.append("worker working set near hard memory limit")
     # Reclaim PSI includes throttling against MemoryHigh and is not evidence of
     # host exhaustion. Let the kernel reclaim cache without pausing API work.
+    # The controller's allowance reads the host's own "full" PSI (host_memory_psi) instead.
     return reasons
+
+
+def host_memory_psi(path=None):
+    """The host's memory pressure: the "full" line's avg10, avg60 and avg300 (percent of wall time
+    every non-idle task stalled on memory), or None when it cannot be read or parsed.
+
+    TAUCETI_FLEET_MEMORY_PSI names another file to read (the test suite points it at none).
+    """
+    path = path or os.environ.get("TAUCETI_FLEET_MEMORY_PSI") or "/proc/pressure/memory"
+    try:
+        for line in Path(path).read_text().splitlines():
+            name, *fields = line.split()
+            if name == "full":
+                values = dict(field.split("=", 1) for field in fields)
+                psi = {key: float(values[key]) for key in ("avg10", "avg60", "avg300")}
+                if all(0 <= value <= 100 for value in psi.values()):
+                    return psi
+                return None
+    except (OSError, ValueError, KeyError):
+        return None
+    return None
 
 
 def resources():
