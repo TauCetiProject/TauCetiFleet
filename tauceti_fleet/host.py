@@ -16,6 +16,7 @@ from pathlib import Path
 
 from . import (
     activity,
+    attention,
     capacity,
     ci,
     ci_overview,
@@ -203,6 +204,8 @@ def configure(payload):
         "pace",
         "progress_repo",
         "progress_ref",
+        "incidents",
+        "hold_declined",
         "slots",
         "runner_group_id",
         "github_state_url",
@@ -227,9 +230,11 @@ def configure(payload):
         raise FleetError("credentials must be a JSON object")
     current = host_config()
     capacity.staging_slots(dict(current, **updates))
+    attention.validate(updates)
     if updates.get("slots") is not None:
         updates["slots"] = slot_groups.validate(updates["slots"])
     loadable_workers(dict(current, **updates))
+    definition_env(dict(current, **updates))
     # Worker definition settings apply between rounds, like `workers`; the rest need a drain. Slot groups
     # change live too: the worker manager holds an agent or phase edit until the round ends.
     live = {"max_open_prs", "author_model", "author_effort", "github_state_url", "slots"}
@@ -265,7 +270,14 @@ def configure(payload):
             os.fsync(stream.fileno())
         os.replace(temporary, path)
         updates[key] = str(path)
-    value = update_host(validate=lambda merged: (capacity.staging_slots(merged), loadable_workers(merged)), **updates)
+    def validate(config):
+        # The checks above read an unlocked snapshot; a concurrent `workers --env` may have changed
+        # worker_env since. Recheck under the host.json lock.
+        capacity.staging_slots(config)
+        loadable_workers(config)
+        definition_env(config)
+
+    value = update_host(validate=validate, **updates)
     if not value["ci_allowed"]:
         value = update_host(ci_enabled=False)
     if value["workers_enabled"]:
@@ -664,9 +676,12 @@ def definition_env(config, shared_attempts=True):
             if name in env:
                 raise FleetError(f"{key} sets {name}; remove it from the worker environment")
             env[name] = config[key]
+    env.update(attention.worker_env(config))
     # The worker refuses to load a definition whose env table is larger than this.
     if sum(len(k) + len(v) + 2 for k, v in env.items()) > 16 * 1024:
-        raise FleetError("worker_env and the variables Fleet adds to it exceed 16 KB; shorten worker_env")
+        raise FleetError(
+            "worker_env and the progress and incident variables Fleet adds to it exceed 16 KB; shorten worker_env"
+        )
     return env
 
 
@@ -1668,6 +1683,7 @@ def set_worker_policy(payload):
         config = {**config, **changes}
         loadable_workers(config)
         _preferences_within_maintenance(config)
+        definition_env(config)
         if forgejo_checked and config.get("forgejo_workers", 0) > config["max_workers"]:
             raise FleetError("Forgejo worker count exceeds the worker maximum; lower --forgejo-workers with --max")
         if tending_checked:
@@ -2557,6 +2573,7 @@ def daemon():
         ids = []
         manifest = None
         last_results = 0
+        last_attention = 0
         memory_paused = False
         export = StatusExport()
         drives = drive_io.DriveIO()
@@ -2585,6 +2602,9 @@ def daemon():
                 if time.time() - last_results >= 60:
                     collect_ci_results(config)
                     last_results = time.time()
+                if time.time() - last_attention >= 60:
+                    attention.prepare(config)
+                    last_attention = time.time()
                 if time.time() - last_tree >= 60:
                     last_tree = time.time()
                     try:
@@ -2860,6 +2880,7 @@ def status_report(config):
         status=read(state_dir() / "status.json", {}),
         activity=activity.cached(config["machine_id"]),
         ci_overview=ci_overview.cached(config),
+        **({"attention": needs} if (needs := attention.prepared()) or attention.enabled(config) else {}),
     )
 
 
@@ -2985,6 +3006,8 @@ def rpc(payload):
                       memory_budget_gib=payload.get("memory_budget_gib"))
     if action == "focus":
         return focus.configure(payload)
+    if action == "attention":
+        return attention.host_action(payload)
     if action == "slots":
         return configure_slots(payload)
     if action == "targets":
