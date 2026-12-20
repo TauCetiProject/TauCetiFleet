@@ -585,7 +585,9 @@ recovered estimate subsets remain available in JSON.
 
 `tauceti-fleet workers HOST --max N` sets the worker admission ceiling while CI
 stays active. Zero pauses new work; admitted paid sessions finish. Existing live
-worker definitions are retained when lowering the ceiling.
+worker definitions are retained when lowering the ceiling, and their workers keep
+running and waiting for admission, since the ceiling is a pause that is raised
+again. A shrunk [slot group](#slot-groups) does stop the workers it gives up.
 
 `tauceti-fleet status HOST` reports the configured ceiling, current admissions,
 worker states and resource measurements. "Starting new work" shows how many workers
@@ -596,6 +598,46 @@ and memory-reclaim stalls do not reduce admissions: mostly network-bound API
 sessions can keep running while CI builds. CI has CPUWeight 1000 and workers 10. This prioritizes CPU contention; I/O and
 memory-bandwidth isolation are not provided. CI throughput must be measured
 under representative load; scheduling weights alone do not guarantee a runtime.
+
+A worker that TauCetiWorker stops for its identity on a forge is listed by
+`status` as `halted (<forge> <reason>)` with the worker's description and what
+to put right first. On GitHub the reasons are a login other than
+`github_account` (`identity-mismatch`), a rejected token (`invalid-credentials`)
+and a suspended or locked account (`account-halt`); on a Forgejo source they are
+a user other than `TAUCETI_FORGEJO_USER_ID`, a rejected token, and a refused
+account or a token without `read:user`. A worker release from before Forgejo
+identity checks writes the reason without its forge, which `status` reads as
+GitHub's. `status --json` carries `halt_reason`, `halt_forge` and
+`failure_reason` on that worker's entry under `status.workers`. The worker
+manager does not start a halted worker again by itself. Once the account is in
+order:
+
+```sh
+tauceti-fleet clear-halt big-server                    # every halted worker on the host
+tauceti-fleet clear-halt big-server fleet-1a2b3c4d-2   # one worker
+```
+
+For each worker this runs `tauceti workers clear-halt ID` (`tauceti work
+--worker-id ID --clear-halt` with a worker release that lacks it) and `tauceti
+workers restart ID` on the host, with the worker runtime the running manager was
+started from and, where its process shows it, that manager's environment in place
+of Fleet's own; it requires that manager to be running. The fallback adds the
+worker definition's `env`, so a data root set in `worker_env`, or only in the
+manager's environment, names the same `halt.json` the worker reads. When the
+manager's environment cannot be read, `clear-halt` refuses unless every worker
+it clears uses the worker's own clear and its runner reported the `halt.json` it
+stopped on, which that clear removes whatever its environment. A restarted worker gets its
+GitHub token from the manager, which reads `github_token_file` when it starts, so
+after that file is replaced `clear-halt` refuses for a GitHub halt until
+`systemctl --user restart tauceti-fleet-workers.service` has run on the host. That
+restart leaves scoped workers running (see below); a worker whose status shows
+degraded isolation runs inside the manager's service and its round ends with it.
+A Forgejo source reads its token file (`TAUCETI_FORGEJO_TOKEN_FILE`, by default
+the `~/.config/tauceti-forgejo/worker-token` that `--forgejo-workers` requires)
+at every identity check, so a Forgejo halt needs only `clear-halt` once that
+file holds the new token.
+A worker whose account is still wrong halts again. Worker releases without identity halts never
+report the state, and `clear-halt` then finds nothing to clear.
 
 Each worker runs in an independent systemd scope inside the same worker slice;
 memory remains pooled. A manager-service restart preserves scoped workers. Scope
@@ -1275,10 +1317,15 @@ the nine. The worker manager restarts a worker whose `agent` or `only` changed
 once its round in flight finishes. Fleet admits a
 worker whose agent or phases were rewritten, including by `--clear`, only once
 its live status shows the new ones, so one that has not started yet waits for
-its first pass after it does. A group that
-shrinks gives up admissions and keeps its definitions, as lowering
-`workers --max` does, and a group that grows later takes those definitions
-before any is added.
+its first pass after it does.
+
+A group that shrinks gives up admissions and keeps its definitions, so no
+other worker's id changes. A definition left outside every group is written
+`enabled = false` once its worker is neither admitted nor in a round, and the
+worker manager then stops that worker; one in a round finishes it first. The
+definition stays disabled until a group that grows takes it, before any
+definition is added, and its worker starts again. `slots` lists these workers
+under `outside`, as `stopped` or `finishing`. `--clear` enables them all again.
 
 The counts say how many slots exist; `workers --max` remains the admission
 ceiling, so raise it when the groups total more. A ceiling below the total
@@ -1290,7 +1337,9 @@ takes its share from the admitted slots whose phases include `roadmap`.
 Groups and `--maintenance-workers` both set work phases, so a host takes one or
 the other: give the maintenance slots a group with their roles instead. The
 both-forge and forge-preference counts still apply to the lowest-numbered slots,
-whatever group holds them.
+whatever group holds them, and pass over the definitions outside every group:
+`--both-forge-workers 12` means twelve workers that a group holds. A definition
+outside every group keeps the forge settings it was last written with.
 
 ## Target lists
 
