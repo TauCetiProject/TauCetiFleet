@@ -21,7 +21,8 @@ scripts) and restores CI's published outputs with ``lake build --no-build``. The
 host then checks structure (types, owners, modes, links) and records the inventory. A guest's
 lease is taken under the collection lock before its unit starts and released only after the unit
 and all its processes have gone. Guests see one leased entry, bound read-only at
-``/opt/tauceti-shared-tree``.
+``/opt/tauceti-shared-tree``. When its job starts, the guest asks for the newest entry: if a newer
+one was published since, it is leased the same way and bound over the first (``refresh``).
 """
 
 import gzip
@@ -248,6 +249,19 @@ def lease(instance):
             pass
         return dict(entry=entry, path=str(root() / "entries" / entry), commit=ready.get("commit"),
                     key_digest=ready.get("key_digest"))
+
+
+def refresh(instance, current):
+    """Lease the newest entry for a running guest whose job is starting; None if it holds it.
+
+    A guest leases when it is staged, which can be well before its job reaches the tree: an
+    entry published in between would otherwise go unused. The guest keeps its earlier lease,
+    still bound beneath the new one, until cleanup releases every lease it holds.
+    """
+    leased = lease(instance)
+    if leased is None or leased["entry"] == (current or {}).get("entry"):
+        return None
+    return leased
 
 
 def release(instance):
