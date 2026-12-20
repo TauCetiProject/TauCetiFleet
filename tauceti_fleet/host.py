@@ -159,7 +159,8 @@ def data_dir_in_use(config):
     if config.get("data_dir"):
         return Path(config["data_dir"]).expanduser()
     try:
-        unit = (units() / "tauceti-fleet.service").read_text()
+        # Not units(), which creates the directory: a Mac host has no systemd units to read.
+        unit = (Path.home() / ".config/systemd/user/tauceti-fleet.service").read_text()
     except OSError:
         unit = ""
     for line in unit.splitlines():
