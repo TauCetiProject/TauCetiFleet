@@ -329,6 +329,12 @@ def worker_headroom(caps, *, ci_busy=False):
     return reserve
 
 
+def admission_reserve(config, caps, *, ci_busy=False):
+    """The reserve worker admission keeps: worker_headroom, at its CI-idle level on a host
+    that opts in (capacity.IDLE_RESERVE) even while CI is busy."""
+    return worker_headroom(caps, ci_busy=ci_busy and not capacity.idle_reserve(config))
+
+
 def worker_cache_headroom(caps, *, ci_busy=False):
     """Headroom the worker slice's memory.high leaves for active CI: one worst-case Lean file.
 
@@ -1305,6 +1311,25 @@ def set_nightly_yield(setting):
     return dict(ci_pr_yields_to_nightly=capacity.nightly_yield(config),
                 nightly_slots=capacity.nightly_slots(config),
                 nightly_busy=nightly_busy(config))
+
+
+def set_idle_reserve(setting):
+    """Show, or switch live, whether worker admission keeps the CI-idle reserve while CI is busy.
+
+    The controller reads it on its next pass; no worker, guest or slot is restarted, and
+    the worker slice's memory.high is unchanged. `setting` is "on", "off" or None (show).
+    """
+    if setting is not None:
+        if setting not in ("on", "off"):
+            raise FleetError("Choose --on or --off")
+        update_host(validate=capacity.validate_idle_reserve, **{capacity.IDLE_RESERVE: setting == "on"})
+        event("worker_idle_reserve_setting", value=setting)
+    config = host_config()
+    caps = resources()
+    gib = lambda value: round(value / GIB, 1)
+    return dict(worker_idle_reserve_during_ci=capacity.idle_reserve(config),
+                reserve_ci_idle_gib=gib(worker_headroom(caps)),
+                reserve_ci_busy_gib=gib(admission_reserve(config, caps, ci_busy=True)))
 
 
 def reserve_staging(maximum, memory_gib=None):
@@ -2835,7 +2860,7 @@ def daemon():
                     if manifest != written:
                         manifest = written
                         start_workers()
-                reserve = worker_headroom(caps, ci_busy=busy)
+                reserve = admission_reserve(config, caps, ci_busy=busy)
                 maximum = config["max_workers"]
                 lease = read(state_dir() / "worker-admission-lease.json")
                 lease_expired = lease is not None and time.time() >= lease.get("expires_at", 0)
@@ -3021,6 +3046,7 @@ def status_report(config):
         ci_staging_memory_gib=config.get("ci_staging_memory_gib"),
         ci_staging_reservation_error=capacity.reservation(config)[1],
         ci_pr_yields_to_nightly=capacity.nightly_yield(config),
+        worker_idle_reserve_during_ci=capacity.idle_reserve(config),
         ci_enrolled=bool(config.get("ci_broker_url")),
         workers_enabled=config["workers_enabled"],
         max_workers=config["max_workers"],
@@ -3125,6 +3151,8 @@ def rpc(payload):
         return dict(ci_tree.status(), enabled=ci_tree.enabled(config), slots=ci_tree.slots(config))
     if action == "nightly-yield":
         return set_nightly_yield(payload.get("setting"))
+    if action == "idle-reserve":
+        return set_idle_reserve(payload.get("setting"))
     if action == "configure":
         return configure(payload)
     if action == "enroll":

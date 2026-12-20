@@ -84,6 +84,13 @@ def parser():
     switch.add_argument("--on", dest="setting", action="store_const", const="on")
     switch.add_argument("--off", dest="setting", action="store_const", const="off")
     yielding.add_argument("--json", action="store_true")
+    idle = sub.add_parser("idle-reserve",
+                          help="show or switch whether worker admission keeps the CI-idle memory reserve while CI is busy")
+    idle.add_argument("host")
+    switch = idle.add_mutually_exclusive_group()
+    switch.add_argument("--on", dest="setting", action="store_const", const="on")
+    switch.add_argument("--off", dest="setting", action="store_const", const="off")
+    idle.add_argument("--json", action="store_true")
     reserve = sub.add_parser("reserve-staging", help="reserve CI slots for staging as current guests finish")
     reserve.add_argument("host")
     reserve.add_argument("--slots", dest="maximum", type=int, required=True)
@@ -509,7 +516,7 @@ def main(argv=None, *, _status_results=None, _standalone=False):
                     payload["worker_env"] = changes
             if args.command == "ci-tree":
                 payload.update(setting=args.setting, slots=args.slots)
-            if args.command == "nightly-yield":
+            if args.command in ("nightly-yield", "idle-reserve"):
                 payload.update(setting=args.setting)
             if args.command == "infra-slots":
                 payload.update(count=args.count)
@@ -705,6 +712,8 @@ def main(argv=None, *, _status_results=None, _standalone=False):
                     if value.get("ci_pr_yields_to_nightly"):
                         print("Shared CI slots yield to the nightly: " + ("nightly running, no new guests start"
                               if status.get("ci_pr_yielding_to_nightly") else "nightly not running"))
+                    if value.get("worker_idle_reserve_during_ci"):
+                        print("Worker admission keeps the CI-idle memory reserve while CI is busy")
                     if value.get("ci_staging_reservation_error"):
                         print("Staging reservation invalid: " + value["ci_staging_reservation_error"])
                     memory = status.get("worker_memory")

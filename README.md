@@ -492,6 +492,18 @@ lasts; a lasting shortfall takes the allowance to 0. Existing rounds keep
 running and the hard worker memory limit remains unchanged; when CI finishes,
 workers return to the ordinary host headroom policy.
 
+A host can keep the CI-idle reserve (10% of host RAM, at least 4 GiB; 12.5 GiB on
+tauchonki) for worker admission while CI is busy:
+`tauceti-fleet idle-reserve HOST --on` (`--off` to stop, no flag to show the setting
+and both reserves). It sets `worker_idle_reserve_during_ci` in `host.json`, is off by
+default, and applies live on the controller's next pass: no drain, no restart of
+workers or guests. Only the admission reserve moves. The worker slice's memory.high
+still leaves CI one worst-case Lean file, and CI's own compiler start check is
+unchanged, so a busy guest may wait to start a compile while workers hold the
+difference. `tauceti-fleet status` shows when it is on. It was added for tauchonki
+(decision 473), where about 23 GiB of kernel memory that MemAvailable does not count held
+admission at 0 of 60 workers with memory PSI near 0 (December 2026).
+
 Workers start one at a time, at most one per minute, up to eight by default.
 Memory pressure stops new admissions; an active CI build limits fresh worker
 rounds. Already-admitted paid sessions finish. A stale/missing controller policy

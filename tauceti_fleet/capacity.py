@@ -198,6 +198,26 @@ def nightly_yield(config):
     return config.get(NIGHTLY_YIELD) is True
 
 
+# Opt-in, per host: worker admission keeps the CI-idle reserve (10% of host RAM, at least
+# 4 GiB) while a CI guest is busy, instead of CI's two-file compiler start plus 1 GiB.
+# Only admission moves: the worker slice's memory.high still leaves CI one worst-case
+# file, and CI's own start check is unchanged, so a guest may wait to start a compile
+# while workers hold the difference. Added for tauchonki (decision 473): about 23 GiB of kernel
+# memory that MemAvailable does not count held admission at 0 of 60 workers with
+# memory PSI near 0 (20 Dec 2026).
+IDLE_RESERVE = "worker_idle_reserve_during_ci"
+
+
+def validate_idle_reserve(config):
+    if type(config.get(IDLE_RESERVE, False)) is not bool:
+        raise FleetError(f"{IDLE_RESERVE} must be true or false")
+
+
+def idle_reserve(config):
+    """Whether worker admission keeps the CI-idle reserve while CI is busy; anything but true is off."""
+    return config.get(IDLE_RESERVE) is True
+
+
 def nightly_slots(config):
     """Protected nightly slot numbers; none when the protected slot map is invalid."""
     try:
