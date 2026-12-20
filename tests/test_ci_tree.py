@@ -472,6 +472,88 @@ class Pool(unittest.TestCase):
             self.assertNotIn("shared_tree", store.read(other / "native.json"))
 
 
+    def test_refresh_leases_a_newer_entry_and_keeps_the_first(self):
+        older = self.entry("20261125T010000Z")
+        first = ci_tree.lease(INSTANCE)
+        self.assertIsNone(ci_tree.refresh(INSTANCE, first))
+        newer = self.entry("20261125T020000Z")
+        self.entry("20261125T030000Z")
+        third = self.entry("20261125T040000Z")
+        value = ci_tree.refresh(INSTANCE, first)
+        self.assertEqual(value["entry"], third)
+        # The first entry stays bound beneath the new one until cleanup: both leases hold.
+        self.assertEqual(ci_tree.leases(older), [INSTANCE])
+        self.assertEqual(ci_tree.leases(third), [INSTANCE])
+        self.instance(INSTANCE)
+        self.assertEqual(ci_tree.collect(), [newer])
+        ci_tree.release(INSTANCE)
+        self.assertEqual(ci_tree.leases(older) + ci_tree.leases(third), [])
+
+    def guest(self, shared_tree):
+        directory = store.state_dir() / "vms" / INSTANCE
+        (directory / "control").mkdir(parents=True)
+        store.atomic(directory / "native.json", dict(image={}, **({"shared_tree": shared_tree} if shared_tree else {})))
+        return directory
+
+    def test_job_start_binds_the_newest_entry_over_the_guests(self):
+        self.entry("20261125T010000Z")
+        first = ci_tree.lease(INSTANCE)
+        directory = self.guest(first)
+        newer = self.entry("20261125T020000Z")
+        calls = []
+        with patch.object(native_runner, "run", side_effect=lambda args, **kw: calls.append([str(a) for a in args])):
+            answer = native_runner.refresh_shared_tree(directory, 4242, "ab" * 8)
+        self.assertEqual([c[:6] for c in calls], [[sys.executable, "-m", "tauceti_fleet.native_runner", "inject", "4242",
+                                                    str(ci_tree.root() / "entries" / newer)]])
+        self.assertEqual((answer["refreshed"], answer["entry"], answer["previous"]), (True, newer, first["entry"]))
+        self.assertEqual(store.read(directory / f"control/shared-tree-lease-{'ab' * 8}.json")["request"], "ab" * 8)
+        self.assertEqual(os.stat(directory / f"control/shared-tree-lease-{'ab' * 8}.json").st_mode & 0o777, 0o644)
+        native = store.read(directory / "native.json")
+        self.assertEqual((native["shared_tree"]["entry"], native["shared_tree_at_start"]["entry"]), (newer, first["entry"]))
+        self.assertEqual(ci_tree.leases(newer), [INSTANCE])
+        self.assertEqual(ci_tree.leases(first["entry"]), [INSTANCE])
+        # Asked again with nothing newer: nothing to bind.
+        with patch.object(native_runner, "run") as again:
+            answer = native_runner.refresh_shared_tree(directory, 4242, "cd" * 8)
+            again.assert_not_called()
+        self.assertEqual((answer["refreshed"], answer["reason"], answer["entry"]), (False, "newest", newer))
+
+    def test_job_start_refresh_needs_a_lease_and_survives_a_failed_bind(self):
+        self.entry("20261125T010000Z")
+        directory = self.guest(None)
+        with patch.object(native_runner, "run") as runner:
+            self.assertEqual(native_runner.refresh_shared_tree(directory, 1, "ab" * 8)["reason"], "not-leased")
+            runner.assert_not_called()
+        (directory / "native.json").unlink()
+        shutil.rmtree(directory)
+        first = ci_tree.lease(INSTANCE)
+        directory = self.guest(first)
+        self.entry("20261125T020000Z")
+        with patch.object(native_runner, "run", side_effect=FleetError("python3 exited 1")):
+            answer = native_runner.refresh_shared_tree(directory, 1, "ab" * 8)
+        self.assertFalse(answer["refreshed"])
+        self.assertIn("python3 exited 1", answer["reason"])
+        # The guest still uses its first entry, so the record keeps it.
+        self.assertEqual(store.read(directory / "native.json")["shared_tree"], first)
+
+    def test_a_late_refresh_leaves_the_guests_entry_alone(self):
+        self.entry("20261125T010000Z")
+        first = ci_tree.lease(INSTANCE)
+        directory = self.guest(first)
+        self.entry("20261125T020000Z")
+        with patch.object(native_runner, "run") as runner:
+            answer = native_runner.refresh_shared_tree(directory, 1, "ab" * 8, deadline=time.time() - 1)
+            runner.assert_not_called()
+        self.assertEqual((answer["refreshed"], answer["reason"]), (False, "late"))
+        self.assertEqual(store.read(directory / "native.json")["shared_tree"], first)
+
+    def test_inject_refuses_anything_but_a_pool_entry(self):
+        with self.assertRaises(FleetError):
+            native_runner.inject(1, "/etc")
+        with self.assertRaises(FleetError):
+            native_runner.inject(1, str(ci_tree.root() / "entries" / "20261125T010000Z-cccccccccccc-00000001"))
+
+
 class Inventory(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

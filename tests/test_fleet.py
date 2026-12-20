@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import re
 import shlex
 import sqlite3
 import subprocess
@@ -14,7 +15,7 @@ from unittest.mock import patch
 
 import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
-from tauceti_fleet import activity, capabilities, host, pool_activity, remote, report, store, vm
+from tauceti_fleet import activity, capabilities, host, pool_activity, remote, report, store, update, vm
 from tauceti_fleet import cli
 from tauceti_fleet.cli import main
 
@@ -500,6 +501,111 @@ class Isolated(unittest.TestCase):
             token.symlink_to("missing-token")
             with self.assertRaises(store.FleetError):
                 host.require_forgejo_credential()
+            token.unlink()
+            token.write_text("test-token\n")
+            token.chmod(0o600)
+            # A token path moved by a concurrent command after the early check is checked under the lock.
+            real_update = store.update_host
+            def moved_meanwhile(**changes):
+                real_update(worker_env={"TAUCETI_FORGEJO_TOKEN_FILE": str(self.root / "moved-token")})
+                return real_update(**changes)
+            with (patch.object(host, "require_source_selection_support"),
+                  patch.object(host, "update_host", side_effect=moved_meanwhile)):
+                with self.assertRaisesRegex(store.FleetError, "moved-token"):
+                    host.set_worker_policy(dict(forgejo_workers=1))
+            self.assertEqual(store.host_config().get("forgejo_workers", 0), 0)
+
+    def test_forgejo_slots_refuse_the_environment_the_worker_refuses(self):
+        store.update_host(max_workers=6, workers_enabled=True)
+        default = Path.home() / ".config/tauceti-forgejo/worker-token"
+        with (patch.object(host, "require_source_selection_support"),
+              patch.object(host, "require_forgejo_credential") as credential):
+            host.set_worker_policy(dict(worker_env={"TAUCETI_PR": "12"}))
+            for count in (dict(both_forge_workers=2), dict(maintenance_workers=1)):
+                with self.assertRaisesRegex(store.FleetError, "TAUCETI_PR"):
+                    host.set_worker_policy(count)
+            # Forgejo-only slots select one forge, so a numeric PR target is theirs to use.
+            host.set_worker_policy(dict(forgejo_workers=2))
+            credential.assert_called_with(default)
+            for changes, message in (
+                ({"TAUCETI_REPO": "Other/Repo"}, "TAUCETI_FORGEJO_ORIGIN in the worker environment"),
+                ({"TAUCETI_REPO": "Other/Repo", "TAUCETI_FORGEJO_ORIGIN": "https://forge.example/git"}, "HTTPS origin"),
+                ({"TAUCETI_FORGEJO_ORIGIN": "http://forge.example"}, "HTTPS origin"),
+                ({"TAUCETI_FORGEJO_ORIGIN": "https://forge.example"}, "REPOSITORY_ID"),
+                ({"TAUCETI_FORGEJO_REPO": "Other/Repo"}, "REPOSITORY_ID"),
+                ({"TAUCETI_FORGEJO_ORIGIN": "https://forge.example", "TAUCETI_FORGEJO_REPOSITORY_ID": "0"}, "REPOSITORY_ID"),
+                ({"TAUCETI_FORGEJO_ORIGIN": "https://forge.example", "TAUCETI_FORGEJO_REPOSITORY_ID": "7"}, "TOKEN_FILE"),
+                ({"TAUCETI_FORGEJO_REPO": "Owner/.."}, "OWNER/NAME"),
+                ({"TAUCETI_FORGEJO_TOKEN_FILE": "worker-token"}, "absolute"),
+                # The worker resolves the default file under each slot's own home for these spellings.
+                ({"TAUCETI_FORGEJO_ORIGIN": "https://GIT.taucetiproject.org/"}, "TOKEN_FILE"),
+                ({"TAUCETI_FORGEJO_ORIGIN": "https://git.taucetiproject.org:443"}, "TOKEN_FILE"),
+                ({"TAUCETI_FORGEJO_ORIGIN": ""}, "TOKEN_FILE"),
+            ):
+                with self.assertRaisesRegex(store.FleetError, message):
+                    host.set_worker_policy(dict(worker_env=changes))
+            self.assertEqual(store.host_config()["worker_env"], {"TAUCETI_PR": "12"})
+            host.set_worker_policy(dict(worker_env={
+                "TAUCETI_REPO": "Other/Repo", "TAUCETI_FORGEJO_ORIGIN": "https://Forge.example:443/",
+                "TAUCETI_FORGEJO_REPOSITORY_ID": "7", "TAUCETI_FORGEJO_TOKEN_FILE": "/srv/forgejo-token"}))
+            credential.assert_called_with(Path("/srv/forgejo-token"))
+            # TauCeti's own Forgejo, however its origin is spelled, needs no repository ID.
+            host.set_worker_policy(dict(worker_env={
+                "TAUCETI_REPO": None, "TAUCETI_FORGEJO_REPOSITORY_ID": None,
+                "TAUCETI_FORGEJO_ORIGIN": "https://GIT.taucetiproject.org/"}))
+            credential.assert_called_with(Path("/srv/forgejo-token"))
+            host.set_worker_policy(dict(worker_env={
+                "TAUCETI_FORGEJO_TOKEN_FILE": None, "TAUCETI_FORGEJO_ORIGIN": "https://git.taucetiproject.org"}))
+            credential.assert_called_with(default)
+            # Leaving Forgejo is never refused, however wrong the stored environment is.
+            store.update_host(maintenance_workers=1, worker_env={"TAUCETI_PR": "12", "TAUCETI_REPO": "Other/Repo"})
+            host.set_worker_policy(dict(maintenance_workers=0, forgejo_workers=0))
+            store.update_host(worker_env={})
+            # The environment is rechecked under the host.json lock, against a concurrent command's change.
+            real_update = store.update_host
+            def targeted_meanwhile(**changes):
+                real_update(worker_env={"TAUCETI_PR": "12"})
+                return real_update(**changes)
+            with patch.object(host, "update_host", side_effect=targeted_meanwhile):
+                with self.assertRaisesRegex(store.FleetError, "TAUCETI_PR"):
+                    host.set_worker_policy(dict(both_forge_workers=2))
+        self.assertEqual(store.host_config().get("both_forge_workers", 0), 0)
+
+    def test_doctor_blocks_forgejo_slots_the_worker_would_refuse(self):
+        token = self.root / ".config/tauceti-forgejo/worker-token"
+        real_open = os.open
+
+        def kvm_denied(path, *args, **kwargs):
+            if path == "/dev/kvm":
+                raise PermissionError(path)
+            return real_open(path, *args, **kwargs)
+
+        def checks(protocol, **config):
+            with (
+                patch.object(Path, "home", return_value=self.root),
+                patch.object(capabilities, "worker_protocol", return_value=protocol),
+                patch.object(capabilities, "resources", return_value=dict(cpus=8, memory_total=64 * 1024**3, memory_available=64 * 1024**3)),
+                patch.object(capabilities, "run", return_value=subprocess.CompletedProcess([], 0, stdout="0")),
+                patch.object(capabilities, "executable", return_value=None),
+                patch.object(capabilities.os, "open", side_effect=kvm_denied),
+            ):
+                found = capabilities.doctor(dict(store.host_config(), **config), probe=False)["checks"]
+            return {c["name"]: c for c in found if c["name"] in ("worker-forgejo-slots", "forgejo-token")}
+
+        selecting = dict(version=1, source_selection=1)
+        self.assertEqual(checks(selecting), {})
+        found = checks(selecting, forgejo_workers=1)
+        self.assertEqual({name: (c["status"], c["roles"]) for name, c in found.items()},
+                         {"worker-forgejo-slots": ("ok", ["workers"]), "forgejo-token": ("blocked", ["workers"])})
+        token.parent.mkdir(parents=True)
+        token.write_text("test-token\n")
+        token.chmod(0o600)
+        self.assertEqual(checks(selecting, forgejo_workers=1)["forgejo-token"]["status"], "ok")
+        self.assertEqual(checks(dict(version=1), forgejo_workers=1)["worker-forgejo-slots"]["status"], "blocked")
+        found = checks(selecting, both_forge_workers=1, worker_env={"TAUCETI_PR": "12"})
+        self.assertEqual(list(found), ["worker-forgejo-slots"])
+        self.assertEqual(found["worker-forgejo-slots"]["status"], "blocked")
+        self.assertIn("TAUCETI_PR", found["worker-forgejo-slots"]["evidence"])
 
     def test_budget_set_grant_reaches_the_worker_ledger(self):
         with (patch.object(remote, "inventory", return_value={}),
@@ -544,6 +650,296 @@ class Isolated(unittest.TestCase):
         self.assertNotIn("test-secret", json.dumps(result))
         self.assertEqual(secret.stat().st_mode & 0o077, 0)
         self.assertFalse((self.root / "state/budget/events.jsonl").exists())
+
+    def test_data_directory_named_at_add_is_recorded_for_callers_without_the_variable(self):
+        store.host_config()
+        elsewhere = self.root / "scratch/fleet"
+        with patch.dict(os.environ, TAUCETI_FLEET_DATA=str(elsewhere)), patch.object(host, "install_service"):
+            host.configure(dict(profile="test"))
+        self.assertEqual(store.data_dir(), self.root / "data")  # the variable still wins where it is set
+        environment = {k: v for k, v in os.environ.items() if k != "TAUCETI_FLEET_DATA"}
+        with patch.dict(os.environ, environment, clear=True):
+            self.assertEqual(store.data_dir(), elsewhere)
+            with patch.object(host, "install_service"):
+                host.configure(dict(profile="test"))
+            self.assertEqual(store.data_dir(), elsewhere)
+        # The deployment scripts run before a release is importable and resolve the directory themselves.
+        environment["HOME"] = str(self.root / "home")
+        deployed = subprocess.run([sys.executable, "-c", remote.BOOTSTRAP], input=remote.archive(),
+                                  capture_output=True, env=environment)
+        self.assertEqual(deployed.returncode, 0, deployed.stderr)
+        release = json.loads(deployed.stdout)["release"]
+        self.assertEqual((elsewhere / "current").resolve(), (elsewhere / "releases" / release).resolve())
+        self.assertFalse((self.root / "home/.local/share/tauceti-fleet").exists())
+        store.atomic(elsewhere / "release.json", dict(revision="d" * 40))
+        revision = subprocess.run([sys.executable, "-c", remote.INSTALLED_REVISION], capture_output=True, env=environment)
+        self.assertEqual(json.loads(revision.stdout), "d" * 40)
+
+    def test_active_host_refuses_a_different_data_directory_and_records_the_one_in_use(self):
+        used = self.root / "data"
+        (used / "images").mkdir(parents=True)
+        without = {k: v for k, v in os.environ.items() if k != "TAUCETI_FLEET_DATA"}
+        store.update_host(ci_enabled=True)
+
+        def configure(directory):
+            with patch.dict(os.environ, TAUCETI_FLEET_DATA=str(directory)), patch.object(host, "install_service"), \
+                    patch.object(vm, "outstanding", return_value=True):
+                return host.configure({})
+
+        # An installation from before data directories were recorded: only its controller unit names the one in use.
+        (host.units() / "tauceti-fleet.service").write_text(
+            "[Service]\nExecStart=\"/bin/true\"\nEnvironment=" + host.unit_argument("PATH=/usr/bin")
+            + "\nEnvironment=" + host.unit_argument(f"TAUCETI_FLEET_DATA={used}/") + "\n")
+        self.addCleanup((host.units() / "tauceti-fleet.service").unlink)
+        # The unit's directory, not the default no unit of this host ever used, is the one in use.
+        for other in (self.root / "elsewhere", Path.home() / ".local/share/tauceti-fleet"):
+            with self.assertRaisesRegex(store.FleetError, "Drain active roles before moving the data directory from " + re.escape(str(used)) + " "):
+                configure(other)
+        self.assertNotIn("data_dir", store.host_config())
+        configure(used)  # the unit spells the same directory with a trailing slash
+        self.assertEqual(store.host_config()["data_dir"], str(used))
+        with self.assertRaisesRegex(store.FleetError, "Drain active roles before moving the data directory"):
+            configure(self.root / "elsewhere")
+        with patch.dict(os.environ, without, clear=True):
+            self.assertEqual(store.data_dir(), used)
+        # The moved directory reached through a symlink at the recorded path is the same directory.
+        moved = self.root / "moved"
+        used.rename(moved)
+        used.symlink_to(moved, target_is_directory=True)
+        configure(moved)
+        self.assertEqual(store.host_config()["data_dir"], str(moved))
+        self.assertTrue(store.host_config()["ci_enabled"])
+        store.update_host(ci_enabled=False)
+        with patch.dict(os.environ, TAUCETI_FLEET_DATA=str(self.root / "elsewhere")), patch.object(host, "install_service"):
+            host.configure({})
+        self.assertEqual(store.host_config()["data_dir"], str(self.root / "elsewhere"))
+
+    def test_add_refuses_an_active_hosts_move_before_switching_the_launcher_or_release(self):
+        used, other = store.data_dir(), self.root / "scratch/fleet"
+        launcher = Path.home() / ".local/bin/tauceti-fleet"
+        release = remote.deploy("local")["release"]
+        before = launcher.read_text()
+        self.assertIn(str(used / "current"), before)
+        store.update_host(data_dir=str(used), workers_enabled=True)
+        with patch.dict(os.environ, TAUCETI_FLEET_DATA=str(other)), \
+                patch.object(remote, "call", side_effect=AssertionError("configure reached")):
+            with self.assertRaisesRegex(store.FleetError, "Drain active roles before moving the data directory from "
+                                        + re.escape(f"{used} to {other}")):
+                remote.add("local", preserve_profile=True)
+        self.assertEqual(launcher.read_text(), before)
+        self.assertEqual((used / "current").resolve(), (used / "releases" / release).resolve())
+        self.assertFalse((other / "current").exists())
+        self.assertFalse((other / "release.json").exists())
+        self.assertEqual(store.host_config()["data_dir"], str(used))
+        # Drained, the same add moves it.
+        store.update_host(workers_enabled=False)
+        with patch.dict(os.environ, TAUCETI_FLEET_DATA=str(other)):
+            remote.deploy("local")
+        self.assertIn(str(other / "current"), launcher.read_text())
+
+    def test_moved_data_directory_keeps_a_prepared_worker_runtime_through_a_symlink_and_rebuilds_it_without(self):
+        import venv
+        revision = "e" * 40
+        old, new = self.root / "data", self.root / "scratch/fleet"
+
+        def install(args, **kwargs):
+            # Stands in for uv: a real virtualenv whose entry point names its interpreter by absolute path.
+            if args[1] == "venv":
+                venv.EnvBuilder(symlinks=True).create(args[2])
+            elif args[1] == "pip":
+                entry = Path(args[4]).with_name("tauceti")
+                entry.write_text(f"#!{args[4]}\nprint('worker runs')\n")
+                entry.chmod(0o755)
+
+        def prepared():
+            with patch.object(update, "executable", return_value="uv"), patch.object(update, "run", side_effect=install) as built:
+                runtime = update.stage_worker(revision)
+            update.symlink(store.data_dir() / "bin/tauceti", runtime / "bin/tauceti")
+            ran = subprocess.run([store.data_dir() / "bin/tauceti"], capture_output=True, text=True)
+            return runtime, built.called, ran.stdout
+
+        self.assertEqual(prepared(), (old / "worker-runtimes" / revision, True, "worker runs\n"))
+        new.parent.mkdir()
+        old.rename(new)
+        old.symlink_to(new, target_is_directory=True)
+        with patch.dict(os.environ, TAUCETI_FLEET_DATA=str(new)), patch.object(host, "install_service"):
+            host.configure({})
+        without = {k: v for k, v in os.environ.items() if k != "TAUCETI_FLEET_DATA"}
+        with patch.dict(os.environ, without, clear=True):
+            self.assertEqual(store.data_dir(), new)
+            self.assertEqual(prepared(), (new / "worker-runtimes" / revision, False, "worker runs\n"))
+            old.unlink()
+            with self.assertRaises(FileNotFoundError):  # its interpreter path went with the symlink
+                subprocess.run([new / "worker-runtimes" / revision / "bin/tauceti"], capture_output=True)
+            runtime, built, output = prepared()
+            self.assertEqual((runtime.parent, built, output), (new / "worker-runtimes", True, "worker runs\n"))
+            self.assertNotEqual(runtime.name, revision)
+
+    def test_data_directory_defaults_under_home_without_a_recorded_one(self):
+        store.host_config()
+        with patch.dict(os.environ, {k: v for k, v in os.environ.items() if k != "TAUCETI_FLEET_DATA"}, clear=True):
+            self.assertEqual(store.data_dir(), Path.home() / ".local/share/tauceti-fleet")
+
+    def test_doctor_blocks_workers_whose_build_cache_cannot_hard_link_into_worker_data(self):
+        cache = self.root / "other-disk/builds"
+        fixed = store.data_dir() / "worker-data/root"
+        passwd = self.root / "passwd-home"  # the worker's default pool follows the password database, not $HOME
+        self.assertEqual(capabilities.filesystem(cache / "pool/not-created-yet"), self.root.stat().st_dev)
+
+        def check(config, other_disk=()):
+            # Device 2 for anything that really is under one of `other_disk`, through symbolic links too.
+            disks = [os.path.realpath(p) for p in other_disk]
+            devices = lambda path: 2 if any(Path(os.path.realpath(path)).is_relative_to(p) for p in disks) else 1  # noqa: E731
+            with (
+                patch.object(capabilities, "resources", return_value=dict(cpus=8, memory_total=64 * 1024**3, memory_available=64 * 1024**3)),
+                patch.object(capabilities, "run", return_value=subprocess.CompletedProcess([], 0, stdout="0")),
+                patch.object(capabilities, "executable", return_value=None),
+                patch.object(capabilities, "filesystem", side_effect=devices),
+                patch.object(capabilities, "login_home", return_value=passwd),
+            ):
+                return next(c for c in capabilities.doctor(config, probe=False)["checks"] if c["name"] == "worker-build-cache")
+
+        config = store.host_config()
+        self.assertEqual(check(config)["status"], "ok")
+        self.assertEqual(check(config, other_disk=[Path.home()])["status"], "ok")
+        default = check(config, other_disk=[passwd / ".cache/tauceti/builds"])
+        self.assertIn(f"build cache {passwd / '.cache/tauceti/builds'}", default["evidence"])
+        # host.enable refuses a role with any blocked check that names it.
+        self.assertEqual((default["status"], default["roles"]), ("blocked", ["workers"]))
+        self.assertIn(f"worker checkouts {fixed / 'checkouts'}", default["evidence"])
+        self.assertIn(f"workers local --env TAUCETI_BUILD_CACHE_ROOT={store.data_dir() / 'worker-build-cache'},", default["remedy"])
+        moved = dict(config, worker_env=dict(TAUCETI_BUILD_CACHE_ROOT=str(cache)))
+        self.assertEqual(check(moved, other_disk=[passwd])["status"], "ok")
+        self.assertEqual(check(moved, other_disk=[cache])["status"], "blocked")
+        # Worker's preparation() skips the filesystem check under the operator opt-out.
+        unshared = dict(moved, worker_env=dict(moved["worker_env"], TAUCETI_SHARED_ARTIFACTS="0"))
+        self.assertEqual(check(unshared, other_disk=[cache])["status"], "ok")
+        # The same layout under both sandboxes: a Bubble round prepares no host build cache.
+        self.assertEqual(check(dict(moved, sandbox="host"), other_disk=[cache])["status"], "blocked")
+        bubble = check(dict(moved, sandbox="bubble"), other_disk=[cache])
+        self.assertEqual((bubble["status"], bubble["roles"]), ("ok", ["workers"]))
+        self.assertIn("Bubble", bubble["evidence"])
+        lake = self.root / "lake-disk/lake"
+        private = check(dict(moved, worker_env=dict(moved["worker_env"], LAKE_CACHE_DIR=str(lake))), other_disk=[lake])
+        self.assertEqual(private["status"], "blocked")
+        self.assertIn(f"Lake cache {lake}", private["evidence"])
+        self.assertIn("Lake cache not on the filesystem of the worker checkouts", private["evidence"])
+        self.assertIn("--unset-env LAKE_CACHE_DIR", private["remedy"])
+        # Unset, each worker's Lake cache defaults to its home under state/; set empty, the worker
+        # prepares no shared build outputs at all.
+        apart = check(config, other_disk=[fixed / "state"])
+        self.assertEqual(apart["status"], "blocked")
+        self.assertIn("worker state not on the filesystem of the worker checkouts", apart["evidence"])
+        empty = check(dict(config, worker_env=dict(LAKE_CACHE_DIR="")), other_disk=[fixed / "state"])
+        self.assertEqual(empty["status"], "ok")
+        self.assertIn("LAKE_CACHE_DIR empty", empty["evidence"])
+        # The worker's data root, not Fleet's nominal worker-data, is what the pool links into.
+        scratch = self.root / "scratch"
+        legacy = dict(TAUCETI_LEGACY_DATA_ROOT=str(scratch / "worker"))
+        both = dict(config, worker_env=dict(legacy, TAUCETI_BUILD_CACHE_ROOT=str(scratch / "builds")))
+        self.assertEqual(check(both, other_disk=[scratch])["status"], "ok")
+        pool_behind = check(dict(config, worker_env=legacy), other_disk=[scratch])
+        self.assertEqual(pool_behind["status"], "blocked")
+        self.assertIn(f"worker checkouts {scratch / 'worker/checkouts'}", pool_behind["evidence"])
+        self.assertIn(f"TAUCETI_BUILD_CACHE_ROOT={Path(os.path.realpath(scratch)) / 'tauceti-build-cache'},", pool_behind["remedy"])
+        # A per-user root that already holds worker state stays in use until the fixed root has state.
+        xdg = self.root / "xdg"
+        established = dict(config, worker_env=dict(XDG_DATA_HOME=str(xdg)))
+        (xdg / "tauceti/state").mkdir(parents=True)
+        kept = check(established, other_disk=[xdg])
+        self.assertEqual(kept["status"], "blocked")
+        self.assertIn(f"worker checkouts {xdg / 'tauceti/checkouts'}", kept["evidence"])
+        # The manager lays worker_env over its own environment: an empty value there hides an inherited
+        # directory and the worker falls back to the passwd home, which holds no state here.
+        with patch.dict(os.environ, XDG_DATA_HOME=str(xdg)):
+            self.assertEqual(check(config, other_disk=[xdg])["status"], "blocked")
+            self.assertEqual(check(dict(config, worker_env=dict(XDG_DATA_HOME="")), other_disk=[xdg])["status"], "ok")
+        (fixed / "state").mkdir(parents=True)
+        self.assertEqual(check(established, other_disk=[xdg])["status"], "ok")
+
+    def test_doctor_compares_the_disks_that_symlinked_worker_data_parts_are_really_on(self):
+        root, disk, passwd = self.root / "worker", self.root / "disk-b", self.root / "passwd-home"
+        (disk / "parts/state").mkdir(parents=True)
+        (disk / "parts/checkouts").mkdir()
+        root.mkdir()
+        (root / "state").symlink_to(disk / "parts/state", target_is_directory=True)
+        (root / "checkouts").symlink_to(disk / "parts/checkouts", target_is_directory=True)
+        real_disk = os.path.realpath(disk)
+
+        def check(mount=disk, **worker_env):
+            def device(path):
+                return 2 if Path(os.path.realpath(path)).is_relative_to(os.path.realpath(mount)) else 1
+            with patch.object(capabilities, "filesystem", side_effect=device), patch.object(capabilities, "login_home", return_value=passwd):
+                return capabilities.worker_build_cache(dict(worker_env, TAUCETI_LEGACY_DATA_ROOT=str(root)))
+
+        self.assertEqual(check(TAUCETI_BUILD_CACHE_ROOT=str(disk / "builds"))[0], "ok")
+        beside_root = check(TAUCETI_BUILD_CACHE_ROOT=str(self.root / "builds"))
+        self.assertEqual(beside_root[0], "blocked")
+        self.assertIn("build cache not on the filesystem of the worker checkouts", beside_root[1])
+        # The named directory is one the same probe places with the checkouts, not a neighbour of the root.
+        self.assertIn(f"TAUCETI_BUILD_CACHE_ROOT={real_disk}/parts/tauceti-build-cache,", check()[2])
+        # A mount holding only the checkouts: nothing beside them is on it, so no directory is named.
+        status, evidence, remedy = check(mount=disk / "parts/checkouts")
+        self.assertEqual(status, "blocked")
+        self.assertIn("build cache and worker state not on the filesystem of the worker checkouts", evidence)
+        self.assertIn(f"Keep {root / 'state'} and {root / 'checkouts'} on one filesystem; then run", remedy)
+        self.assertIn(f"TAUCETI_BUILD_CACHE_ROOT=PATH, with PATH a directory on the filesystem holding {real_disk}/parts/checkouts", remedy)
+
+    @unittest.skipIf(os.geteuid() == 0, "root searches any directory")
+    def test_unsearchable_build_cache_parent_blocks_workers_without_interrupting_doctor_or_ci_activation(self):
+        closed = self.root / "closed"
+        closed.mkdir()
+        closed.chmod(0)  # TemporaryDirectory.cleanup() removes it whatever its mode
+        pool = dict(TAUCETI_BUILD_CACHE_ROOT=str(closed / "parent/builds"))
+        candidate = dict(XDG_DATA_HOME=str(closed / "xdg"))  # where the worker looks for established state
+        probes = (
+            patch.object(capabilities, "resources", return_value=dict(cpus=8, memory_total=64 * 1024**3, memory_available=64 * 1024**3)),
+            patch.object(capabilities, "run", return_value=subprocess.CompletedProcess([], 0, stdout="0")),
+            patch.object(capabilities, "executable", return_value=None),
+        )
+
+        def doctor(config):
+            # The real doctor with this worker_env; only its verdict on the test machine's CI prerequisites is replaced.
+            value = capabilities.doctor(config, probe=False)
+            return dict(value, readiness=dict(value["readiness"], ci="ready"))
+
+        with probes[0], probes[1], probes[2]:
+            for worker_env in (pool, candidate):
+                config = store.update_host(worker_env=worker_env)
+                report = capabilities.doctor(config, probe=False)
+                check = next(c for c in report["checks"] if c["name"] == "worker-build-cache")
+                self.assertEqual((check["status"], check["roles"]), ("blocked", ["workers"]))
+                self.assertIn(f"cannot inspect {closed}", check["evidence"])
+                self.assertEqual(report["readiness"]["workers"], "blocked")
+                unshared = capabilities.doctor(dict(config, worker_env=dict(worker_env, TAUCETI_SHARED_ARTIFACTS="0")), probe=False)
+                self.assertEqual(next(c for c in unshared["checks"] if c["name"] == "worker-build-cache")["status"], "ok")
+            store.atomic(store.data_dir() / "images/prepared.json", {"sha256": "a" * 64})
+            from tauceti_fleet import github
+            with (patch.object(host, "doctor", side_effect=doctor), patch.object(host, "write_slices"),
+                  patch.object(github, "capacity_policy", return_value=dict(max_jobs=1, kinds=["pr"])),
+                  patch.object(host, "resources", return_value={}), patch.object(host, "worker_config"),
+                  patch.object(vm, "start", return_value={}), patch.object(host, "install_service"),
+                  patch.object(host.native_runner, "prepare_for_ci", return_value=None)):
+                self.assertTrue(host.enable(ci="pr")["ci_enabled"])
+
+    def test_a_worker_path_under_an_unknown_accounts_home_blocks_workers_and_still_reports_ci(self):
+        with (
+            patch.object(capabilities, "resources", return_value=dict(cpus=8, memory_total=64 * 1024**3, memory_available=64 * 1024**3)),
+            patch.object(capabilities, "run", return_value=subprocess.CompletedProcess([], 0, stdout="0")),
+            patch.object(capabilities, "executable", return_value=None),
+        ):
+            for name, value in (("XDG_DATA_HOME", "~missing_fleet_account_91/cache"),
+                                ("TAUCETI_LEGACY_DATA_ROOT", "~missing_fleet_account_91/root")):
+                with self.subTest(name):
+                    host.set_worker_policy(dict(worker_env={name: value}))
+                    report = capabilities.doctor(store.host_config(), probe=False)
+                    check = next(c for c in report["checks"] if c["name"] == "worker-build-cache")
+                    self.assertEqual((check["status"], check["roles"]), ("blocked", ["workers"]))
+                    self.assertIn(f"cannot inspect {value}: the home directory it starts with cannot be found", check["evidence"])
+                    self.assertEqual(report["readiness"]["workers"], "blocked")
+                    self.assertIn("ci", report["readiness"])
+                    self.assertTrue(any("ci" in c["roles"] for c in report["checks"]))
+                    host.set_worker_policy(dict(worker_env={name: None}))
 
     def test_funding_requires_explicit_host(self):
         with patch("sys.stderr", new=io.StringIO()), patch.object(remote, "inventory", return_value={}):
@@ -659,7 +1055,7 @@ class Isolated(unittest.TestCase):
         self.assertFalse({"author_model", "author_effort"} & set(fields))
 
     def test_worker_definition_settings_apply_live_between_rounds(self):
-        store.update_host(workers_enabled=True, max_workers=2)
+        store.update_host(workers_enabled=True, max_workers=2, data_dir=str(store.data_dir()))
         with patch.object(host, "install_service"), patch.object(host, "worker_config") as definitions:
             host.configure(dict(github_state_url="https://state.example", max_open_prs=1024,
                                 credentials={"github_state_token_file": "state-secret"}))
