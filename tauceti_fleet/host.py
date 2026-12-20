@@ -3,6 +3,7 @@
 import collections
 import hashlib
 import json
+import math
 import os
 import pwd
 import re
@@ -1978,6 +1979,21 @@ PSI_CUT = 10.0
 PSI_GROW = 3.0
 PSI_CUT_DIVISOR = 40.0
 PSI_CUT_SHARE_MAX = 0.5
+# However a memory-limited allowance grows (headroom recovering, the one-step catch-up under
+# pressure, the hold-band creep), it grows by at most WORKER_RAMP_WORKERS in any
+# WORKER_RAMP_SECONDS; cuts are not paced by it. Each worker admitted starts a round whose memory
+# shows only as it prepares its cache and compiles, 10 to 25 minutes later, so a sixth of the
+# maximum every 30 s let whole cohorts start before pressure could answer: on 21 Dec 2026 chungus5
+# went from 6 to 35 allowed in 3.5 minutes (00:26 to 00:30 AEDT), its workers' pinned memory rose
+# from 12 to 36 GiB by 00:52 and pressure then cut it to 0; tauchonki started 62 rounds between
+# 06:00 and 06:11 and was at 12 GiB available and PSI 17% by 06:20. Those cohorts swapped and
+# prepared their caches together, and their roadmap rounds took 80 to 100 minutes against about
+# 50 (ref-493, ref-496). 4 every 3 minutes spreads chungus5's 6 to 34 over about 18 minutes and
+# tauchonki's 10 to 60 over about 36, so the first rounds' memory shows before most of the rest
+# start. host.json `worker_ramp_workers` and `worker_ramp_seconds` override it; workers 0 turns it
+# off.
+WORKER_RAMP_WORKERS = 4
+WORKER_RAMP_SECONDS = 180
 
 
 def psi_level(psi):
@@ -2054,6 +2070,10 @@ class Scaler:
         self.psi_cut_at = None
         self.psi = None
         self.pressed = False
+        # Recent growth of the memory-limited allowance, [time, workers] pairs (WORKER_RAMP_WORKERS),
+        # and whether a stale runner list's held count stopped growth on the last step.
+        self.grown = []
+        self.held_back = False
         decision = previous.get("worker_admission") or {}
         if not isinstance(decision, dict):
             decision = {}
@@ -2070,6 +2090,12 @@ class Scaler:
         # The pacing of pressure cuts outlives the memory limit: a full allowance can be cut again.
         psi_cut = decision.get("psi_cut_at")
         self.psi_cut_at = psi_cut if type(psi_cut) in (int, float) else None
+        # So is the ramp: a restart does not let a fresh cohort start at once.
+        grown = decision.get("ramp_grown")
+        if isinstance(grown, list):
+            self.grown = [[at, count] for at, count in (item for item in grown if isinstance(item, list)
+                                                        and len(item) == 2)
+                          if type(at) in (int, float) and type(count) is int and count > 0]
         if self.limited:
             self.target = target if type(target) is int and target > 0 else 0
             changed = decision.get("changed_at")
@@ -2100,6 +2126,7 @@ class Scaler:
             short_since=self.short_since if self.limited else None,
             psi_cut_at=self.psi_cut_at,
             memory_psi=self.psi,
+            ramp_grown=[list(item) for item in self.grown],
         )
         return published, reason
 
@@ -2131,9 +2158,21 @@ class Scaler:
         return max(0, base - max(1, -int(-round(base * share, 6) // 1)))
 
     def step(self, *, now, enabled, ci_busy, available, reserve, idle, maximum, workers=(), pause_reason=None,
-             memory_pause=False, footprint=WORKER_FOOTPRINT, psi=None, held=None, hold_growth=0):
+             memory_pause=False, footprint=WORKER_FOOTPRINT, psi=None, held=None, hold_growth=0, ramp=None):
+        """`ramp` is (workers, seconds): growth of at most that many workers in any that many seconds
+        (WORKER_RAMP_WORKERS); None, or 0 workers, leaves growth to RAMP_STEPS and RAMP_INTERVAL alone."""
         footprint = max(1, int(footprint))
+        ramp_workers, ramp_seconds = ramp if ramp and ramp[0] > 0 else (None, None)
+        if ramp_workers is None:
+            self.grown = []
+        else:
+            # Kept while now < time + seconds, the same sum the forecast below uses.
+            self.grown = [item for item in self.grown if item[0] <= now < item[0] + ramp_seconds]
+        # Workers the allowance may still grow by now.
+        budget = (None if ramp_workers is None
+                  else max(0, ramp_workers - sum(count for _, count in self.grown)))
         self.short = False
+        self.held_back = False
         self.psi = dict(psi) if psi else None
         level = psi_level(self.psi)
         # High but no longer high now (avg10 under PSI_CUT): the last cut is working; treat as hold.
@@ -2234,24 +2273,54 @@ class Scaler:
                     return (maximum if held is None else min(maximum, held)), hold_growth
                 return increment, increment
 
-            cap, pace = limits(base)
+            def paced_limits(current):
+                cap, pace = limits(current)
+                if budget is not None and held is not None:
+                    # Under the ramp no growth accrues past what a stale runner list lets be
+                    # published either, or the list's return would release it as one cohort.
+                    cap = min(cap, held)
+                return cap, pace
+
+            cap, pace = paced_limits(base)
             step = min(pace, room, cap - base, maximum - base)
+            # Whether that cap, not memory, is what stops growth now (the controller's reason).
+            self.held_back = (budget is not None and held is not None and step <= 0 < budget
+                              and min(pace, room, limits(base)[0] - base, maximum - base) > 0)
+            if budget is not None:
+                step = min(step, budget)
             if step > 0 and not paced:
                 self.target = base + step
                 self.changed_at = last_change = now
                 self.cut_for = None
+                if budget is not None:
+                    self.grown.append([now, step])
+                    budget -= step
             else:
                 self.target = base
             if self.target < maximum:
-                cap, pace = limits(self.target)
+                cap, pace = paced_limits(self.target)
                 room = min(pace, room, cap - self.target)
                 lead = "host memory headroom recovering" if room > 0 else "host memory headroom near reserve"
                 if room > 0 and pace == hold_growth and creep:
                     lead = "host memory pressure moderate, growing slowly"
+                due = last_change + RAMP_INTERVAL if last_change is not None else now
+                if room > 0 and budget is not None:
+                    # The budget at the next increase: the first time from `due` on when growth
+                    # in the window leaves room for at least one worker.
+                    def free(at):
+                        return max(0, ramp_workers - sum(count for when, count in self.grown
+                                                         if at < when + ramp_seconds))
+                    for at in sorted({due, *(when + ramp_seconds for when, _ in self.grown)}):
+                        if at >= due and free(at) > 0:
+                            break
+                    if at > due:
+                        lead = "host memory headroom recovering, pacing new rounds"
+                    due = at
+                    room = min(room, free(at))
                 return self._result(
                     self.target, "reduced" if self.target else "paused",
                     f"{lead}: {detail}; {self.target} of {maximum} workers allowed",
-                    (last_change + RAMP_INTERVAL if last_change is not None else now) if room > 0 else None,
+                    due if room > 0 else None,
                     min(maximum, self.target + room) if room > 0 else None,
                 )
         self.limited = False
@@ -2280,6 +2349,20 @@ def worker_psi_hold_growth(config):
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         return 0
     return value
+
+
+def worker_ramp(config):
+    """(workers, seconds) of WORKER_RAMP_WORKERS: host.json `worker_ramp_workers` (a whole number,
+    0 for no ramp limit) and `worker_ramp_seconds` (positive), each its default unless valid."""
+    workers = config.get("worker_ramp_workers", WORKER_RAMP_WORKERS)
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 0:
+        workers = WORKER_RAMP_WORKERS
+    seconds = config.get("worker_ramp_seconds", WORKER_RAMP_SECONDS)
+    # A day at most: a JSON integer too large for a float must not stop the controller.
+    if (isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 < seconds <= 86400
+            or not math.isfinite(seconds)):
+        seconds = WORKER_RAMP_SECONDS
+    return workers, seconds
 
 
 def worker_disk_floor(config):
@@ -3041,10 +3124,12 @@ def daemon():
                     # A pressure cut is from what a stale runner list lets be published.
                     held=grace.limit(maximum),
                     hold_growth=worker_psi_hold_growth(config),
+                    ramp=worker_ramp(config),
                 )
                 # Capped after the scaler, so a memory recovery it is part way through keeps its pace;
                 # a shortfall's cuts are from the held count (Scaler.hold).
-                if grace.limit(target) < target:
+                if grace.limit(target) < target or (grace.stale and scaler.held_back):
+                    # The second case: the ramp keeps the memory allowance at the held count itself.
                     target = grace.limit(target)
                     scaler.hold(target)
                     reason = f"CI runner list unavailable; holding admission at {target} workers"
