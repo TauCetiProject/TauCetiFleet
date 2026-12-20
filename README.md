@@ -838,6 +838,20 @@ available; at 22 to 27% on chungus4 the shortfall cut alone took 2 minutes to go
 19 of 50 workers. Admission gates new sessions, not running ones, so pressure falls as those
 finish; the 10-second confirmation stops repeated cuts once it does.
 
+However a memory-limited allowance grows (headroom recovering, the one-step catch-up under
+pressure, the hold-band creep), it grows by at most 4 workers in any 3 minutes, so a reopening
+admits a few new rounds at a time instead of a cohort. Cuts are not paced by it. The reason
+says `host memory headroom recovering, pacing new rounds` while the ramp holds growth back, the
+decision records the recent growth as `ramp_grown`, and a restarted controller keeps it.
+`worker_ramp_workers` (a whole number, 0 for the earlier pace of a sixth of the maximum every 30
+seconds) and `worker_ramp_seconds` in `host.json` override it. On 21 Dec 2026 chungus5 went from
+6 to 35 allowed in 3.5 minutes and its workers' memory rose by 24 GiB over the next 20 minutes
+before pressure cut it to 0, and tauchonki started 62 rounds in 11 minutes; those cohorts swapped
+and prepared their caches together, and their roadmap rounds took 80 to 100 minutes against
+about 50. At 4 every 3 minutes chungus5 takes about 18 minutes to go from 6 to 34 and tauchonki
+about 36 from 10 to 60. Pauses that are not about memory (disable, drain, lease, schedule, disk)
+still restore the allowance at once when they end.
+
 Ad hoc scheduling, capacity experiments and their reports belong to external
 operator scripts. The dated script under `experiments/` records the October 2026
 capacity investigation and is excluded from installed releases.

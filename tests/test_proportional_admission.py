@@ -530,6 +530,118 @@ class PressureAndFloor(unittest.TestCase):
         self.assertEqual(step(scaler, 140, 21.0, psi=psi(0)), 59)
 
 
+class RampLimit(unittest.TestCase):
+    """Growth of a memory-limited allowance is at most worker_ramp_workers in any worker_ramp_seconds."""
+
+    RAMP = (4, 180)
+
+    def assert_paced(self, series):
+        """No more than 4 workers of growth in any 3 minutes of (time, allowance) passes."""
+        for at, _ in series:
+            before = [limit for now, limit in series if now < at]
+            if not before:
+                continue
+            within = [limit for now, limit in series if at <= now < at + 180]
+            self.assertLessEqual(max(within) - before[-1], 4, at)
+
+    def drained(self):
+        scaler = at_ceiling()
+        for now in range(100, 400, 30):
+            step(scaler, now, 0, ramp=self.RAMP)
+        self.assertEqual(scaler.target, 0)
+        return scaler
+
+    def test_a_reopening_admits_a_few_workers_every_few_minutes(self):
+        # 21 Dec 2026: 6 to 35 of 35 in 3.5 minutes on chungus5. With the ramp, 4 every 3 minutes.
+        scaler = self.drained()
+        limits = {now: step(scaler, now, 100, psi=psi(1), ramp=self.RAMP) for now in range(400, 1500, 30)}
+        self.assertEqual(limits[400], 4)
+        self.assertEqual({limits[now] for now in range(430, 580, 30)}, {4})
+        self.assertEqual(limits[580], 8)
+        self.assertEqual(limits[760], 12)
+        # Never more than 4 new in any 3 minutes, and it reaches the maximum.
+        self.assert_paced(sorted(limits.items()))
+        more = [step(scaler, now, 100, psi=psi(1), ramp=self.RAMP) for now in range(1500, 3200, 30)]
+        self.assertEqual(more[-1], 60)
+        self.assertEqual(scaler.decision["state"], "at_ceiling")
+
+    def test_the_decision_names_the_pacing_and_the_next_increase(self):
+        scaler = self.drained()
+        self.assertEqual(step(scaler, 400, 100, ramp=self.RAMP), 4)
+        self.assertEqual(scaler.decision["next_increase_at"], 580)
+        self.assertEqual(step(scaler, 430, 100, ramp=self.RAMP), 4)
+        self.assertTrue(scaler.decision["reason"].startswith("host memory headroom recovering, pacing new rounds"),
+                        scaler.decision["reason"])
+        self.assertEqual(scaler.decision["next_increase_at"], 580)
+        self.assertEqual(scaler.decision["next_worker_limit"], 8)
+        self.assertEqual(scaler.decision["ramp_grown"], [[400, 4]])
+
+    def test_cuts_are_not_paced(self):
+        scaler = self.drained()
+        for now in range(400, 1000, 30):
+            step(scaler, now, 100, ramp=self.RAMP)
+        self.assertEqual(scaler.target, 16)
+        # High pressure halves at once, and a shortfall cuts at once, whatever the ramp has used.
+        self.assertEqual(step(scaler, 1001, 100, psi=psi(20), ramp=self.RAMP), 8)
+        self.assertEqual(step(scaler, 1002, 15.0, psi=psi(20), ramp=self.RAMP), 5)
+
+    def test_regrowth_after_a_cut_shares_the_budget(self):
+        scaler = self.drained()
+        self.assertEqual(step(scaler, 400, 100, ramp=self.RAMP), 4)
+        self.assertEqual(step(scaler, 401, 18.0, ramp=self.RAMP), 3)
+        # Back 30 s later: the 4 already started in this window count, so it waits for the window.
+        self.assertEqual(step(scaler, 431, 100, ramp=self.RAMP), 3)
+        self.assertEqual(step(scaler, 580, 100, ramp=self.RAMP), 7)
+
+    def test_it_never_holds_at_zero(self):
+        # Moderate pressure lets an allowance at 0 back to one step (10 of 60): it gets there, paced.
+        scaler = self.drained()
+        limits = [step(scaler, now, 40, psi=psi(7), ramp=self.RAMP) for now in range(400, 1200, 30)]
+        self.assertEqual(limits[0], 4)
+        self.assertEqual(limits[-1], 10)
+        self.assertEqual(set(limits), {4, 8, 10})
+        # And the hold-band creep is paced the same way.
+        scaler = self.drained()
+        times = range(400, 1300, 30)
+        limits = [step(scaler, now, 40, psi=psi(6), hold_growth=1, ramp=self.RAMP) for now in times]
+        self.assertEqual(limits[:7], [4, 4, 4, 4, 4, 4, 8])
+        self.assertGreater(limits[-1], 10)
+        self.assert_paced(list(zip(times, limits)))
+
+    def test_creep_within_the_budget_keeps_its_pace(self):
+        scaler = at_ceiling()
+        self.assertEqual(step(scaler, 100, 40, psi=psi(20), ramp=self.RAMP), 30)
+        limits = [step(scaler, 130 + 30 * n, 40, psi=psi(6), hold_growth=1, ramp=self.RAMP) for n in range(7)]
+        self.assertEqual(limits, [31, 32, 33, 34, 34, 34, 35])
+
+    def test_a_restart_keeps_the_ramp(self):
+        scaler = self.drained()
+        self.assertEqual(step(scaler, 400, 100, ramp=self.RAMP), 4)
+        status = dict(worker_admission=scaler.decision, active_worker_limit=4, memory_pressure=[])
+        restarted = host.Scaler(status)
+        self.assertEqual(step(restarted, 440, 100, ramp=self.RAMP), 4)
+        self.assertEqual(step(restarted, 580, 100, ramp=self.RAMP), 8)
+        # Garbage in a status file is ignored.
+        broken = dict(status, worker_admission=dict(scaler.decision, ramp_grown=[[1, "x"], "y", [None, 2], [5, 0]]))
+        self.assertEqual(host.Scaler(broken).grown, [])
+
+    def test_no_ramp_is_the_earlier_pace(self):
+        plain, off = self.drained(), self.drained()
+        for now in range(400, 1000, 30):
+            self.assertEqual(step(plain, now, 100), step(off, now, 100, ramp=(0, 180)))
+            self.assertEqual(plain.decision, off.decision)
+        self.assertEqual(plain.target, 60)
+
+    def test_the_setting_is_read_from_host_json(self):
+        self.assertEqual(host.worker_ramp({}), (4, 180))
+        self.assertEqual(host.worker_ramp(dict(worker_ramp_workers=2, worker_ramp_seconds=120)), (2, 120))
+        self.assertEqual(host.worker_ramp(dict(worker_ramp_workers=0)), (0, 180))
+        for bad in (True, -1, 1.5, "2", None):
+            self.assertEqual(host.worker_ramp(dict(worker_ramp_workers=bad)), (4, 180), bad)
+        for bad in (True, -1, 0, "60", None, float("inf"), float("nan")):
+            self.assertEqual(host.worker_ramp(dict(worker_ramp_seconds=bad)), (4, 180), bad)
+
+
 class UnreadablePressure(unittest.TestCase):
     def test_no_reading_is_the_memavailable_rule(self):
         plain, unread = at_ceiling(), at_ceiling()
@@ -579,12 +691,12 @@ class DaemonAdmission(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def run_passes(self, passes, caps=None, psi_reader=None):
+    def run_passes(self, passes, caps=None, psi_reader=None, workers=6):
         """One controller pass per (MemAvailable GiB, worker pinned GiB[, PSI full avg10, avg60]) entry,
         5 s apart; without the PSI pair the host's PSI file is unreadable."""
         clock = [1_000_000.0]
         published, handlers = [], {}
-        ids = [f"w{n}" for n in range(1, 7)]
+        ids = [f"w{n}" for n in range(1, workers + 1)]
 
         def current():
             return passes[min(len(published), len(passes) - 1)]
@@ -717,6 +829,26 @@ class DaemonAdmission(unittest.TestCase):
         self.assertEqual(counts[:2], [6, 3])
         self.assertEqual(counts[-1], 5)
         self.assertTrue(published[-1][1].startswith("host memory pressure moderate, growing slowly"))
+
+    def test_a_reopening_is_paced_by_the_host_ramp(self):
+        store.update_host(workers_enabled=True, max_workers=24, ci_enabled=False)
+        published = self.run_passes([
+            (40, 12, 1, 1),  # at the ceiling
+            (40, 95, 1, 1),  # the workers' hard limit: every worker paused
+            *[(80, 12, 1, 1)] * 48,  # recovered: the default ramp, 4 every 3 minutes (36 passes)
+        ], workers=24)
+        counts = [count for count, _ in published]
+        self.assertEqual(counts[:2], [24, 0])
+        grown = [n for n, (a, b) in enumerate(zip(counts, counts[1:]), 1) if b > a]
+        self.assertEqual([counts[n] for n in grown], [4, 8])
+        self.assertEqual(grown[1] - grown[0], 36)
+        self.assertTrue(published[grown[0] + 6][1].startswith("host memory headroom recovering, pacing new rounds"))
+
+    def test_the_host_ramp_setting(self):
+        store.update_host(workers_enabled=True, max_workers=24, ci_enabled=False, worker_ramp_workers=0)
+        published = self.run_passes([(40, 12, 1, 1), (40, 95, 1, 1), *[(80, 12, 1, 1)] * 40], workers=24)
+        # Off: a sixth of the maximum every 30 s, as before.
+        self.assertEqual(published[-1][0], 24)
 
 if __name__ == "__main__":
     unittest.main()
