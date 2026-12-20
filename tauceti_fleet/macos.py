@@ -305,6 +305,10 @@ class Scaler:
         self.target = 0
         self.decision = {}
 
+    def hold(self, limit):
+        # Each pass recomputes the prefix from free memory, so there is no cut to carry over.
+        pass
+
     def step(self, *, enabled, available, reserve, maximum, workers=(), pause_reason=None, **_):
         each = f"{WORKER_MEMORY // GIB} GiB each"
         if not enabled or available < reserve:
