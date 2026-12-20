@@ -653,25 +653,30 @@ def has_run(wid, env):
         return False
 
 
-def claude_sources():
+def claude_sources(ids=None):
     """The Claude credential directory (None for the host's own) each slot last ran, or will first run,
     with: its definition's when it last rendered, except that an API-billed render of a slot that has
     run keeps the earlier one, since the slot keeps the source it was seeded from. A slot the record
-    does not name yet (written before it existed) falls back to the current definitions."""
+    does not name yet (written before it existed) falls back to the current definitions, which are
+    parsed only when the record lacks one of `ids` (with None, always): rewriting the definitions
+    reads none back from disk once the record names every slot."""
     import tomllib
 
+    recorded = read(claude_sources_path(), {})
+    if ids is not None and set(ids) <= set(recorded):
+        return recorded
     try:
         specs = tomllib.loads((config_dir() / "workers.toml").read_text(encoding="utf-8")).get("workers", [])
     except FileNotFoundError:
         specs = []
     known = {w["id"]: (w.get("env") or {}).get("CLAUDE_CONFIG_DIR") for w in specs}
-    known.update(read(claude_sources_path(), {}))
+    known.update(recorded)
     return known
 
 
 def record_claude_sources(fields, ids):
     """Called with the definitions about to be written, before workers.toml changes."""
-    sources = claude_sources()
+    sources = claude_sources(ids)
     source = fields.get("env", {}).get("CLAUDE_CONFIG_DIR")
     for wid in ids:
         if fields.get("claude_billing") == "subscription" or not has_run(wid, fields.get("env", {})):
@@ -952,7 +957,7 @@ def write_worker_config(config):
             elif value is not None:
                 lines.append(key + " = " + (str(value).lower() if isinstance(value, bool) else toml_value(value)))
     # Every definition shares the profile's claude_billing and env table; slot groups vary agent and phases.
-    record_claude_sources(worker_fields(config, shared), ids)
+    record_claude_sources(definitions[0][1], ids)
     path = config_dir() / "workers.toml"
     if not (path.exists() and path.read_text(encoding="utf-8") == "\n".join(lines) + "\n"):
         temporary = path.with_suffix(".tmp")
