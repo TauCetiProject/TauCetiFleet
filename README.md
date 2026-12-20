@@ -484,9 +484,11 @@ Destination selection belongs to the
 existing `pick-runner.yml` dispatcher and its shared selector/recovery scripts;
 Fleet advertises and enforces each machine's capacity.
 
-While CI builds are active, worker admission and the worker soft memory budget
-leave the compiler gate's headroom plus a 1 GiB cushion. This prevents worker
-preparation from consuming freed RAM before CI can resume. Existing rounds keep
+While CI builds are active, the worker reserve and the worker soft memory budget
+leave the compiler gate's headroom plus a 1 GiB cushion. Below that reserve the
+worker allowance shrinks in proportion to the shortfall (see the memory section
+below) rather than closing, so workers still admitted may start rounds while it
+lasts; a lasting shortfall takes the allowance to 0. Existing rounds keep
 running and the hard worker memory limit remains unchanged; when CI finishes,
 workers return to the ordinary host headroom policy.
 
@@ -498,7 +500,7 @@ fleet. Runtime decisions and reasons appear in status output. Host settings are
 in `~/.config/tauceti-fleet/host.json`; role/resource changes should be made while
 drained. Fleet worker state is separate from the account's existing manager.
 
-A reduced allowance (a memory pause, its ramp, a lowered ceiling) admits the same number
+A reduced allowance (a memory shortfall or pause, a lowered ceiling) admits the same number
 of workers, but chooses them by work already invested. Live workers it admitted last pass
 keep their places, so the admitted set only grows as fast as the allowance does; a
 restarted controller keeps the cohort of a decision that has not expired. Places the
@@ -778,16 +780,36 @@ parent ceiling. A 1 GiB swap cap is included within the worker
 reservation, deducted from its resident RAM limit; swapped bytes also count in
 the estimated working set. This bounds zram use outside resident accounting.
 
-New work pauses when host available memory falls below the OS reserve or worker
-working memory reaches 90% of its hard RAM limit. After a memory pause, working
-memory must fall below 85% and host available memory must exceed the reserve by
-max(2 GiB, 5% of host RAM) before resuming, preventing repeated start/pause cycles. Missing
-memory evidence fails closed. Existing paid sessions finish. When safe memory
-returns, the configured allowance comes back in six steps 30 seconds apart, so the
-surveys of newly admitted rounds cannot push headroom back below the reserve at once;
-after other pauses it is restored immediately. External admission leases and manual pauses
-retain their existing semantics. JSON status includes the decision under
-`worker_admission`.
+Host available memory below the worker reserve (the OS reserve, or the compiler gate's
+two-file headroom plus 1 GiB while CI is busy: 12.5 and 20.0 GiB on a 125 GiB host) reduces
+the worker allowance in proportion to the shortfall instead of pausing every worker. Each
+worker counts at its footprint: the workers slice's pinned memory per round under way, at
+least 2 GiB (also the figure while fewer than four rounds run) and at most 6 GiB. The
+allowance drops by the number of footprints the shortfall needs, rounded up, at once when a
+shortfall begins or deepens, and again every 30 seconds while it lasts, so a lasting
+shortfall still reaches 0; a shortfall broken by a pass at or above the reserve does not
+count as lasting. At or above the reserve it grows, 30 seconds after its last
+change, by the number of whole footprints of headroom above the reserve, at most a sixth of
+the configured maximum at a time, and never past that maximum; within one footprint of the
+reserve it holds. Until headroom has stayed at or above the reserve for 30 seconds, a new dip
+cuts only for the part deeper than the one already cut. So memory moving across the reserve moves the allowance
+by a few workers instead of between 0 and the maximum: hosts held the full count 5 to 21% of
+the time while above the reserve 38 to 82% of it under the earlier pause, which also needed
+max(2 GiB, 5% of host RAM) above the reserve to resume (20 Dec 2026). Worker working memory at
+90% of its hard RAM limit still pauses every worker, until it falls below 85%; the allowance
+then grows back the same way, and a restarted controller keeps that pause until the 85% level.
+A host memory reading that fails pauses every worker. Existing paid sessions
+finish. After other pauses the allowance is restored immediately, to the memory limit if one
+is in force. External admission leases
+and manual pauses retain their existing semantics. JSON status includes the decision under
+`worker_admission` (state `reduced` while memory limits the allowance), and its reason gives
+the available memory, the reserve, the footprint and the allowance, for example `host memory
+headroom below reserve: 17.6 GiB available against a 20.0 GiB reserve at 2.0 GiB per worker;
+58 of 60 workers allowed`. The decision also records the memory limit (`memory_limited`,
+`memory_target`, the time of its last change and the shortfall it was cut for), which a lease,
+schedule, disk or drain pause keeps while it lasts and a restarted controller resumes. While a
+stale CI runner list holds admission below the memory allowance during a shortfall, cuts are
+from the held count.
 
 Ad hoc scheduling, capacity experiments and their reports belong to external
 operator scripts. The dated script under `experiments/` records the October 2026

@@ -1913,27 +1913,106 @@ def collect_ci_results(config):
     atomic(path, remaining)
 
 
-# After a memory pause, admission returns in RAMP_STEPS increments RAMP_INTERVAL seconds apart.
-# Restoring every worker at once started dozens of rounds whose surveys alone took the
-# headroom back below the reserve; they then stopped before inference and admission
-# paused again (tauchonki, 27 Nov 2026: 60 workers cycling every two to three minutes).
+# A memory-limited allowance changes at most once per RAMP_INTERVAL seconds, and grows by at most
+# ceil(maximum / RAMP_STEPS) at a time. Restoring every worker at once started dozens of rounds
+# whose surveys alone took the headroom back below the reserve; they then stopped before inference
+# and admission paused again (tauchonki, 27 Nov 2026: 60 workers cycling every two to three minutes).
 RAMP_STEPS = 6
 RAMP_INTERVAL = 30
+# Memory the allowance counts for each worker: the workers slice's pinned memory per round under
+# way, never below WORKER_FOOTPRINT (also the figure without a measurement) nor above
+# WORKER_FOOTPRINT_MAX. Live on 20 Dec 2026 the slice held 0.7 to 1.6 GiB per round on tauchonki,
+# chungus4 and chungus5; a fix or roadmap round peaks at 2 to 6 GiB, a review at 0.3 (ref-445).
+WORKER_FOOTPRINT = 2 * GIB
+WORKER_FOOTPRINT_MAX = 6 * GIB
+# Fewer rounds than this under way make the per-round average too noisy to use.
+FOOTPRINT_MIN_ROUNDS = 4
+# Decision states that mean the allowance is limited by memory. "ramping" is the name a controller
+# before proportional admission gave its recovery, read from its status on a live handover.
+MEMORY_LIMITED_STATES = ("reduced", "ramping")
+
+
+def worker_footprint(memory, statuses, *, now):
+    """Memory one worker's round is counted at: see WORKER_FOOTPRINT."""
+    rounds = 0
+    for status in statuses or ():
+        if not isinstance(status, dict) or status.get("alive") is not True or status.get("state") in IDLE_STATES:
+            continue
+        # A dead wrapper can leave alive=True behind; only a fresh heartbeat counts.
+        beat = status.get("heartbeat_at")
+        if type(beat) in (int, float) and abs(now - beat) <= ADMISSION_HEARTBEAT_SECONDS:
+            rounds += 1
+    pinned = (memory or {}).get("pinned")
+    if type(pinned) is not int or rounds < FOOTPRINT_MIN_ROUNDS:
+        return WORKER_FOOTPRINT
+    return min(WORKER_FOOTPRINT_MAX, max(WORKER_FOOTPRINT, pinned // rounds))
 
 
 class Scaler:
+    """The worker allowance: the configured maximum, reduced in proportion to a memory shortfall.
+
+    Below the reserve (`worker_headroom`, which keeps CI's two-file compiler start), the allowance
+    drops by one worker per footprint of shortfall: at once when a shortfall begins or deepens,
+    and again each RAMP_INTERVAL it lasts without a break, so a lasting shortfall still reaches 0
+    while a dip costs only the workers it needs. The cut is credited until the headroom has stayed
+    at or above the reserve for a RAMP_INTERVAL: dips in between cut only for what is deeper.
+    At or above the reserve the allowance grows, every RAMP_INTERVAL after its last change, by one
+    worker per footprint of headroom above the reserve, at most ceil(maximum / RAMP_STEPS) at a
+    time and never past the maximum. Within one footprint of the reserve it holds. Rounding cuts up
+    and growth down, the one-footprint band and the interval keep it from oscillating. Before this,
+    any dip paused every worker and recovery needed 6.3 GiB above the reserve, so hosts got their
+    full allowance 5 to 21% of the time while above the reserve 38 to 82% of it (ref-445, 20 Dec
+    2026).
+
+    A pause for the workers' own hard limit (`memory_pause`) or a missing memory measurement
+    still takes the allowance to 0; it then grows back the same way. Other pauses (disabled,
+    draining, lease, schedule, disk) restore the allowance at once unless memory was already
+    limiting it, and keep that memory limit while they last. Every decision records the memory
+    limit (`memory_limited`, `memory_target`, `changed_at`, `shortfall_workers`, `short_since`) so a restarted
+    controller resumes it whatever else paused admission.
+    """
+
     def __init__(self, previous=None):
+        previous = previous or {}
         self.target = 0
         self.decision = {}
-        self.next_increase_at = None
-        # A restart or live handover resumes a memory recovery the previous controller left.
-        # Its last decision is the only record; a paused one with a memory reason, or a ramp.
-        decision = (previous or {}).get("worker_admission") or {}
-        self.ramping = decision.get("state") == "ramping" or (
-            decision.get("state") == "paused" and bool((previous or {}).get("memory_pressure"))
-        )
+        # When the memory-limited allowance last changed, and the shortfall (in workers) it was cut for.
+        self.changed_at = None
+        self.cut_for = None
+        # Since when the headroom has been continuously under, or at and above, the reserve.
+        self.short_since = None
+        self.clear_since = None
+        # Whether the last step found the headroom under the reserve.
+        self.short = False
+        decision = previous.get("worker_admission") or {}
+        if not isinstance(decision, dict):
+            decision = {}
+        if decision.get("memory_limited") is True:
+            target = decision.get("memory_target")
+            self.limited = True
+        else:
+            # A controller from before proportional admission: a ramping decision, or a paused one
+            # with a memory reason; it resumes from the allowance that controller published.
+            target = previous.get("active_worker_limit")
+            self.limited = decision.get("state") in MEMORY_LIMITED_STATES or (
+                decision.get("state") == "paused" and bool(previous.get("memory_pressure"))
+            )
+        if self.limited:
+            self.target = target if type(target) is int and target > 0 else 0
+            changed = decision.get("changed_at")
+            due = decision.get("next_increase_at")
+            if type(changed) in (int, float):
+                self.changed_at = changed
+            elif decision.get("state") == "ramping" and type(due) in (int, float):
+                self.changed_at = due - RAMP_INTERVAL
+            cut = decision.get("shortfall_workers")
+            self.cut_for = cut if type(cut) is int and cut > 0 else None
+            since = decision.get("short_since")
+            self.short_since = since if type(since) in (int, float) else None
 
-    def _result(self, state, reason, next_increase_at=None, next_worker_limit=None):
+    def _result(self, published, state, reason, next_increase_at=None, next_worker_limit=None):
+        # `target` is the memory allowance while memory limits it; `published` what other pauses
+        # and the ceiling leave of it.
         self.decision = dict(
             state=state,
             reason=reason,
@@ -1941,41 +2020,110 @@ class Scaler:
             cpu_idle_required=0,
             next_increase_at=next_increase_at,
             next_worker_limit=next_worker_limit,
+            memory_limited=self.limited,
+            memory_target=self.target if self.limited else None,
+            changed_at=self.changed_at if self.limited else None,
+            shortfall_workers=self.cut_for if self.limited else None,
+            short_since=self.short_since if self.limited else None,
         )
-        return self.target, reason
+        return published, reason
 
-    def step(self, *, now, enabled, ci_busy, available, reserve, idle, maximum, pause_reason=None, memory_pause=False):
-        if not enabled or available < reserve:
-            self.target = 0
-            if memory_pause or (enabled and available < reserve):
-                self.ramping = True
-            reason = pause_reason or (
-                "workers disabled or host draining" if not enabled else "host memory headroom below reserve"
+    def hold(self, limit):
+        """Another cap (the stale runner list's) bound the published allowance below this one.
+
+        While memory is short, cuts are from what was actually published, so lifting that cap does
+        not release workers the shortfall should have cut.
+        """
+        if self.limited and self.short and limit < self.target:
+            self.target = limit
+            self.decision["memory_target"] = limit
+
+    def step(self, *, now, enabled, ci_busy, available, reserve, idle, maximum, pause_reason=None, memory_pause=False,
+             footprint=WORKER_FOOTPRINT):
+        footprint = max(1, int(footprint))
+        self.short = False
+        if not enabled:
+            if memory_pause:
+                self.limited = True
+                self.changed_at = now
+                self.cut_for = None
+                self.target = 0
+            # A memory limit in force is kept, not published, while another pause lasts.
+            return self._result(0, "paused", pause_reason or "workers disabled or host draining")
+        increment = max(1, -(-maximum // RAMP_STEPS))
+        paced = self.changed_at is not None and now < self.changed_at + RAMP_INTERVAL
+        detail = (f"{available / GIB:.1f} GiB available against a {reserve / GIB:.1f} GiB reserve"
+                  f" at {footprint / GIB:.1f} GiB per worker")
+        if available < reserve:
+            self.short = True
+            self.clear_since = None
+            if self.short_since is None:
+                self.short_since = now
+            # The cut is from the allowance in force: the maximum unless memory already limits it
+            # (a zero ceiling from a lease, schedule or disk pause leaves that allowance as it was).
+            if not self.limited:
+                base = maximum
+            else:
+                base = min(self.target, maximum) if maximum else self.target
+            needed = -(-(reserve - available) // footprint)
+            lasting = now >= max(self.short_since, self.changed_at or self.short_since) + RAMP_INTERVAL
+            if self.cut_for is None or lasting:
+                cut = needed
+            else:
+                cut = max(0, needed - self.cut_for)
+            if cut:
+                self.target = max(0, base - cut)
+                self.cut_for = needed if self.cut_for is None or lasting else max(self.cut_for, needed)
+                self.changed_at = now
+            else:
+                self.target = base
+            self.limited = True
+            published = min(self.target, maximum)
+            if not published:
+                return self._result(0, "paused", pause_reason or (
+                    "configured worker ceiling is zero" if not maximum
+                    else f"host memory headroom below reserve: {detail}; 0 of {maximum} workers allowed"
+                ))
+            return self._result(
+                published, "reduced",
+                f"host memory headroom below reserve: {detail}; {published} of {maximum} workers allowed",
             )
-            return self._result("paused", reason)
-        if self.ramping and not maximum:
-            # Another policy closed admission; keep the pending memory recovery.
-            self.target = 0
-            return self._result("paused", pause_reason or "configured worker ceiling is zero")
-        if self.ramping:
-            increment = max(1, -(-maximum // RAMP_STEPS))
-            if self.target == 0 or now >= self.next_increase_at:
-                self.target = min(maximum, self.target + increment)
-                self.next_increase_at = now + RAMP_INTERVAL
-            self.target = min(self.target, maximum)
+        self.short_since = None
+        if self.clear_since is None:
+            self.clear_since = now
+        if now >= self.clear_since + RAMP_INTERVAL:
+            # At or above the reserve for a whole interval: the shortfall is over.
+            self.cut_for = None
+        if self.limited and not maximum:
+            # Another policy closed admission; keep the pending memory recovery as it stands.
+            return self._result(0, "paused", pause_reason or "configured worker ceiling is zero")
+        if self.limited:
+            base = min(self.target, maximum)
+            room = int((available - reserve) // footprint)
+            step = min(increment, room, maximum - base)
+            if step > 0 and not paced:
+                self.target = base + step
+                self.changed_at = now
+                self.cut_for = None
+            else:
+                self.target = base
             if self.target < maximum:
+                room = min(increment, room)
+                lead = "host memory headroom recovering" if room > 0 else "host memory headroom near reserve"
                 return self._result(
-                    "ramping",
-                    f"resuming after a memory pause: {self.target} of {maximum} workers allowed",
-                    self.next_increase_at,
-                    min(maximum, self.target + increment),
+                    self.target, "reduced" if self.target else "paused",
+                    f"{lead}: {detail}; {self.target} of {maximum} workers allowed",
+                    (self.changed_at + RAMP_INTERVAL if self.changed_at is not None else now) if room > 0 else None,
+                    min(maximum, self.target + room) if room > 0 else None,
                 )
-        self.ramping = False
+        self.limited = False
+        self.changed_at = None
+        self.cut_for = None
         # CPU scheduling gives CI first claim on contested resources. Idle CPU
         # and reclaim waits must not cap mostly network-bound inference sessions.
         self.target = maximum
         return self._result(
-            "at_ceiling" if maximum else "paused",
+            maximum, "at_ceiling" if maximum else "paused",
             "all configured workers allowed; CI has CPU priority"
             if maximum
             else (pause_reason or "configured worker ceiling is zero"),
@@ -2098,7 +2246,7 @@ def admission_order(ids, statuses, previous=(), *, now, held=()):
     stays the same size. In order it goes to:
 
     0. live workers it admitted last pass, rounds under way first, so the cohort only grows when
-       the allowance does (the memory ramp keeps pacing new work) and only changes when a worker
+       the allowance does (the memory allowance keeps pacing new work) and only changes when a worker
        dies or it shrinks; one with no status row yet keeps its place, since a worker admitted
        moments ago may not have reported;
     1. rounds holding prepared work for capacity, oldest hold first;
@@ -2544,7 +2692,8 @@ def daemon():
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
         signal.signal(signal.SIGHUP, reload_release)
-        scaler = Scaler(read(state_dir() / "status.json", {}))
+        last_status = read(state_dir() / "status.json", {})
+        scaler = Scaler(last_status)
         previous = cpu_sample()
         slots = {}
         last_github = 0
@@ -2558,7 +2707,9 @@ def daemon():
         manifest = None
         last_results = 0
         last_attention = 0
-        memory_paused = False
+        # The working-set pause resumes at 85%, across a restart too.
+        memory_paused = isinstance(last_status, dict) and "worker working set near hard memory limit" in (
+            last_status.get("memory_pressure") or [])
         export = StatusExport()
         drives = drive_io.DriveIO()
         last_tree = 0
@@ -2575,6 +2726,11 @@ def daemon():
         if (isinstance(handed, dict) and isinstance(handed.get("workers"), list)
                 and type(handed.get("expires_at")) in (int, float) and handed["expires_at"] > time.time()):
             admitted_before = [worker for worker in handed["workers"] if isinstance(worker, str)]
+            # So the first pass can order that cohort by work under way if it must shrink it.
+            try:
+                statuses = worker_statuses()
+            except (FleetError, OSError, ValueError):
+                statuses = None
         heartbeat = AdmissionHeartbeat()
         heartbeat.start()
         while not stopping:
@@ -2708,25 +2864,36 @@ def daemon():
                     repair_memory = refresh_repair_memory()
                 except (OSError, ValueError, KeyError) as exc:
                     repair_memory = dict(error=f"repair memory.high refresh failed: {exc}")
-                pressure = memory_pressure(memory, caps, recovering=memory_paused, reserve=reserve) if memory else []
-                memory_paused = bool(pressure)
+                # Host headroom under the reserve reduces the allowance in proportion (Scaler), with
+                # its own pacing in place of the resume margin; the workers' hard limit pauses them all.
+                pressure = memory_pressure(memory, caps, recovering=memory_paused, reserve=reserve,
+                                           headroom_margin=False) if memory else []
+                hard = [item for item in pressure if item != "host memory headroom low"]
+                if not caps.get("memory_total"):
+                    # resources() could not read the host: no shortfall to reduce in proportion to.
+                    hard.insert(0, "host memory measurement unavailable")
+                    pressure = [*hard, *(item for item in pressure if item not in hard)]
+                memory_paused = bool(hard)
                 pause_reason = (
-                    "; ".join(pressure) if pressure else ("worker admission lease expired" if lease_expired else outside or disk)
+                    "; ".join(hard) if hard else ("worker admission lease expired" if lease_expired else outside or disk)
                 )
                 target, reason = scaler.step(
                     now=time.time(),
-                    enabled=config["workers_enabled"] and not pressure,
+                    enabled=config["workers_enabled"] and not hard,
                     ci_busy=busy,
                     available=caps["memory_available"],
                     reserve=reserve,
                     idle=idle,
                     maximum=maximum,
                     pause_reason=pause_reason,
-                    memory_pause=bool(pressure),
+                    memory_pause=bool(hard),
+                    footprint=worker_footprint(memory, statuses, now=time.time()),
                 )
-                # Capped after the scaler, so a memory ramp it is part way through keeps its pace.
+                # Capped after the scaler, so a memory recovery it is part way through keeps its pace;
+                # a shortfall's cuts are from the held count (Scaler.hold).
                 if grace.limit(target) < target:
                     target = grace.limit(target)
+                    scaler.hold(target)
                     reason = f"CI runner list unavailable; holding admission at {target} workers"
                 deadline = grace.deadline(config)
                 with locked(state_dir() / "worker-definitions.lock"):
