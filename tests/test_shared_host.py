@@ -152,7 +152,12 @@ class SharedHost(unittest.TestCase):
         self.assertEqual(status["active_worker_limit"], 8)
         self.claim(now=now, ci_busy=True)
         status, high = self.run_controller_once(18 * GIB, cgroup)
-        self.assertEqual((status["active_worker_limit"], status["memory_pressure"]), (0, ["host memory headroom low"]))
+        # Below the CI reserve the allowance drops by one worker per footprint of the shortfall.
+        short = host.worker_headroom(self.caps, ci_busy=True) - 18 * GIB
+        self.assertGreater(short, 0)
+        yielded = max(0, 8 - -(-short // host.WORKER_FOOTPRINT))
+        self.assertLess(yielded, 8)
+        self.assertEqual((status["active_worker_limit"], status["memory_pressure"]), (yielded, ["host memory headroom low"]))
         self.assertEqual((status["ci_busy"], status["shared_host"]["ci_busy"]), (False, True))
         # The soft limit keeps one Lean file free for that CI, not the whole admission gate.
         kept = host.worker_cache_headroom(self.caps, ci_busy=True)
