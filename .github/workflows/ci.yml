@@ -62,3 +62,5 @@ jobs:
           test -x "$worker_binary"
           export TAUCETI_TEST_WORKER="$worker_binary"
           python -m unittest discover -s tests -p test_targets.py -v
+      - name: Check Forgejo slot environments against the Worker's source selection
+        run: TAUCETI_TEST_WORKER="$(command -v tauceti)" python -m unittest discover -s tests -p test_forgejo_contract.py -v
