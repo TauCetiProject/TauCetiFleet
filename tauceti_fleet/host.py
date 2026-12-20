@@ -2131,7 +2131,7 @@ class Scaler:
         return max(0, base - max(1, -int(-round(base * share, 6) // 1)))
 
     def step(self, *, now, enabled, ci_busy, available, reserve, idle, maximum, workers=(), pause_reason=None,
-             memory_pause=False, footprint=WORKER_FOOTPRINT, psi=None, held=None):
+             memory_pause=False, footprint=WORKER_FOOTPRINT, psi=None, held=None, hold_growth=0):
         footprint = max(1, int(footprint))
         self.short = False
         self.psi = dict(psi) if psi else None
@@ -2140,6 +2140,9 @@ class Scaler:
         self.pressed = level == "high" and self.psi["avg10"] >= PSI_CUT
         if level == "high" and not self.pressed:
             level = "hold"
+        # A host's worker_psi_hold_growth lets the allowance creep up in the band (see PSI_CUT).
+        creep = (hold_growth > 0 and level == "hold" and PSI_GROW <= self.psi["avg60"] < PSI_CUT
+                 and self.psi["avg10"] < PSI_CUT)
         if not enabled:
             if memory_pause:
                 self.limited = True
@@ -2210,7 +2213,7 @@ class Scaler:
                 self.target = target
                 return self._result(target, "reduced" if target else "paused",
                                     f"host memory pressure high: {detail}; {target} of {maximum} workers allowed")
-        if self.limited and level == "hold" and min(self.target, maximum) >= increment:
+        if self.limited and level == "hold" and not creep and min(self.target, maximum) >= increment:
             # Moderate pressure: no growth, except back to one step (below) so it never holds at 0.
             self.target = min(self.target, maximum)
             if self.target < maximum:
@@ -2220,9 +2223,19 @@ class Scaler:
         if self.limited:
             base = min(self.target, maximum)
             room = int((available - reserve) // footprint)
-            # Under pressure the allowance grows only to one step (PSI_CUT).
-            cap = increment if level in ("high", "hold") else maximum
-            step = min(increment, room, cap - base, maximum - base)
+            # Under pressure the allowance grows only to one step (PSI_CUT), or past it by
+            # hold_growth workers an interval where the host allows that.
+            def limits(current):
+                if level not in ("high", "hold"):
+                    return maximum, increment
+                if creep and current >= increment:
+                    # Never past what a stale runner list lets be published: held steps would
+                    # otherwise pile up and be released at once when the list returns.
+                    return (maximum if held is None else min(maximum, held)), hold_growth
+                return increment, increment
+
+            cap, pace = limits(base)
+            step = min(pace, room, cap - base, maximum - base)
             if step > 0 and not paced:
                 self.target = base + step
                 self.changed_at = last_change = now
@@ -2230,8 +2243,11 @@ class Scaler:
             else:
                 self.target = base
             if self.target < maximum:
-                room = min(increment, room, cap - self.target)
+                cap, pace = limits(self.target)
+                room = min(pace, room, cap - self.target)
                 lead = "host memory headroom recovering" if room > 0 else "host memory headroom near reserve"
+                if room > 0 and pace == hold_growth and creep:
+                    lead = "host memory pressure moderate, growing slowly"
                 return self._result(
                     self.target, "reduced" if self.target else "paused",
                     f"{lead}: {detail}; {self.target} of {maximum} workers allowed",
@@ -2257,6 +2273,15 @@ class Scaler:
 # retry waits for hours. The host configuration key worker_disk_floor_gib overrides it; 0 turns
 # the check off.
 WORKER_DISK_FLOOR_GIB = 20
+def worker_psi_hold_growth(config):
+    """Workers an interval the allowance may grow by while host memory pressure is in the hold band
+    (PSI_CUT): host.json `worker_psi_hold_growth`, 0 (hold) unless set to a whole number."""
+    value = config.get("worker_psi_hold_growth", 0)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return 0
+    return value
+
+
 def worker_disk_floor(config):
     value = config.get("worker_disk_floor_gib", WORKER_DISK_FLOOR_GIB)
     if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
@@ -3015,6 +3040,7 @@ def daemon():
                     psi=psi,
                     # A pressure cut is from what a stale runner list lets be published.
                     held=grace.limit(maximum),
+                    hold_growth=worker_psi_hold_growth(config),
                 )
                 # Capped after the scaler, so a memory recovery it is part way through keeps its pace;
                 # a shortfall's cuts are from the held count (Scaler.hold).
