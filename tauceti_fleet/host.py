@@ -2111,7 +2111,8 @@ class Scaler:
         if level == "high" and not self.pressed:
             level = "hold"
         # A host's worker_psi_hold_growth lets the allowance creep up in the band (see PSI_CUT).
-        creep = hold_growth > 0 and level == "hold" and self.psi["avg60"] < PSI_CUT and self.psi["avg10"] < PSI_CUT
+        creep = (hold_growth > 0 and level == "hold" and PSI_GROW <= self.psi["avg60"] < PSI_CUT
+                 and self.psi["avg10"] < PSI_CUT)
         if not enabled:
             if memory_pause:
                 self.limited = True
@@ -2198,7 +2199,9 @@ class Scaler:
                 if level not in ("high", "hold"):
                     return maximum, increment
                 if creep and current >= increment:
-                    return maximum, hold_growth
+                    # Never past what a stale runner list lets be published: held steps would
+                    # otherwise pile up and be released at once when the list returns.
+                    return (maximum if held is None else min(maximum, held)), hold_growth
                 return increment, increment
 
             cap, pace = limits(base)

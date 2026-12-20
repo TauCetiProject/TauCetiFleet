@@ -480,6 +480,25 @@ class PressureHoldGrowth(unittest.TestCase):
         # High again: the cut as before.
         self.assertEqual(step(scaler, 190, 40, psi=psi(12), hold_growth=2), 21)
 
+    def test_a_stale_runner_list_stops_the_creep(self):
+        scaler = at_ceiling()
+        step(scaler, 100, 40, psi=psi(20))
+        # The list holds 30: no creep past it, and nothing kept to release later.
+        for n in range(3):
+            self.assertEqual(step(scaler, 130 + 30 * n, 40, psi=psi(6), hold_growth=2, held=30), 30)
+        self.assertEqual(scaler.target, 30)
+        self.assertIsNone(scaler.decision["next_worker_limit"])
+        # The list returns under easing-high pressure: still 30.
+        self.assertEqual(step(scaler, 230, 40, psi=psi(12, avg10=5), hold_growth=2), 30)
+        # And creep resumes from 30 once back in the band.
+        self.assertEqual(step(scaler, 260, 40, psi=psi(6), hold_growth=2), 32)
+
+    def test_no_creep_below_the_band(self):
+        scaler = at_ceiling()
+        step(scaler, 100, 40, psi=psi(20))
+        # avg60 under 3% but avg10 4%: the strict hold, not the creep.
+        self.assertEqual(step(scaler, 130, 40, psi=psi(2, avg10=4), hold_growth=2), 30)
+
     def test_the_setting_is_read_from_host_json(self):
         self.assertEqual(host.worker_psi_hold_growth({}), 0)
         self.assertEqual(host.worker_psi_hold_growth(dict(worker_psi_hold_growth=2)), 2)
