@@ -73,4 +73,6 @@ def configure(payload):
 def described(value):
     if isinstance(value, dict) and value.get("percent") and host_config().get("roadmap_targets"):
         return dict(value, note="Not applied: workers under a target list take no roadmap focus; targets HOST --clear removes the list")
+    if isinstance(value, dict) and value.get("percent") and host_config().get("goal"):
+        return dict(value, note="Not applied: workers under a goal take no roadmap focus; goal HOST --clear removes the goal")
     return value
