@@ -499,12 +499,15 @@ drained. Fleet worker state is separate from the account's existing manager.
 
 A reduced allowance (a memory pause, its ramp, a lowered ceiling) admits the same number
 of workers, but chooses them by work already invested. Live workers it admitted last pass
-keep their places, so the admitted set only grows as fast as the allowance does. Places the
+keep their places, so the admitted set only grows as fast as the allowance does; a
+restarted controller keeps the cohort of a decision that has not expired. Places the
 allowance adds go first to rounds that prepared a checkout and builds and hold their first
 paid launch for capacity (oldest hold first), then to other rounds under way, then to the
-rest in configured order. A held launch gives up after ten minutes and its round's
-preparation is lost; in configured order, idle low-numbered workers took the allowance and
-started new rounds instead (tauchonki, 14 Dec 2026).
+rest in configured order. Workers only trade places with workers of the same definition
+and slot group, so each group, the maintenance and both-forge slots and the Forgejo-routed
+slots keep the share the configured order gives them. A held launch gives up after ten
+minutes and its round's preparation is lost; in configured order, idle low-numbered
+workers took the allowance and started new rounds instead (tauchonki, 14 Dec 2026).
 
 ## Worker controls and memory observations
 
