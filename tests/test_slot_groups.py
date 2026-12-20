@@ -806,7 +806,7 @@ print(loads.call_count)
         settings = ":progress_strategy=threshold:progress_max_open=3:progress_skip=Drafts,Sandbox"
         host.rpc(dict(action="slots", groups=[slot_groups.parse("1:auto"), slot_groups.parse("2:codex:progress" + settings)]))
         self.definitions()
-        # The group shrinks: worker 3 is outside every group and keeps its definition.
+        # The group shrinks: worker 3 is outside every group and keeps its definition, disabled while it rests.
         host.rpc(dict(action="slots", groups=[slot_groups.parse("1:auto"), slot_groups.parse("1:codex:progress" + settings)]))
         _, workers = self.definitions()
         progress = dict(progress_strategy="threshold", progress_max_open=3, progress_skip=["Drafts", "Sandbox"])
@@ -815,7 +815,8 @@ print(loads.call_count)
         path = store.config_dir() / "workers.toml"
         text, signature = path.read_text(), host.manifest_signature()
         summary = store.read(store.state_dir() / "worker-summary.json")
-        self.assertEqual(summary["workers"][2], dict(id=workers[3]["id"], agent="codex", only=["progress"], **progress))
+        self.assertEqual(summary["workers"][2], dict(id=workers[3]["id"], agent="codex", only=["progress"], enabled=False,
+                                                      **progress))
         writer = """
 import tomllib
 from unittest.mock import patch
