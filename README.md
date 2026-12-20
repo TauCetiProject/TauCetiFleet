@@ -170,6 +170,9 @@ login into its own home once and keeps following that location. Unlike a model c
 active host requires a drain before repeating `add`. A key removed from the
 profile returns to its default.
 
+`slots` gives groups of slots their own agent and work phases in place of one
+agent for all; see [Slot groups](#slot-groups).
+
 ## Protected roadmap capacity
 
 Two existing CI slots can be reserved without another scheduler. The host's
@@ -284,10 +287,37 @@ build needed about 120 GiB of disk in November 2026 and grows by 1 to 2 GiB a da
 PR runners it ran out of 100 GiB guest disks, hit a 54 GiB memory cap with 96 CPUs exposed, and
 was starved of CPU on a busy host. The qcow2 disk allocates on write, and the job runs once a
 day, so between runs the slot holds only an idle warm guest. Like PR guests, the nightly QEMU
-keeps `ManagedOOMPreference=avoid`, so systemd-oomd prefers other units under pressure (it does
-not change the kernel's choice at the CI slice's own ceiling), and it
+keeps `ManagedOOMPreference=avoid`, so systemd-oomd prefers other units under pressure. That
+does not change the kernel's choice at the shared ceiling, where guest RAM is overcommitted: a
+nightly guest near its 64 GiB and a PR guest near 55 GiB together fill a 112 GiB ceiling, and
+at equal OOM scores the kernel kills the larger, the nightly (tauchonki, 17 Dec 2026). So the
+nightly QEMU runs at `OOMScoreAdjust=100`, the lowest a user manager grants, and VM guests
+that take PR jobs at 500, level with worker processes. The gap is 0.4 of the ceiling, so a PR
+guest goes first unless it holds about 45 GiB less than the nightly; TauCeti's PR CI recovery
+re-dispatches a head left without a build status. Scores are set when a guest launches; a live
+update leaves running guests with the scores they started with. The nightly
 runs at the PR builds' CPU weight within the CI slice, which outranks the worker slice. Fleet
 has no on-demand protected slots: the guest stays warm, and PR recovery cannot borrow it.
+
+A host can make its shared CI slots stand aside while its nightly slot runs its job:
+`tauceti-fleet nightly-yield HOST --on` (`--off` to stop, no flag to show the setting). It sets
+`ci_pr_yields_to_nightly` in `host.json`, is off by default, and applies live: no drain, no
+admission change, no guest restart. While the nightly guest is busy, each shared slot that takes
+PR jobs starts no new guest once its current one ends; when the nightly job ends, the slots start
+guests again within a controller pass. Nothing running or registered is touched: a PR build
+finishes, and a guest already online when the nightly starts may still take one job. Retiring idle
+runners was rejected: a deregistration can race a job GitHub is assigning, and a replacement may
+not fit the memory left. A recovery that recreates a runner identity a queued job already targets
+never waits. Staging on those slots waits too. Advertising staging only during the nightly would
+need the slot's guest swapped twice a day, with the same retirement risks, and a staging-only guest
+left behind (for example after a rollback) would hold the slot until a staging job came. TauCeti's
+`staging_order` sends staging only to tauchonki2, so on a host outside it nothing waits; do not
+enable the option on a host that `staging_order` names. Anything uncertain behaves as without the
+option: no nightly slot, an unreadable or foreign nightly state, no known job start, a nightly unit
+systemd does not confirm active, or a nightly job older than 8 hours. Protected and reserved
+staging slots never wait. `tauceti-fleet status` shows the setting and whether the nightly is
+holding new guests back. Decision 421 enabled it on tauchonki, whose nightly guest plus one PR
+guest left its 60 workers without memory for about 5 hours a day (December 2026).
 
 PR-status reconciliation can reserve `ci_protected_slots` with `kind = "pr-status"`
 in a separate `TauCetiPRStatus` runner group. These disposable guests have two CPUs
@@ -306,7 +336,13 @@ uvx --from 'git+https://github.com/TauCetiProject/TauCetiFleet.git@main' tauceti
 ```
 
 `update local` uses this account's host identity even without an operator
-inventory. The new updater also supports SSH targets running the old controller:
+inventory. The new controller runs under the Python that runs the update. Under
+`uvx` that may be a uv-managed CPython, which cannot find NixOS's CA certificates
+(uv prefers it even with `--python python3`); a host with a CI broker refuses such
+an update before any change. On NixOS run `python3 -m tauceti_fleet update local`
+from a clean checkout of main instead. The launcher then keeps
+`/run/current-system/sw/bin/python3`; `uvx --python-preference only-system` would
+pin a Nix store path that garbage collection can later remove. The new updater also supports SSH targets running the old controller:
 it restarts only that controller's main process via its existing systemd restart
 policy. Later updates use SIGHUP and preserve admission leases during re-exec.
 
@@ -328,16 +364,34 @@ completions and memory events when choosing concurrency. Workers use currently
 available memory under the same parent ceiling. CI receives
 priority over this fleet, not an entitlement over other users' allocations.
 
+Choosing slot types: for PR build capacity, use native PR slots (`--ci pr`).
+They are the recommended default for typical hosts. The host reclaims a native
+job's clean file cache directly, while a VM guest's file cache stays charged to
+QEMU until the guest releases it and reports the freed pages, and every ordinary
+VM exposes the shared CI RAM ceiling (or `--ci-memory-gib` if higher; that flag
+is a floor, not a cap). In practice the same hardware runs many more native
+builds: chungus5 (96 threads, 125 GiB) runs 15 native PR slots, while verdandi,
+the same model, stalled on memory with 7 VM slots on 18 Dec 2026. Native jobs
+run in a private rootless namespace, which shares the host kernel. VM slots are
+the paranoid option: staging-capable registrations (`--ci staging` or `--ci both`)
+use them, and on a mixed host `reserve-staging` keeps the remaining ordinary
+slots native. Choose VMs for PR work only when a host's owner specifically
+requires VM isolation, and then size them by measured guest memory.
+
 Example CI configurations for dedicated volunteer hosts:
 
 ```sh
-# 64 cores / 500 GB RAM: 12 jobs, 408 GiB including guest overhead.
+# Typical prepared PR build host (recommended): up to 12 native PR slots. Tune the
+# ceiling by completed builds per hour, job latency and memory pressure.
+tauceti-fleet enable local --ci pr --max-jobs 12
+# VM examples, for hosts that must also take staging:
+# 64 cores / 500 GB RAM: up to 12 VM jobs.
 tauceti-fleet enable local --ci both --max-jobs 12 --ci-vcpus 16 --ci-memory-gib 32
-# 88 cores / 1 TB RAM: 24 jobs, 816 GiB including guest overhead.
+# 88 cores / 1 TB RAM: up to 24 VM jobs.
 tauceti-fleet enable local --ci both --max-jobs 24 --ci-vcpus 16 --ci-memory-gib 32
-# 32 cores / 128 GB RAM: 3 jobs, 102 GiB including guest overhead.
+# 32 cores / 128 GB RAM: up to 3 VM jobs.
 tauceti-fleet enable local --ci both --max-jobs 3 --ci-vcpus 16 --ci-memory-gib 32
-# Explicit memory-overcommit trial; 384 GiB virtual RAM shares an 80 GiB CI ceiling.
+# Explicit memory-overcommit trial: up to 12 VMs at 80 GiB of virtual RAM each share an 80 GiB physical CI ceiling.
 tauceti-fleet enable local --ci both --max-jobs 12 --ci-vcpus 16 --ci-memory-gib 32 --ci-memory-budget-gib 80
 ```
 
@@ -442,6 +496,18 @@ blocks new rounds and paid launches instead of accidentally admitting a full
 fleet. Runtime decisions and reasons appear in status output. Host settings are
 in `~/.config/tauceti-fleet/host.json`; role/resource changes should be made while
 drained. Fleet worker state is separate from the account's existing manager.
+
+A reduced allowance (a memory pause, its ramp, a lowered ceiling) admits the same number
+of workers, but chooses them by work already invested. Live workers it admitted last pass
+keep their places, so the admitted set only grows as fast as the allowance does; a
+restarted controller keeps the cohort of a decision that has not expired. Places the
+allowance adds go first to rounds that prepared a checkout and builds and hold their first
+paid launch for capacity (oldest hold first), then to other rounds under way, then to the
+rest in configured order. Workers only trade places with workers of the same definition
+and slot group, so each group, the maintenance and both-forge slots and the Forgejo-routed
+slots keep the share the configured order gives them. A held launch gives up after ten
+minutes and its round's preparation is lost; in configured order, idle low-numbered
+workers took the allowance and started new rounds instead (tauchonki, 14 Dec 2026).
 
 ## Worker controls and memory observations
 
@@ -694,7 +760,8 @@ configured RAM in advance. CI defaults to the same shared ceiling; an explicit
 `ci_memory_budget_gib` still applies to its child slice. CPU priorities are
 unchanged. Concurrent compilers can still grow after passing
 the gate, so the aggregate emergency bound remains necessary. Worker processes
-have `OOMScoreAdjust=500`, biasing kernel OOM victim selection toward workers;
+have `OOMScoreAdjust=500`, biasing kernel OOM victim selection toward workers
+over staging and control guests (PR guests run at the same 500, the nightly at 100);
 this does not guarantee protection for large CI guests.
 
 Worker RAM includes cached file data. Estimated working memory subtracts cold
@@ -741,6 +808,19 @@ inventory reads do not authorize cleanup. Job timeouts remain the workflow's
 responsibility. Orphan retirements appear as `ci_orphan_retired` in local events.
 An offline runner that remains registered waits for GitHub's ephemeral-runner
 cleanup; the controller does not infer job completion from lost connectivity.
+
+The controller admits no new worker round while a filesystem its workers write has
+less than 20 GiB free: the home directory, Fleet's state and data, and the workers' data root, build
+cache, Mathlib pool, repository snapshots and GitHub gateway cache, each where the worker's
+environment places it (`TAUCETI_LEGACY_DATA_ROOT`, `TAUCETI_BUILD_CACHE_ROOT`,
+`TAUCETI_SHARED_MATHLIB_ROOT`, `TAUCETI_SHARED_REPOSITORIES_DIR`) or at its default. A store
+not yet created counts as the filesystem it will be created on, and each directory directly under
+the data root counts too, since a part moved elsewhere leaves a link there. A data root the
+controller cannot locate (an `XDG_DATA_HOME` under an unknown account's `~`, say) holds new
+rounds back the same way, without stopping the controller or CI. Rounds already running finish, and admission
+returns on the first pass that finds the space back. Set the floor with
+`worker_disk_floor_gib` in `host.json` (0 turns the check off); `status` shows the
+filesystem and its free space as the admission reason.
 
 When the runner inventory fetch fails (a CI broker 503, for instance), the
 controller keeps AI workers admitted for a grace period, 15 minutes by default,
@@ -1063,7 +1143,17 @@ python tests/host_priority.py
 Configuration: `~/.config/tauceti-fleet`; state: `~/.local/state/tauceti-fleet`;
 runtime/images: `~/.local/share/tauceti-fleet`. These roots support corresponding
 `TAUCETI_FLEET_CONFIG`, `TAUCETI_FLEET_STATE`, and `TAUCETI_FLEET_DATA` overrides
-for isolated tests. Those overrides do not cover systemd user units, which Fleet
+for isolated tests. To keep a host's data directory on another filesystem, run
+`add` with `TAUCETI_FLEET_DATA` set in the host's environment: the host records the
+path as `data_dir` in `host.json`, and every later command, unit and `update` uses
+it without the variable (the variable still wins where it is set). Choose the
+location at the first `add`. Prepared worker runtimes, release links and worker
+checkouts record absolute paths, so to move an installed host's directory, drain
+its roles, move it, and leave a symlink to it at the old path; repeating `add`
+with the variable then records the new path. While a role is enabled or a CI
+guest is outstanding, `add` refuses a `TAUCETI_FLEET_DATA` that is not the
+directory already in use, before it switches the release or the launcher. `prepare` and `update` rebuild a worker runtime they
+find away from the path it was built at. Those overrides do not cover systemd user units, which Fleet
 writes under `~/.config/systemd/user` and drives with `systemctl --user`, so every
 test module (and `tests/__init__.py`, for `python -m unittest tests.test_x`)
 imports `tests/fleet_test_home.py` before any project code: it gives the run a temporary
@@ -1129,6 +1219,71 @@ the worker's current roadmap inventory; when none remain, it logs the condition
 and uses ordinary selection so focus cannot strand a worker. Future roadmap
 additions require updating the configured list or reapplying an updated preset.
 `status` reports the effective whole and fractional slot allocation.
+
+## Slot groups
+
+Every worker slot runs the profile's agent through the worker's full rotation of
+work phases unless the profile divides the slots into groups, each with a count,
+an agent, and optionally the phases it is limited to:
+
+```json
+{
+  "mixed": {
+    "github_account": "operator",
+    "claude_billing": "subscription",
+    "slots": [
+      {"count": 6, "agent": "auto"},
+      {"count": 2, "agent": "claude", "roles": ["review"]},
+      {"count": 1, "agent": "codex", "roles": ["progress"]}
+    ]
+  }
+}
+```
+
+`roles` takes the worker's phase names: `rebase`, `bump`, `lint-repair`,
+`progress`, `fix-ci`, `fix`, `review`, `overlap-fix`, `overlap-scan`, and
+`roadmap`. A group without `roles` runs the full rotation, and one without
+`agent` uses the profile's. Fleet writes each group as the `agent` and `only`
+keys of its workers' definitions and holds every group to the profile's other
+keys: API billing admits only `claude` groups, and an `auto` group excludes
+`author_model` and `author_effort`. `doctor` checks the agent CLI of every group.
+
+The same list can be read and replaced on a running host, without a drain:
+
+```sh
+tauceti-fleet slots big-server            # the groups, their workers, and how many are admitted
+tauceti-fleet slots big-server --group 4:auto --group 4:claude:review --group 1:codex:progress
+tauceti-fleet slots big-server --clear    # every slot alike again
+```
+
+Each `--group` is `COUNT:AGENT[:ROLE,ROLE...]`; an empty agent, as in
+`2::review`, keeps the profile's. The groups given replace the saved list.
+Repeating `add` applies the profile's `slots` the same way when the profile has
+the key, and leaves the host's groups alone when it does not.
+
+Worker ids stay positional (`fleet-<machine>-<n>`). An edit keeps every worker
+in a group that still describes it and rewrites only the definitions that
+change group: going from the profile above to the command above rewrites two of
+the nine. The worker manager restarts a worker whose `agent` or `only` changed
+once its round in flight finishes. Fleet admits a
+worker whose agent or phases were rewritten, including by `--clear`, only once
+its live status shows the new ones, so one that has not started yet waits for
+its first pass after it does. A group that
+shrinks gives up admissions and keeps its definitions, as lowering
+`workers --max` does, and a group that grows later takes those definitions
+before any is added.
+
+The counts say how many slots exist; `workers --max` remains the admission
+ceiling, so raise it when the groups total more. A ceiling below the total
+admits each group within one slot of its proportional share, and raising the
+ceiling only adds slots: a ceiling of five on the profile above admits three
+`auto` slots, one reviewer, and the progress slot. [Roadmap focus](#roadmap-focus)
+takes its share from the admitted slots whose phases include `roadmap`.
+
+Groups and `--maintenance-workers` both set work phases, so a host takes one or
+the other: give the maintenance slots a group with their roles instead. The
+both-forge and forge-preference counts still apply to the lowest-numbered slots,
+whatever group holds them.
 
 ## Target lists
 
@@ -1209,6 +1364,39 @@ A worker under a target list takes no roadmap focus. With both set, `focus`,
 `targets` and `status` say that the focus share is not applied; it applies again
 after `targets HOST --clear`.
 
+## Goals
+
+A goal is a target list kept in the roadmap repository as `goals/NAME-items.md`
+(the roadmap repository's `goals/README.md` describes goals, and TauCetiWorker's
+`docs/target-lists.md` how a worker chooses from one). Have every worker on a
+host author from it:
+
+```sh
+tauceti-fleet goal big-server                  # show the goal
+tauceti-fleet goal big-server some-goal        # author from goals/some-goal-items.md
+tauceti-fleet goal big-server --only           # with no eligible item, author nothing
+tauceti-fleet goal big-server --clear          # workers choose areas themselves again
+```
+
+With no eligible item a round authors an ordinary roadmap round in one of the
+goal's areas; `--only` makes it author nothing instead, and `--no-only` undoes
+that. Either may accompany a name. A name is letters, digits, `_` and `-`,
+starting with a letter or digit. A goal and a target list are exclusive: `goal`
+refuses while a list is set and names `targets HOST --clear`, and `targets`
+refuses while a goal is set and names `goal HOST --clear`.
+
+The host saves `goal` and `goal_only` in `host.json`, and the controller writes
+them into every worker definition on its next pass. No drain is needed: the
+worker manager restarts each worker once its round in flight finishes. Each
+round reads the items file from its own roadmap checkout, so Fleet never opens
+it and shows no item counts; `goal HOST` and `status` show the name, whether
+`--only` is set, and the rounds in progress that hold an item. Setting a goal
+needs the installed TauCetiWorker to report `goal` in its Fleet protocol and a
+running manager to advertise `goal` and `graceful_restart` for the same
+`workers.toml`; clearing needs only `graceful_restart`. `doctor` blocks worker
+activation while a goal is set and the installed worker has no goal support.
+As under a target list, workers take no roadmap focus while a goal is set.
+
 ## Weekly schedule
 
 Admit new worker rounds only during chosen parts of the week:
@@ -1273,6 +1461,22 @@ reads of the public `api-docs.yml` run list on `main` (the 20 newest successful 
 runs, taking whichever finished last, so a rerun of an older run counts). When the newest finished run did not succeed
 and the last success is more than 24 hours old, it sends one alert; the next successful run sends
 one recovery message. An unreadable run list neither opens nor closes the alert.
+
+Once an hour it also reads the public CI pool summary that `status` shows (two reads of
+ci-data.taucetiproject.org, no GitHub requests) and judges each host's pool on its builds'
+successes against successes plus failures; cancellations and skips do not count. A pool alerts
+once when, in its 3 h or 24 h window, it finished at least 10 such builds with under 10%
+successes, its 3 h window is also under 10%, and the rest of the fleet in the same window
+finished at least 10 with over half succeeding and is not under half in the last 3 h either (so a
+broken `main` is not blamed on one host). The shared pools count toward the rest of the fleet.
+A slot whose guest cannot build fails fast, so the 3 h window catches it within a few hours
+while a healthy slot finishes only a handful of builds in 3 h; the 24 h window catches slower
+failures. The alert closes with one message when the pool's latest build succeeded after the
+alert opened and its 3 h window is at least half successes; after that, only windows that start
+after the recovery (by the summary's own observation time) can reopen it. The shared pools
+(`self-hosted`, `github`, `namespace`, `unknown`) are not judged. A partial, stale or
+unreadable summary, one missing a window, or a pool that finished nothing in 3 h neither opens
+nor closes an alert.
 
 Without `--zulip-config` the messages go only to the unit's journal
 (`journalctl --user -u tauceti-fleet-alert`). With it, they are posted as a Zulip bot,
@@ -1354,7 +1558,10 @@ private SSH targets and credentials. Configure both readers before starting
 producers; empty/unconfigured public scopes fail closed.
 
 Public projections contain permanent host and VM/runner identities, coarse
-worker states, prepared CPU/memory/compiler pressure and source freshness. They
+worker states, prepared CPU/memory/compiler pressure, worker task counts and
+task-limit rejections, per-drive I/O rates and latency under kernel device names
+(`nvme0n1`, `sda`, `md127`, `dm-0`; the broker rejects any other name) and source
+freshness. They
 exclude private paths, raw errors, process arguments, credentials, environment,
 prompts and model output. Unsupported metrics remain unknown. Slot absence and
 observer failure do not establish free capacity. Historical telemetry starts only
@@ -1407,6 +1614,8 @@ Gradually move worker slots to Forgejo with `tauceti-fleet workers HOST --forgej
 The highest-numbered selected slots discover, maintain and author PRs on Forgejo using the ordinary
 worker source flags; remaining slots continue on GitHub. Set the count to `0` to return
 them to GitHub. Lower-numbered GitHub slots retain admission priority under pressure.
+With [slot groups](#slot-groups), the selected slots are the last ones admitted under the
+ceiling, and each keeps its group's agent and phases.
 This does not change the admission ceiling, CI routing or active rounds.
 
 Keep some slots tending existing PRs on both forges with `tauceti-fleet workers HOST --maintenance-workers 10`.
@@ -1454,6 +1663,17 @@ GitHub-first, review-first and Forgejo-first counts together cannot exceed `--ma
 needs a Worker release and running manager that support `prefer_forge`; workers pick it up between
 rounds.
 
+The worker hard-links build outputs from a shared cache (`TAUCETI_BUILD_CACHE_ROOT`, default
+`~/.cache/tauceti/builds` in the account's passwd home) into checkouts under the worker's data
+root: `worker-data/root` in Fleet's data directory, or `TAUCETI_LEGACY_DATA_ROOT` when set with
+`--env`, or `~/.local/share/tauceti` while only that holds worker state. The pool, that root's
+`checkouts` and `state` (each where it really is, when it is a symbolic link), and a
+`LAKE_CACHE_DIR` set with `--env` in place of `state`, must be on one filesystem. `doctor` reports `worker-build-cache`
+as blocked, which also refuses `enable --workers`, when they are not or when one cannot be
+inspected; point the cache at the data filesystem with `--env TAUCETI_BUILD_CACHE_ROOT=PATH`.
+`--env TAUCETI_SHARED_ARTIFACTS=0`, or an empty `LAKE_CACHE_DIR`, turns the sharing, and with it the requirement, off; a `bubble`
+profile's rounds prepare no host cache, so the check does not apply to them.
+
 Set an environment variable for every worker with `tauceti-fleet workers HOST --env NAME=VALUE`,
 and remove one with `--unset-env NAME`; both repeat. The host stores them as `worker_env` and
 writes them into each generated worker definition's `env` table, so they survive the controller
@@ -1468,8 +1688,18 @@ Set the swap the workers slice may use with `tauceti-fleet workers HOST --swap-g
 The host stores it as `workers_swap_gib`, rewrites only that line of its workers slice unit and
 reloads systemd, so the running slice takes it immediately; workers and admissions continue.
 The installed Worker and running manager must advertise source-selection support;
-changes take effect between rounds. Provision the existing private Forgejo worker
-credential before enabling native slots. Increase the count only after checking useful
+changes take effect between rounds. Provision the private Forgejo worker credential
+before enabling native slots: an owned file of mode 0600 at `~/.config/tauceti-forgejo/worker-token`,
+or at the absolute path the worker environment's `TAUCETI_FORGEJO_TOKEN_FILE` names. Raising a
+Forgejo, maintenance or both-forge count, or changing the worker environment while one is nonzero,
+refuses what the worker would refuse when those slots start: `TAUCETI_PR` with maintenance or
+both-forge slots (it targets one forge), and, for a `TAUCETI_REPO` other than TauCeti or another
+Forgejo server, a missing origin or native repository ID (`TAUCETI_FORGEJO_REPOSITORY_ID`). The
+default credential file is used only while `TAUCETI_FORGEJO_ORIGIN` is unset or exactly
+`https://git.taucetiproject.org`: the worker resolves it under each slot's own home for any other
+spelling of the same server, so those need `TAUCETI_FORGEJO_TOKEN_FILE`. Setting a count to `0`
+is never refused. `doctor` reports both as `worker-forgejo-slots` and `forgejo-token`, which block
+`enable --workers`. Increase the count only after checking useful
 work, queue admission, Forgejo latency and server resource pressure.
 Before downgrading to a Worker release without source-selection support, set the count
 to `0` and wait for those workers to adopt their GitHub definitions. Keep at least one

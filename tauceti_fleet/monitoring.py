@@ -42,17 +42,40 @@ def identity(value, pattern):
     return value if isinstance(value, str) and re.fullmatch(pattern, value) else None
 
 
+# Kernel names of whole drives and arrays, canonical and bounded; the CI broker and receiver
+# accept no other drive name, so any other name is published as unknown.
+PUBLIC_DEVICE = r"nvme(?:0|[1-9]\d{0,3})n[1-9]\d{0,4}|(?:sd|vd|xvd)[a-z]{1,4}|md(?:0|[1-9]\d{0,6})|dm-(?:0|[1-9]\d{0,6})"
+# The receiver's numeric ceiling, and the largest count JavaScript holds exactly.
+PUBLIC_NUMBER = 1e18
+PUBLIC_COUNT = 2**53 - 1
+
+
+def bounded(value):
+    value = number(value)
+    return value if value is not None and value <= PUBLIC_NUMBER else None
+
+
+def count(value):
+    return value if type(value) is int and 0 <= value <= PUBLIC_COUNT else None
+
+
 def drives(value):
     """The controller's last minute of per-drive write rate and latency."""
     if not isinstance(value, dict) or not isinstance(value.get("drives"), list):
         return None
-    keys = ("writes_per_second", "write_mib_per_second", "write_latency_ms", "reads_per_second",
-            "read_mib_per_second", "read_latency_ms", "utilization", "in_flight")
+    rates = ("writes_per_second", "write_mib_per_second", "write_latency_ms", "reads_per_second",
+             "read_mib_per_second", "read_latency_ms")
+    fraction = lambda v: v if bounded(v) is not None and v <= 1 else None  # noqa: E731
     return {
         "observed_at": stamp(value.get("at")),
-        "interval_seconds": number(value.get("interval_seconds")),
+        "interval_seconds": bounded(value.get("interval_seconds")),
         "drives": [
-            {"device": identity(row.get("device"), r"[a-z0-9-]{1,16}"), **{k: number(row.get(k)) for k in keys}}
+            {
+                "device": identity(row.get("device"), PUBLIC_DEVICE),
+                **{k: bounded(row.get(k)) for k in rates},
+                "utilization": fraction(row.get("utilization")),
+                "in_flight": count(row.get("in_flight")),
+            }
             for row in value["drives"][:32]
             if isinstance(row, dict)
         ],
@@ -135,8 +158,11 @@ def project(entry, value, transport_at=None, connected=False):
             for k in ("working_set", "charged", "maximum", "high", "swap", "oom_kill", "stall_some", "stall_full")
         },
         "worker_tasks": {
-            k: number((memory.get("tasks") or {}).get(k))
-            for k in ("current", "maximum", "peak", "rejected", "new_rejections", "sample_seconds", "last_rejection_at")
+            **{
+                k: count((memory.get("tasks") or {}).get(k))
+                for k in ("current", "maximum", "peak", "rejected", "new_rejections")
+            },
+            **{k: bounded((memory.get("tasks") or {}).get(k)) for k in ("sample_seconds", "last_rejection_at")},
         },
         "worker_admission": {
             "state": admission.get("state") if admission.get("state") in ("at_ceiling", "paused") else "unknown",
