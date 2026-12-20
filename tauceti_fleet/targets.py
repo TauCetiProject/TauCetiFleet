@@ -27,7 +27,7 @@ _INSPECTIONS = {}
 REPOSITORY = "TauCetiProject/TauCeti"
 FILE_ONLY = "Counted from the file's marks and this host's rounds; workers separately resolve open and merged pull request markers at any age"
 RESTART_MANAGER = (
-    "on the host run `systemctl --user restart tauceti-fleet-workers.service`, then set the list again. "
+    "on the host run `systemctl --user restart tauceti-fleet-workers.service`, then repeat the change. "
     "Workers in their own scopes keep running and the new manager adopts them; a worker whose status shows "
     "degraded isolation runs inside the manager's service and its round ends with it"
 )
@@ -47,23 +47,23 @@ def running_manager():
                  if argv[i] == "workers" and Path(argv[i - 1]).name == "tauceti"), "")
 
 
-def require_support(*, clearing=False):
+def require_support(*, clearing=False, keys=("roadmap_targets", "targets_inspect"), feature="canonical target-list inspection"):
     """Gate changes on both the installed runtime and the actual live manager."""
     from . import host
 
     protocol = capabilities.worker_protocol()
-    if not clearing and (protocol.get("roadmap_targets") != 1 or protocol.get("targets_inspect") != 1):
-        raise FleetError("The installed TauCetiWorker has no canonical target-list inspection support; install a merged release first")
+    if not clearing and any(protocol.get(key) != 1 for key in keys):
+        raise FleetError(f"The installed TauCetiWorker has no {feature} support; install a merged release first")
     manager = running_manager()
     if manager == "":
         raise FleetError("Cannot tell which worker runtime the running manager uses; " + RESTART_MANAGER)
     if manager:
         live = host.manager_ping()
-        required = ("graceful_restart",) if clearing else ("roadmap_targets", "targets_inspect", "graceful_restart")
+        required = ("graceful_restart",) if clearing else (*keys, "graceful_restart")
         configured = live.get("config")
         same_config = isinstance(configured, str) and Path(configured).resolve() == (config_dir() / "workers.toml").resolve()
         if not all(live.get(key) == 1 for key in required) or not same_config:
-            raise FleetError("The running worker manager lacks target-list inspection or graceful replacement; " + RESTART_MANAGER)
+            raise FleetError(f"The running worker manager lacks {feature} or graceful replacement; " + RESTART_MANAGER)
     return manager or executable("tauceti")
 
 
@@ -232,6 +232,8 @@ def _configure(payload, workers):
     elif text is not None or path is not None:
         if text is not None and path is not None:
             raise FleetError("Transfer a list or name one on the host, not both")
+        if config.get("goal"):
+            raise FleetError(f"This host's workers follow goal {config['goal']}; remove it first with goal HOST --clear")
         require_support()
         if path is not None:
             if not isinstance(path, str) or not Path(path).is_absolute():
