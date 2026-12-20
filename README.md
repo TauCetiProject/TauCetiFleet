@@ -816,8 +816,10 @@ floor. The controller reads the "full" line of `/proc/pressure/memory` (the shar
 non-idle task stalled on memory) each pass. When its 60-second average is at or above 10% and
 the 10-second average is too, the allowance is cut at once by avg60 / 40 of itself, rounded up
 (a quarter at 10%, at most half from 20%), and again every 30 seconds while both stay there;
-a cut is never more than 30 seconds after the last one, and a fresh controller resumes that
-pacing. Between 3 and 10% the allowance holds: available memory can still cut it but not grow
+no pressure cut comes within 30 seconds of the last one, and a restarted controller resumes
+that pacing. A pressure cut delays growth, not the shortfall's own cuts. While a stale CI runner
+list holds admission, the cut is taken from the held count. When avg60 is still at or above 10%
+but avg10 has dropped below it, the earlier cuts are working, and the hold below applies. Between 3 and 10% the allowance holds: available memory can still cut it but not grow
 it, except that an allowance below a sixth of the maximum may grow back to that sixth, so a
 host whose CI alone keeps pressure in that band does not sit at 0 workers. With both averages
 below 3% available memory alone decides, as above. A full allowance is left alone below 10%.
