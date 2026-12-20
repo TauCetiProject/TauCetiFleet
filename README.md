@@ -843,6 +843,8 @@ pressure, the hold-band creep), it grows by at most 4 workers in any 3 minutes, 
 admits a few new rounds at a time instead of a cohort. Cuts are not paced by it. The reason
 says `host memory headroom recovering, pacing new rounds` while the ramp holds growth back, the
 decision records the recent growth as `ramp_grown`, and a restarted controller keeps it.
+While a stale CI runner list holds admission, the allowance does not grow past the held count,
+so the list's return does not release growth that accrued behind it.
 `worker_ramp_workers` (a whole number, 0 for the earlier pace of a sixth of the maximum every 30
 seconds) and `worker_ramp_seconds` in `host.json` override it. On 21 Dec 2026 chungus5 went from
 6 to 35 allowed in 3.5 minutes and its workers' memory rose by 24 GiB over the next 20 minutes
