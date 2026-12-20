@@ -614,6 +614,25 @@ class RampLimit(unittest.TestCase):
         limits = [step(scaler, 130 + 30 * n, 40, psi=psi(6), hold_growth=1, ramp=self.RAMP) for n in range(7)]
         self.assertEqual(limits, [31, 32, 33, 34, 34, 34, 35])
 
+    def test_no_growth_piles_up_behind_a_stale_runner_list(self):
+        scaler = self.drained()
+        # The list holds 4 for ten minutes: nothing accrues past it to release when it returns.
+        for now in range(400, 1000, 30):
+            self.assertEqual(step(scaler, now, 100, ramp=self.RAMP, held=4), 4)
+        self.assertEqual(scaler.target, 4)
+        self.assertEqual(step(scaler, 1000, 100, ramp=self.RAMP), 8)
+
+    def test_the_forecast_is_the_budget_at_the_next_increase(self):
+        scaler = self.drained()
+        # 1 at 400 (one footprint of room), 2 at 550: at 580 the 1 has left the window, so 3 are free.
+        self.assertEqual(step(scaler, 400, 22.5, ramp=self.RAMP), 1)
+        self.assertEqual(step(scaler, 550, 24.5, ramp=self.RAMP), 3)
+        # Paced 30 s after that change; by then 2 are free, not today's 1.
+        self.assertEqual(step(scaler, 560, 100, ramp=self.RAMP), 3)
+        self.assertEqual(scaler.decision["next_increase_at"], 580)
+        self.assertEqual(scaler.decision["next_worker_limit"], 5)
+        self.assertEqual(step(scaler, 580, 100, ramp=self.RAMP), 5)
+
     def test_a_restart_keeps_the_ramp(self):
         scaler = self.drained()
         self.assertEqual(step(scaler, 400, 100, ramp=self.RAMP), 4)
@@ -638,7 +657,7 @@ class RampLimit(unittest.TestCase):
         self.assertEqual(host.worker_ramp(dict(worker_ramp_workers=0)), (0, 180))
         for bad in (True, -1, 1.5, "2", None):
             self.assertEqual(host.worker_ramp(dict(worker_ramp_workers=bad)), (4, 180), bad)
-        for bad in (True, -1, 0, "60", None, float("inf"), float("nan")):
+        for bad in (True, -1, 0, "60", None, float("inf"), float("nan"), 10**400, 86401):
             self.assertEqual(host.worker_ramp(dict(worker_ramp_seconds=bad)), (4, 180), bad)
 
 

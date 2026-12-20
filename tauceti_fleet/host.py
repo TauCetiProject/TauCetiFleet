@@ -2135,11 +2135,9 @@ class Scaler:
             self.grown = []
         else:
             self.grown = [item for item in self.grown if now - ramp_seconds < item[0] <= now]
-        # Workers the allowance may still grow by now, and when the next of them is free again.
+        # Workers the allowance may still grow by now.
         budget = (None if ramp_workers is None
                   else max(0, ramp_workers - sum(count for _, count in self.grown)))
-        freed_at = (min(at for at, _ in self.grown) + ramp_seconds
-                    if ramp_workers is not None and self.grown else None)
         self.short = False
         self.psi = dict(psi) if psi else None
         level = psi_level(self.psi)
@@ -2241,7 +2239,15 @@ class Scaler:
                     return (maximum if held is None else min(maximum, held)), hold_growth
                 return increment, increment
 
-            cap, pace = limits(base)
+            def paced_limits(current):
+                cap, pace = limits(current)
+                if budget is not None and held is not None:
+                    # Under the ramp no growth accrues past what a stale runner list lets be
+                    # published either, or the list's return would release it as one cohort.
+                    cap = min(cap, held)
+                return cap, pace
+
+            cap, pace = paced_limits(base)
             step = min(pace, room, cap - base, maximum - base)
             if budget is not None:
                 step = min(step, budget)
@@ -2252,23 +2258,28 @@ class Scaler:
                 if budget is not None:
                     self.grown.append([now, step])
                     budget -= step
-                    freed_at = min(at for at, _ in self.grown) + ramp_seconds
             else:
                 self.target = base
             if self.target < maximum:
-                cap, pace = limits(self.target)
+                cap, pace = paced_limits(self.target)
                 room = min(pace, room, cap - self.target)
                 lead = "host memory headroom recovering" if room > 0 else "host memory headroom near reserve"
                 if room > 0 and pace == hold_growth and creep:
                     lead = "host memory pressure moderate, growing slowly"
                 due = last_change + RAMP_INTERVAL if last_change is not None else now
                 if room > 0 and budget is not None:
-                    if budget == 0:
+                    # The budget at the next increase: the first time from `due` on when growth
+                    # in the window leaves room for at least one worker.
+                    def free(at):
+                        return max(0, ramp_workers - sum(count for when, count in self.grown
+                                                         if at - ramp_seconds < when))
+                    for at in sorted({due, *(when + ramp_seconds for when, _ in self.grown)}):
+                        if at >= due and free(at) > 0:
+                            break
+                    if at > due:
                         lead = "host memory headroom recovering, pacing new rounds"
-                        due = max(due, freed_at)
-                        room = min(room, min(self.grown)[1])
-                    else:
-                        room = min(room, budget)
+                    due = at
+                    room = min(room, free(at))
                 return self._result(
                     self.target, "reduced" if self.target else "paused",
                     f"{lead}: {detail}; {self.target} of {maximum} workers allowed",
@@ -2310,8 +2321,9 @@ def worker_ramp(config):
     if isinstance(workers, bool) or not isinstance(workers, int) or workers < 0:
         workers = WORKER_RAMP_WORKERS
     seconds = config.get("worker_ramp_seconds", WORKER_RAMP_SECONDS)
-    if (isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds)
-            or seconds <= 0):
+    # A day at most: a JSON integer too large for a float must not stop the controller.
+    if (isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 < seconds <= 86400
+            or not math.isfinite(seconds)):
         seconds = WORKER_RAMP_SECONDS
     return workers, seconds
 
@@ -3078,7 +3090,8 @@ def daemon():
                 )
                 # Capped after the scaler, so a memory recovery it is part way through keeps its pace;
                 # a shortfall's cuts are from the held count (Scaler.hold).
-                if grace.limit(target) < target:
+                if grace.limit(target) < target or (grace.stale and 0 < target == grace.limit(maximum) < maximum):
+                    # The second case: the ramp keeps the memory allowance at the held count itself.
                     target = grace.limit(target)
                     scaler.hold(target)
                     reason = f"CI runner list unavailable; holding admission at {target} workers"
