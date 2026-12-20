@@ -1,5 +1,6 @@
 """Local user-service controller. All admission and resource decisions are local."""
 
+import collections
 import json
 import os
 import pwd
@@ -716,7 +717,7 @@ def manifest_signature():
 # written, each kept with the manifest signature (and saved configuration) it
 # was built from.
 _manifest = dict(signature=None, workers=[], roles={}, shared_attempts=False)
-_written = dict(key=None, ids=[], shared=False)
+_written = dict(key=None, ids=[], shared=False, kinds={})
 # What a later layout reads back from a written definition: its place, agent and each slot-group key.
 SUMMARY_KEYS = ("id", "agent", *(name for name, *_ in slot_groups.KEYS.values()))
 
@@ -841,8 +842,15 @@ def write_worker_config(config):
     # The definitions just rendered are what parsing the file would return.
     remember_manifest(signature, [dict(id=wid, **{k: v for k, v in fields.items() if v is not None})
                                   for wid, fields, _ in definitions])
-    _written.update(key=(*settings, signature), ids=list(ids), shared=shared)
+    # Workers with identical definitions and slot group are interchangeable for admission (allot).
+    kinds = {wid: json.dumps([fields, group], sort_keys=True, default=str) for wid, fields, group in definitions}
+    _written.update(key=(*settings, signature), ids=list(ids), shared=shared, kinds=kinds)
     return ids
+
+
+def worker_kinds():
+    """Each written worker's definition kind, for `allot`; empty before this process wrote any."""
+    return dict(_written["kinds"])
 
 
 def maintenance_workers():
@@ -1534,6 +1542,7 @@ def worker_statuses():
             status = {k: value.get(k) for k in (
                 "id", "state", "alive", "heartbeat_at", "phase", "target", "detail",
                 "wrapper_pid", "scope_unit", "isolation_error", "restart_count", "agent", "log_file",
+                "launch_held_since",
             )}
             # Workers without focus reporting omit the key; status must not count them as unfocused.
             if "roadmap_focus" in value:
@@ -1857,6 +1866,88 @@ def worker_disk_shortfall(config):
     if least >= floor * GIB:
         return None
     return f"{least / GIB:.1f} GiB free at {path}, under the {floor:g} GiB worker disk floor"
+
+
+# Worker states that mean a round is under way past its survey: it has prepared a checkout and
+# builds, or its agent is running or being verified.
+ROUND_STATES = frozenset({"running", "verifying"})
+
+
+# A worker's wrapper refreshes heartbeat_at every two seconds; an older row is a dead worker's.
+ADMISSION_HEARTBEAT_SECONDS = 60
+# The Worker's shim holds a refused first launch for at most ten minutes, then exits 75. An older
+# mark belongs to a launch that has given up, whatever a late status write still says.
+LAUNCH_HOLD_SECONDS = 900
+
+
+def admission_order(ids, statuses, previous=(), *, now, held=()):
+    """Order workers for a reduced allowance so it goes to work already invested in first.
+
+    The controller admits the first of these, within each kind's share (`allot`). Admission never
+    signals a running agent, but a round that has prepared its checkout and builds asks again
+    before its first inference; refused past its hold (ten minutes), it exits 75 and its
+    preparation is lost. In the configured order a reduced allowance went to the lowest-numbered
+    workers, so idle ones started new rounds while prepared rounds timed out (tauchonki, 14 Dec
+    2026: 23 fix rounds lost after 26 to 30 minutes at "10 of 60 workers allowed"). The allowance
+    stays the same size. In order it goes to:
+
+    0. live workers it admitted last pass, rounds under way first, so the cohort only grows when
+       the allowance does (the memory ramp keeps pacing new work) and only changes when a worker
+       dies or it shrinks; one with no status row yet keeps its place, since a worker admitted
+       moments ago may not have reported;
+    1. rounds holding prepared work for capacity, oldest hold first;
+    2. other rounds under way, for their later launches;
+    3. everyone else, in configured order;
+    4. workers `held` back until they apply rewritten definitions, which are not admitted anyway.
+
+    `statuses` is the previous pass's worker status and `previous` its published allowance.
+    """
+    position = {worker: index for index, worker in enumerate(ids)}
+    previous = {worker for worker in previous or () if worker in position}
+    rank = {worker: (0, 0) for worker in previous}
+    for status in statuses or ():
+        if not isinstance(status, dict):
+            continue
+        worker, state = status.get("id"), status.get("state")
+        if not isinstance(worker, str) or worker not in position:
+            continue
+        rank.pop(worker, None)
+        beat = status.get("heartbeat_at")
+        if (not isinstance(state, str) or status.get("alive") is not True or type(beat) not in (int, float)
+                or not now - ADMISSION_HEARTBEAT_SECONDS <= beat <= now + ADMISSION_HEARTBEAT_SECONDS):
+            continue
+        launch = status.get("launch_held_since")
+        holding = (state == "waiting-capacity" and type(launch) in (int, float)
+                   and now - LAUNCH_HOLD_SECONDS <= launch <= now)
+        if worker in previous:
+            rank[worker] = (0, 0 if holding or state in ROUND_STATES else 1)
+        elif holding:
+            rank[worker] = (1, launch)
+        elif state in ROUND_STATES:
+            rank[worker] = (2, 0)
+    for worker in held:
+        if worker in position:
+            rank[worker] = (4, 0)
+    return sorted(ids, key=lambda worker: (*rank.get(worker, (3, 0)), position[worker]))
+
+
+def allot(ids, target, order, kinds):
+    """The first `target` workers of `order` that keep the configured mix.
+
+    The configured order is a policy as well as a list: slot groups take proportional shares, and
+    maintenance, both-forge and Forgejo-routed slots sit at fixed places in it. Each kind of
+    definition (`kinds`, by worker id) gets as many places as it has among the first `target`
+    configured ids, so reordering only swaps workers with identical definitions. A worker of
+    unknown kind keeps its configured place.
+    """
+    quota = collections.Counter(kinds.get(worker, worker) for worker in ids[:target])
+    chosen = []
+    for worker in order:
+        kind = kinds.get(worker, worker)
+        if quota[kind] > 0:
+            quota[kind] -= 1
+            chosen.append(worker)
+    return chosen
 
 
 # How long the controller keeps AI workers admitted while the CI runner list is unavailable.
@@ -2266,6 +2357,17 @@ def daemon():
         last_tree = 0
         tree_state = None
         previous_tasks = None
+        # The last pass's worker status: reading it before publication would delay admission.
+        statuses = None
+        # A live handover keeps the cohort the previous controller admitted while it is current.
+        admitted_before = ()
+        try:
+            handed = read(state_dir() / "admission.json", {})
+        except FleetError:
+            handed = {}
+        if (isinstance(handed, dict) and isinstance(handed.get("workers"), list)
+                and type(handed.get("expires_at")) in (int, float) and handed["expires_at"] > time.time()):
+            admitted_before = [worker for worker in handed["workers"] if isinstance(worker, str)]
         heartbeat = AdmissionHeartbeat()
         heartbeat.start()
         while not stopping:
@@ -2420,7 +2522,11 @@ def daemon():
                 with locked(state_dir() / "worker-definitions.lock"):
                     held = acknowledge_workers()
                     maintenance = maintenance_workers()
-                    admitted = [wid for wid in ids[:target] if wid not in held]
+                    order = ids
+                    if 0 < target < len(ids):
+                        ranked = admission_order(ids, statuses, admitted_before, now=time.time(), held=held)
+                        order = allot(ids, target, ranked, worker_kinds())
+                    admitted = [wid for wid in order[:target] if wid not in held]
                     roadmap_focus = focus.policy(config, [w for w in admitted if w not in maintenance])
                     published = dict(
                         version=1,
@@ -2432,6 +2538,7 @@ def daemon():
                     )
                     with admission_lock():
                         atomic(state_dir() / "admission.json", published)
+                admitted_before = admitted
                 grace.settle(target)
                 heartbeat.publish(published, until=deadline)
                 statuses = worker_statuses()  # Parsed after publication: on a loaded host it is slow.
@@ -2486,6 +2593,7 @@ def daemon():
                 error = None
             except (FleetError, OSError, ValueError, KeyError) as exc:
                 heartbeat.withdraw()
+                admitted_before = ()
                 message = str(exc)
                 if message != error:
                     print("tauceti-fleet: " + message, file=sys.stderr, flush=True)
