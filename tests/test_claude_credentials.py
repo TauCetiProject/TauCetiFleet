@@ -138,6 +138,25 @@ class ClaudeCredentials(unittest.TestCase):
         self.assertIsNone(store.host_config().get("claude_token_file"))
         self.assertNotIn("CLAUDE_CONFIG_DIR", self.workers()[1][0].get("env", {}))
 
+    def test_rewriting_definitions_reads_them_back_only_for_a_slot_the_record_lacks(self):
+        store.update_host(max_workers=2)
+        self.add()
+        first, second = (w["id"] for w in self.workers()[1])
+        sources = store.state_dir() / "claude-sources.json"
+        self.assertEqual(set(json.loads(sources.read_text())), {first, second})
+        store.update_host(max_open_prs=9)
+        with patch("tomllib.loads", side_effect=tomllib.loads) as loads:
+            host.worker_config(store.host_config())
+        self.assertEqual(loads.call_count, 0)
+        # A record written before a slot existed falls back to the definitions on disk for it.
+        sources.write_text(json.dumps({first: None}))
+        store.update_host(max_open_prs=10)
+        with patch("tomllib.loads", side_effect=tomllib.loads) as loads:
+            host.worker_config(store.host_config())
+        self.assertEqual(loads.call_count, 1)
+        self.assertEqual(json.loads(sources.read_text()), {first: str(store.config_dir() / "secrets/claude"),
+                                                           second: str(store.config_dir() / "secrets/claude")})
+
     def test_a_slot_the_manager_retired_keeps_its_pin_until_its_own_reset(self):
         self.retired_slot_keeps_its_pin(store.data_dir() / "worker-data/root")
 
