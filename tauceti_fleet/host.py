@@ -1,8 +1,12 @@
 """Local user-service controller. All admission and resource decisions are local."""
 
+import collections
+import hashlib
 import json
 import os
+import pwd
 import re
+import shutil
 import signal
 import socket
 import sys
@@ -42,6 +46,7 @@ from .store import (
     host_config,
     locked,
     read,
+    recorded_data_dir,
     state_dir,
     update_host,
     change_host,
@@ -138,6 +143,46 @@ def ci_role_idle(config):
     return not config["ci_enabled"] and not vm.outstanding()
 
 
+def data_dir_in_use(config):
+    """Where this installation's processes keep their data now, whatever this call's environment says.
+
+    host.json records it; before it did, the controller unit carried the only explicit setting, and
+    that outranks the default, which such a unit never used.
+    """
+    if config.get("data_dir"):
+        return Path(config["data_dir"]).expanduser()
+    try:
+        unit = (units() / "tauceti-fleet.service").read_text()
+    except OSError:
+        unit = ""
+    for line in unit.splitlines():
+        try:
+            name, _, value = json.loads(line.removeprefix("Environment=")).partition("=")
+        except (ValueError, AttributeError):
+            continue
+        if line.startswith("Environment=") and name == "TAUCETI_FLEET_DATA":
+            return Path(value.replace("%%", "%")).expanduser()
+    return recorded_data_dir()
+
+
+def require_data_dir_kept(config):
+    """Refuse moving an active host to the data directory this process's TAUCETI_FLEET_DATA names."""
+    in_use = data_dir_in_use(config)
+    # Resolved, so another spelling of the directory or a symlink left at its old path is no move.
+    if (config.get("ci_enabled") or config.get("workers_enabled") or vm.outstanding()) and data_dir().resolve() != in_use.resolve():
+        raise FleetError(f"Drain active roles before moving the data directory from {in_use} to {data_dir()}")
+
+
+def preflight_deploy():
+    """Run by the bootstrap from the release it has just unpacked, before it switches `current` and the
+    launcher to that directory: an active host's move is refused there, not after the switch."""
+    if "TAUCETI_FLEET_DATA" not in os.environ:
+        return
+    config = read(config_dir() / "host.json")
+    if config:
+        require_data_dir_kept(config)
+
+
 def configure(payload):
     allowed = {
         "profile",
@@ -195,6 +240,11 @@ def configure(payload):
     if current["ci_enabled"] or current["workers_enabled"] or vm.outstanding():
         if any(current.get(k) != v for k, v in updates.items() if k not in live):
             raise FleetError("Drain active roles before changing host profile or resource configuration")
+    if "TAUCETI_FLEET_DATA" in os.environ:
+        # `add` is the one call an operator makes with the variable set; later callers (the launcher,
+        # units written by the controller, `update`) have no such environment and read this key.
+        require_data_dir_kept(current)
+        updates["data_dir"] = str(data_dir())
     for key, secret in credentials.items():
         if key not in ("anthropic_api_key_file", "github_token_file", "ci_token_file", "github_state_token_file", "ci_broker_token_file"):
             raise FleetError("Unknown credential kind")
@@ -626,11 +676,21 @@ def definition_env(config, shared_attempts=True):
 MAINTENANCE_STAGES = ("rebase", "bump", "lint-repair", "progress", "fix-ci", "fix", "review")
 
 
-def worker_plan(config, shared_attempts=True):
+def resting_workers(ids, statuses):
+    """Those of `ids` that are neither admitted nor in a round, which the manager can stop."""
+    if not ids:
+        return set()
+    admitted = set((read(state_dir() / "admission.json", {}) or {}).get("workers", []))
+    working = {w["id"] for w in statuses if w.get("alive") and w.get("state") not in IDLE_STATES}
+    return set(ids) - admitted - working
+
+
+def worker_plan(config, shared_attempts=True, statuses=None):
     """(id, definition keys, slot group or None) per worker, and the ids in admission order."""
     # Keep existing definitions when reducing admissions: removing a definition
     # makes the manager terminate its worker, including an admitted paid session.
-    preserve = config["workers_enabled"] or any(w.get("alive") for w in worker_statuses())
+    statuses = worker_statuses() if statuses is None else statuses
+    preserve = config["workers_enabled"] or any(w.get("alive") for w in statuses)
     old = written_workers() if preserve else []
 
     def fields(config):
@@ -644,14 +704,31 @@ def worker_plan(config, shared_attempts=True):
         admission = range(len(plan))
     ids = ["fleet-" + config["machine_id"][:8] + f"-{n + 1}" for n in range(len(plan))]
     order = [ids[n] for n in admission]
+    # The manager stops a disabled worker at once, so a position outside every group is
+    # disabled only between rounds. It then stays disabled, whatever its status says while
+    # it stops, until a group takes the position back.
+    grouped = bool(config.get("slots"))
+    outside = {wid for wid, (_, group) in zip(ids, plan, strict=True) if grouped and group is None}
+    disabled = {w["id"] for w in old if w.get("enabled") is False} & outside | resting_workers(outside, statuses)
     # The last forgejo_workers admissions under the ceiling are routed to Forgejo. Slot groups may
     # total fewer workers than the ceiling, and a pause may lower it below the count, so the tail
     # is taken from the workers the ceiling admits.
     eligible = order[: config["max_workers"]]
     routed = set(eligible[max(0, len(eligible) - config.get("forgejo_workers", 0)) :])
     definitions = []
-    for n, (wid, (fields, group)) in enumerate(zip(ids, plan, strict=True)):
+    # The both-forge and preference counts skip the positions outside every group. One of
+    # those keeps the routing it was written with, so a round in flight sees no change:
+    # an earlier shrink may have counted it at a lower number than its position.
+    placed = 0
+    for position, (wid, (fields, group)) in enumerate(zip(ids, plan, strict=True)):
+        n = placed
         slot = dict(fields)
+        if wid in outside:
+            slot.update((key, old[position][key]) for key in ROUTING_KEYS if key in old[position])
+            if wid in disabled:
+                slot["enabled"] = False
+            definitions.append((wid, slot, group))
+            continue
         # Not capped by this snapshot's maximum: a stale controller snapshot must not drop the
         # policy from slots it preserves, and set_worker_policy keeps the count within the maximum.
         maintenance = config.get("maintenance_workers", 0)
@@ -679,6 +756,9 @@ def worker_plan(config, shared_attempts=True):
                 slot["prefer_forge"] = "forgejo"
         elif wid in routed:
             slot.update(github=False, forgejo=True, new_pr_forge="forgejo")
+        if wid in disabled:
+            slot["enabled"] = False
+        placed += 1
         definitions.append((wid, slot, group))
     return definitions, order
 
@@ -697,9 +777,11 @@ def manifest_signature():
 # each kept with the manifest signature (and saved configuration) it was built
 # from.
 _manifest = dict(signature=None, workers=[], roles={}, shared_attempts=False)
-_written = dict(key=None, ids=[], shared=False)
-# What a later layout reads back from a written definition: its place, agent and each slot-group key.
-SUMMARY_KEYS = ("id", "agent", *(name for name, *_ in slot_groups.KEYS.values()))
+_written = dict(key=None, ids=[], shared=False, kinds={}, finishing=[])
+# What a later layout reads back from a written definition: its place, agent, whether
+# it is disabled, and each slot-group key.
+ROUTING_KEYS = ("github", "forgejo", "new_pr_forge", "prefer_forge", "review_first")
+SUMMARY_KEYS = ("id", "agent", "enabled", *ROUTING_KEYS, *(name for name, *_ in slot_groups.KEYS.values()))
 
 
 def written_workers():
@@ -720,7 +802,8 @@ def written_workers():
         summary = {}
     workers = summary.get("workers")
     shared = summary.get("shared_attempts")
-    if summary.get("signature") == list(signature) and isinstance(workers, list) and isinstance(shared, bool) and all(
+    current = summary.get("signature") == list(signature) and summary.get("keys") == list(SUMMARY_KEYS)
+    if current and isinstance(workers, list) and isinstance(shared, bool) and all(
         isinstance(w, dict) and isinstance(w.get("id"), str) and set(w) <= set(SUMMARY_KEYS) for w in workers
     ):
         remember_manifest(signature, workers, share=False, shared_attempts=shared)
@@ -740,7 +823,7 @@ def remember_manifest(signature, workers, share=True, shared_attempts=None):
     _manifest.update(signature=signature, workers=workers, roles=roles, shared_attempts=shared_attempts)
     if share:
         atomic(state_dir() / "worker-summary.json",
-               dict(signature=list(signature), workers=workers, shared_attempts=shared_attempts))
+               dict(signature=list(signature), keys=list(SUMMARY_KEYS), workers=workers, shared_attempts=shared_attempts))
 
 
 def written_roles():
@@ -760,9 +843,12 @@ def worker_config(config):
 
 def write_worker_config(config):
     # Existing worker definitions and the operator's manager are never rewritten.
-    preserve = config["workers_enabled"] or any(w.get("alive") for w in worker_statuses())
+    statuses = worker_statuses()
+    preserve = config["workers_enabled"] or any(w.get("alive") for w in statuses)
     settings = json.dumps(config, sort_keys=True, default=str), preserve
-    current = _written["key"] == (*settings, manifest_signature())
+    # A worker outside every group that was left to finish its round is disabled once it rests.
+    current = (_written["key"] == (*settings, manifest_signature())
+               and not resting_workers(_written["finishing"], statuses))
     if current and _written["shared"]:
         return list(_written["ids"])
     # An install's workers act as one account, so they share one repair attempt budget per PR. It
@@ -780,7 +866,7 @@ def write_worker_config(config):
         targets.require_support()
     if config.get("goal"):
         goal.support()
-    definitions, ids = worker_plan(config, shared)
+    definitions, ids = worker_plan(config, shared, statuses)
     before = written_roles()
     changed = {wid for wid, fields, _ in definitions
                if wid in before and before[wid] != (fields["agent"], fields.get("only", []))}
@@ -820,8 +906,17 @@ def write_worker_config(config):
     # The definitions just rendered are what parsing the file would return.
     remember_manifest(signature, [dict(id=wid, **{k: v for k, v in fields.items() if v is not None})
                                   for wid, fields, _ in definitions])
-    _written.update(key=(*settings, signature), ids=list(ids), shared=shared)
+    finishing = [wid for wid, fields, group in definitions
+                 if config.get("slots") and group is None and "enabled" not in fields]
+    # Workers with identical definitions and slot group are interchangeable for admission (allot).
+    kinds = {wid: json.dumps([fields, group], sort_keys=True, default=str) for wid, fields, group in definitions}
+    _written.update(key=(*settings, signature), ids=list(ids), shared=shared, kinds=kinds, finishing=finishing)
     return ids
+
+
+def worker_kinds():
+    """Each written worker's definition kind, for `allot`; empty before this process wrote any."""
+    return dict(_written["kinds"])
 
 
 def maintenance_workers():
@@ -894,6 +989,11 @@ def configure_slots(payload):
         for index, group in enumerate(groups):
             workers = [wid for wid, _, placed in definitions if placed == index]
             result["slots"].append(dict(group, workers=workers, admitted=len(set(workers) & set(admitted))))
+        outside = [(wid, fields) for wid, fields, placed in definitions if placed is None]
+        if outside:
+            result["outside"] = dict(
+                stopped=[wid for wid, fields in outside if fields.get("enabled") is False],
+                finishing=[wid for wid, fields in outside if fields.get("enabled") is not False])
         total = sum(group["count"] for group in groups)
         if config["max_workers"] < total:
             result["detail"] = (f"The worker ceiling admits {config['max_workers']} of these {total} slots, "
@@ -941,6 +1041,7 @@ def manager_environment():
     return dict(
         TAUCETI_WORKERS_STATE_DIR=str(state_dir() / "workers"),
         TAUCETI_RUNTIME_DIR=str(state_dir() / "worker-runtime"),
+        TAUCETI_DATA_HOME=str(data_dir() / "worker-data"),
     )
 
 
@@ -952,7 +1053,6 @@ def run_workers():
         TAUCETI_FLEET_MACHINE_ID=config["machine_id"],
         TAUCETI_FLEET_EVENTS=str(state_dir() / "worker-events.jsonl"),
         **manager_environment(),
-        TAUCETI_DATA_HOME=str(data_dir() / "worker-data"),
         TAUCETI_WORKER_SLICE="tauceti-fleet-workers.slice",
         # The manager runs at the user manager's floor (100). Each worker
         # wrapper raises itself before starting rounds, so workers stay the
@@ -964,7 +1064,8 @@ def run_workers():
     for field in ("github_state_url", "github_state_token_file"):
         if config.get(field):
             os.environ["TAUCETI_" + field.upper()] = config[field]
-    os.environ["GH_TOKEN"] = Path(config["github_token_file"]).read_text().strip()
+    token = Path(config["github_token_file"]).read_text().strip()
+    os.environ["GH_TOKEN"] = token
     gh_config = state_dir() / "gh"
     gh_config.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.environ["GH_CONFIG_DIR"] = str(gh_config)
@@ -975,20 +1076,151 @@ def run_workers():
     if not binary:
         raise FleetError("Pinned worker runtime is unavailable; run prepare")
     binary = str(Path(binary).resolve())
+    atomic(state_dir() / "worker-manager.json", dict(binary=binary, github_token_sha256=token_digest(token)))
     os.execv(binary, [binary, "workers", "--config", str(config_dir() / "workers.toml"), "manager"])
 
 
+def token_digest(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
 def manager_process():
-    """The running manager's argv, or None when its service process cannot be identified."""
+    """The running manager's argv and environment (None when unreadable), or None when its service
+    process cannot be identified."""
     result = run(["systemctl", "--user", "show", "-p", "MainPID", "--value", "tauceti-fleet-workers.service"], check=False, timeout=2)
     pid = result.stdout.strip() if result.returncode == 0 else ""
     if not pid.isdigit() or pid == "0":
         return None
     try:
-        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        argv = [os.fsdecode(a) for a in Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0") if a]
     except OSError:
         return None
-    return [os.fsdecode(a) for a in argv if a], {}
+    try:
+        environ = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+    except OSError:
+        return argv, None
+    return argv, dict(os.fsdecode(e).split("=", 1) for e in environ if b"=" in e)
+
+
+def worker_definition_env(wid):
+    """The `env` table of this worker's definition in workers.toml, which the manager lays over its own."""
+    import tomllib
+
+    try:
+        specs = tomllib.loads((config_dir() / "workers.toml").read_text(encoding="utf-8")).get("workers", [])
+    except (OSError, ValueError) as exc:
+        raise FleetError(f"Cannot read the worker definitions: {type(exc).__name__}") from None
+    spec = next((s for s in specs if s.get("id") == wid), None)
+    if spec is None:
+        raise FleetError(f"Worker {wid} has no definition in workers.toml")
+    return {str(k): str(v) for k, v in (spec.get("env") or {}).items()}
+
+
+def running_manager():
+    """The runtime, environment and token digest of the running manager, read from its process before
+    its start record. The record holds no environment, so `environ` is None unless the process shows it."""
+    recorded = read(state_dir() / "worker-manager.json", {})
+    argv, environ = manager_process() or ([], None)
+    binary = next((argv[i - 1] for i in range(1, len(argv)) if argv[i] == "workers" and Path(argv[i - 1]).name == "tauceti"), None)
+    token = (environ or {}).get("GH_TOKEN")
+    return dict(binary=binary or recorded.get("binary"), environ=environ,
+                github_token_sha256=token_digest(token) if token else recorded.get("github_token_sha256"))
+
+
+RESTART_MANAGER = (
+    "on the host run `systemctl --user restart tauceti-fleet-workers.service`, then clear the halt again. "
+    "Workers in their own scopes keep running and the new manager adopts them; a worker whose status shows "
+    "degraded isolation runs inside the manager's service and its round ends with it"
+)
+
+
+# What to put right before clearing a halt, by the worker's reason and the forge it names.
+HALT_REMEDY = {
+    "identity-mismatch": dict(
+        github="Give the host a GitHub credential of the account github_account names, or correct github_account",
+        forgejo="Write a token of the Forgejo user TAUCETI_FORGEJO_USER_ID names to the file "
+                "TAUCETI_FORGEJO_TOKEN_FILE names on the host, or correct the user ID"),
+    "invalid-credentials": dict(
+        github="Replace the host's GitHub token (github_token_file, or the stored gh credential)",
+        forgejo="Issue a new Forgejo token for the worker's user and write it to the file "
+                "TAUCETI_FORGEJO_TOKEN_FILE names on the host"),
+    "account-halt": dict(
+        github="Have GitHub lift the suspension or lock on the worker's account",
+        forgejo="Have the Forgejo instance's administrator reinstate the worker's user, "
+                "or give its token the read:user scope"),
+}
+FORGE_NAMES = dict(github="GitHub", forgejo="Forgejo")
+
+
+def halt_forge(reason):
+    """The forge and verdict of a halt reason such as `forgejo:invalid-credentials`."""
+    # A worker release before Forgejo identity checks names GitHub's reasons without the forge.
+    forge, _, verdict = str(reason or "").rpartition(":")
+    return forge or "github", verdict
+
+
+def reported_halt_file(wid, workers_config):
+    """Whether the worker's runner, launched from this configuration, reported the halt record it
+    stopped on. `tauceti workers clear-halt` removes that file whatever its caller's environment,
+    and otherwise falls back to `work --clear-halt` in that environment."""
+    status = read(state_dir() / "workers" / f"{wid}.json", {})
+    path = status.get("halt_file")
+    return (isinstance(path, str) and status.get("workers_config") == str(Path(workers_config).expanduser().resolve())
+            and Path(path).is_absolute() and Path(path).name == "halt.json" and Path(path).parent.name == wid)
+
+
+def clear_halt(worker=None):
+    reasons = {w["id"]: w.get("halt_reason") for w in worker_statuses() if w.get("state") == "halted"}
+    halted = list(reasons)
+    if worker is not None and worker not in halted:
+        raise FleetError(f"Worker {worker} is not halted")
+    cleared = [worker] if worker else halted
+    if not cleared:
+        return dict(cleared=[], detail="No worker on this host is halted")
+    # `workers restart` starts a manager of its own, outside the worker slice, when it finds none.
+    if run(["systemctl", "--user", "is-active", "--quiet", "tauceti-fleet-workers.service"], check=False).returncode:
+        raise FleetError("The worker manager is not running; enable workers before clearing a halt")
+    # A worker keeps its halt record beside the runtime it runs from, and a live update leaves the
+    # running manager on the runtime it started with, so clear with that one.
+    manager = running_manager()
+    binary = manager.get("binary")
+    if not binary:
+        raise FleetError("Cannot tell which worker runtime the running manager uses; " + RESTART_MANAGER)
+    # Restarted workers inherit GH_TOKEN from the manager, which read the token file once. A Forgejo
+    # source reads TAUCETI_FORGEJO_TOKEN_FILE at every identity check, so the worker's restart suffices.
+    github = [wid for wid in cleared if halt_forge(reasons[wid])[0] == "github"]
+    token_file = host_config().get("github_token_file") if github else None
+    try:
+        current = token_file and token_digest(Path(token_file).read_text().strip())
+    except OSError as exc:
+        raise FleetError(f"Cannot read {token_file}: {type(exc).__name__}; repair it before clearing a halt") from None
+    if current and manager.get("github_token_sha256") != current:
+        raise FleetError(f"{token_file} differs from the token the worker manager started with, which "
+                         f"{', '.join(github)} would restart with; " + RESTART_MANAGER)
+    # A worker resolves its halt record's data root (TAUCETI_LEGACY_DATA_ROOT, XDG_DATA_HOME, ...) from
+    # the manager's environment under its definition's `env`. The commands run in the manager's
+    # environment in place of this process's, so a root set only for Fleet cannot redirect a clear.
+    environ = manager["environ"]
+    env = {**manager_environment(), **environ} if environ is not None else {**os.environ, **manager_environment()}
+    workers_config = config_dir() / "workers.toml"
+    managed = run([binary, "workers", "clear-halt", "--help"], env=env, check=False).returncode == 0
+    # The worker's own clear removes the record its runner reported; `work --clear-halt`, and the
+    # worker's own clear for a runner that reported none, find the record from the environment
+    # alone, so without the manager's they could clear another root's.
+    unreported = [wid for wid in cleared if not (managed and reported_halt_file(wid, workers_config))]
+    if unreported and environ is None:
+        raise FleetError("Cannot read the running manager's environment, which decides where a worker keeps "
+                         "its halt record unless its runner reported the record; on the host run `tauceti work "
+                         "--worker-id ID --clear-halt` in the manager's environment, then `tauceti workers restart ID`, "
+                         "for " + ", ".join(sorted(unreported)))
+    definitions = {} if managed else {wid: worker_definition_env(wid) for wid in cleared}
+    for wid in cleared:
+        if managed:
+            run([binary, "workers", "--config", workers_config, "clear-halt", wid], env=env)
+        else:
+            run([binary, "work", "--worker-id", wid, "--clear-halt"], env={**env, **definitions[wid]})
+        run([binary, "workers", "--config", workers_config, "restart", wid], env=env, timeout=60)
+    return dict(cleared=cleared, detail="Halt records removed and workers restarted; a worker whose account is still wrong halts again")
 
 
 def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None, disk_gib=None, memory_budget_gib=None):
@@ -1213,10 +1445,72 @@ def require_source_selection_support():
     require_worker_support("source_selection", "Forgejo source selection")
 
 
-def require_forgejo_credential():
+CANONICAL_REPOSITORY = "taucetiproject/tauceti"
+CANONICAL_FORGEJO_ORIGIN = "https://git.taucetiproject.org"
+FORGEJO_REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+
+
+def forgejo_origin(value):
+    """`value` normalised as TauCetiTools' `Forge` normalises it; refuses what `Forge` refuses."""
+    from urllib.parse import urlsplit
+
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        parsed = None
+    loopback = parsed is not None and parsed.hostname in {"localhost", "127.0.0.1", "::1"}
+    if not (parsed and parsed.hostname and (parsed.scheme == "https" or (parsed.scheme == "http" and loopback))
+            and parsed.username is None and parsed.password is None and parsed.path in ("", "/")
+            and not parsed.query and not parsed.fragment and not any(c.isspace() for c in value)):
+        raise FleetError(f"TAUCETI_FORGEJO_ORIGIN must be an HTTPS origin with no path, not {value!r}")
+    host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    default = 443 if parsed.scheme == "https" else 80
+    return f"{parsed.scheme}://{host}" + (f":{port}" if port and port != default else "")
+
+
+def forgejo_credential_path(config):
+    """The credential file the host's Forgejo-routed slots read, or None when no slot is routed there.
+
+    Refuses a worker environment that TauCetiWorker's `worker_sources` refuses when such a slot starts.
+    """
+    tending = config.get("maintenance_workers", 0) + config.get("both_forge_workers", 0)
+    if not (tending or config.get("forgejo_workers", 0)):
+        return None
+    env = config.get("worker_env") or {}
+    if tending and env.get("TAUCETI_PR", "").strip():
+        raise FleetError("TAUCETI_PR in the worker environment targets one forge, and maintenance and both-forge "
+                         "slots select two; remove it or set --maintenance-workers and --both-forge-workers to 0")
+    repository = env.get("TAUCETI_REPO", "TauCetiProject/TauCeti")
+    canonical = repository.lower() == CANONICAL_REPOSITORY
+    origin = env.get("TAUCETI_FORGEJO_ORIGIN")
+    if not origin and not canonical:
+        raise FleetError(f"Forgejo slots for {repository} need TAUCETI_FORGEJO_ORIGIN in the worker environment")
+    origin = forgejo_origin(origin) if origin else CANONICAL_FORGEJO_ORIGIN
+    name = env.get("TAUCETI_FORGEJO_REPO", repository)
+    if not FORGEJO_REPOSITORY.fullmatch(name) or {".", ".."} & set(name.split("/")) or name.endswith(".git"):
+        raise FleetError(f"TAUCETI_FORGEJO_REPO must name a repository as OWNER/NAME, not {name!r}")
+    own = origin == CANONICAL_FORGEJO_ORIGIN and name.lower() == CANONICAL_REPOSITORY
+    native_id = env.get("TAUCETI_FORGEJO_REPOSITORY_ID", "1" if own else None)
+    if native_id is None or not (native_id.isascii() and native_id.isdigit() and int(native_id) >= 1):
+        raise FleetError("TAUCETI_FORGEJO_REPOSITORY_ID must be the Forgejo repository's positive native ID; the "
+                         "worker environment needs it for any repository but TauCeti's own")
+    path = env.get("TAUCETI_FORGEJO_TOKEN_FILE")
+    # The worker pins the default file before it moves each slot's $HOME only for this exact origin
+    # spelling; any other resolves it under the slot's own home, where no credential is provisioned.
+    pinned = canonical and env.get("TAUCETI_FORGEJO_ORIGIN", CANONICAL_FORGEJO_ORIGIN) == CANONICAL_FORGEJO_ORIGIN
+    if path is None and not pinned:
+        raise FleetError("Forgejo slots need TAUCETI_FORGEJO_TOKEN_FILE in the worker environment unless the "
+                         f"repository is TauCeti and TAUCETI_FORGEJO_ORIGIN is unset or exactly {CANONICAL_FORGEJO_ORIGIN}")
+    if path is not None and not os.path.isabs(path):
+        raise FleetError("TAUCETI_FORGEJO_TOKEN_FILE must be an absolute path")
+    return Path(path) if path is not None else Path.home() / ".config/tauceti-forgejo/worker-token"
+
+
+def require_forgejo_credential(path=None):
     import stat
 
-    path = Path.home() / ".config/tauceti-forgejo/worker-token"
+    path = path or Path.home() / ".config/tauceti-forgejo/worker-token"
     try:
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
             info = os.fstat(stream.fileno())
@@ -1319,9 +1613,21 @@ def set_worker_policy(payload):
         _both_forge_within_maximum(dict(current, max_workers=ceiling, maintenance_workers=tending,
                                         both_forge_workers=both if both is not None
                                         else current.get("both_forge_workers", 0)))
+    # Setting a count to 0 is not checked, so a host whose environment is already wrong can still
+    # leave Forgejo.
+    sources_checked = bool(native or maintenance or both) or environment is not None
+    credential = None
+    if sources_checked:
+        proposed = dict(host_config())
+        for field, value in (("forgejo_workers", native), ("maintenance_workers", maintenance),
+                             ("both_forge_workers", both), ("worker_env", environment)):
+            if value is not None:
+                proposed[field] = value
+        credential = forgejo_credential_path(proposed)
     if native or maintenance or both:
         require_source_selection_support()
-        require_forgejo_credential()
+    if credential is not None:
+        require_forgejo_credential(credential)
     if github_first:
         require_worker_support("prefer_forge", "--github-first-workers")
     if review_first:
@@ -1366,6 +1672,10 @@ def set_worker_policy(payload):
             raise FleetError("Forgejo worker count exceeds the worker maximum; lower --forgejo-workers with --max")
         if tending_checked:
             _both_forge_within_maximum(config)
+        if sources_checked:
+            locked = forgejo_credential_path(config)
+            if locked is not None and locked != credential:
+                require_forgejo_credential(locked)
 
     # The maximum is written first, already checked against the policy changes that follow it.
     result = set_worker_maximum(maximum, validate=validate) if maximum is not None else {}
@@ -1435,10 +1745,14 @@ def worker_statuses():
             status = {k: value.get(k) for k in (
                 "id", "state", "alive", "heartbeat_at", "phase", "target", "detail",
                 "wrapper_pid", "scope_unit", "isolation_error", "restart_count", "agent", "log_file",
+                "launch_held_since",
             )}
             # Workers without focus reporting omit the key; status must not count them as unfocused.
             if "roadmap_focus" in value:
                 status["roadmap_focus"] = value["roadmap_focus"]
+            if value.get("state") == "halted":
+                status.update(halt_reason=value.get("halt_reason"), failure_reason=value.get("failure_reason"),
+                              halt_forge=halt_forge(value["halt_reason"])[0] if value.get("halt_reason") else None)
             if value.get("roadmap_target"):
                 status.update(roadmap_target=value["roadmap_target"], next_action_at=value.get("next_action_at"))
             values.append(status)
@@ -1666,6 +1980,180 @@ class Scaler:
             if maximum
             else (pause_reason or "configured worker ceiling is zero"),
         )
+
+
+# Free space the controller keeps on every filesystem its workers write. On 6 Dec 2026 mimir's
+# root reached 0 bytes: publications failed part way through a write and their workers sat out
+# retry waits for hours. The host configuration key worker_disk_floor_gib overrides it; 0 turns
+# the check off.
+WORKER_DISK_FLOOR_GIB = 20
+def worker_disk_floor(config):
+    value = config.get("worker_disk_floor_gib", WORKER_DISK_FLOOR_GIB)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        return WORKER_DISK_FLOOR_GIB
+    return value
+
+
+def worker_store_paths(config):
+    """Where this host's workers keep data. Each line follows the worker's own rule for that store,
+    read from the environment its manager builds: the host's worker_env laid over the controller's,
+    where a name set to the empty string selects the default."""
+    env = {**os.environ, **(config.get("worker_env") or {})}
+    # The worker anchors its defaults, and a leading ~/, at the login home, whatever HOME says.
+    login = Path(pwd.getpwuid(os.getuid()).pw_dir)
+
+    def placed(name, default):
+        value = env.get(name)
+        if not value:
+            return default
+        return login / value[2:] if value.startswith("~/") else Path(value)
+
+    # The worker takes an explicit root first and looks no further (paths.py: legacy_data_root).
+    root = placed("TAUCETI_LEGACY_DATA_ROOT", None)
+    if root is None:
+        xdg = Path(env.get("XDG_DATA_HOME") or "").expanduser()
+        if xdg.is_absolute():
+            user = xdg / "tauceti"
+        elif sys.platform == "darwin":
+            user = login / "Library/Application Support/tauceti/data"
+        else:
+            user = login / ".local/share/tauceti"
+        fleet = data_dir() / "worker-data/root"
+        # A worker that already has state under its user data root keeps it there until Fleet's root has some.
+        root = user if (user / "state").is_dir() and not (fleet / "state").exists() else fleet
+    shared = placed("TAUCETI_GITHUB_SHARED_DIR",
+                    Path(env.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "tauceti/github-shared")
+    # Worker's migration moves each part of a root (state, checkouts, logs, ...) on its own, leaving a
+    # link at the old name, so a part can sit on another filesystem than its root.
+    try:
+        parts = sorted(part for part in root.iterdir() if part.is_dir())
+    except OSError:
+        parts = []
+    return [
+        root,
+        *parts,
+        placed("TAUCETI_BUILD_CACHE_ROOT", login / ".cache/tauceti/builds"),
+        placed("TAUCETI_SHARED_MATHLIB_ROOT", login / ".cache/tauceti/mathlib-builds"),
+        placed("TAUCETI_SHARED_REPOSITORIES_DIR", shared / "repositories"),
+        shared,
+    ]
+
+
+def worker_disk_shortfall(config):
+    """Why new worker rounds wait for disk space, or None: the fullest filesystem under the floor
+    among the home directory, Fleet's state and data, and the workers' stores."""
+    floor = worker_disk_floor(config)
+    if not floor:
+        return None
+    try:
+        stores = worker_store_paths(config)
+    except (OSError, RuntimeError) as exc:
+        # An XDG_DATA_HOME naming an unknown account's ~, or an unreadable candidate root: the workers
+        # cannot place their data either. Only worker admission waits; the controller and CI carry on.
+        return f"cannot tell where the workers keep their data: {exc}"
+    free = {}
+    for path in (Path.home(), state_dir(), data_dir(), *stores):
+        # A store nothing has created yet will be written on its nearest existing ancestor's filesystem,
+        # and a link to one is created at the link's target.
+        target = Path(os.path.realpath(path))
+        for present in (target, *target.parents):
+            try:
+                device = present.stat().st_dev
+                if device not in free:
+                    free[device] = (shutil.disk_usage(present).free, path)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                pass
+            break
+    if not free:
+        return None
+    least, path = min(free.values(), key=lambda item: item[0])
+    if least >= floor * GIB:
+        return None
+    return f"{least / GIB:.1f} GiB free at {path}, under the {floor:g} GiB worker disk floor"
+
+
+# Worker states that mean a round is under way past its survey: it has prepared a checkout and
+# builds, or its agent is running or being verified.
+ROUND_STATES = frozenset({"running", "verifying"})
+
+
+# A worker's wrapper refreshes heartbeat_at every two seconds; an older row is a dead worker's.
+ADMISSION_HEARTBEAT_SECONDS = 60
+# The Worker's shim holds a refused first launch for at most ten minutes, then exits 75. An older
+# mark belongs to a launch that has given up, whatever a late status write still says.
+LAUNCH_HOLD_SECONDS = 900
+
+
+def admission_order(ids, statuses, previous=(), *, now, held=()):
+    """Order workers for a reduced allowance so it goes to work already invested in first.
+
+    The controller admits the first of these, within each kind's share (`allot`). Admission never
+    signals a running agent, but a round that has prepared its checkout and builds asks again
+    before its first inference; refused past its hold (ten minutes), it exits 75 and its
+    preparation is lost. In the configured order a reduced allowance went to the lowest-numbered
+    workers, so idle ones started new rounds while prepared rounds timed out (tauchonki, 14 Dec
+    2026: 23 fix rounds lost after 26 to 30 minutes at "10 of 60 workers allowed"). The allowance
+    stays the same size. In order it goes to:
+
+    0. live workers it admitted last pass, rounds under way first, so the cohort only grows when
+       the allowance does (the memory ramp keeps pacing new work) and only changes when a worker
+       dies or it shrinks; one with no status row yet keeps its place, since a worker admitted
+       moments ago may not have reported;
+    1. rounds holding prepared work for capacity, oldest hold first;
+    2. other rounds under way, for their later launches;
+    3. everyone else, in configured order;
+    4. workers `held` back until they apply rewritten definitions, which are not admitted anyway.
+
+    `statuses` is the previous pass's worker status and `previous` its published allowance.
+    """
+    position = {worker: index for index, worker in enumerate(ids)}
+    previous = {worker for worker in previous or () if worker in position}
+    rank = {worker: (0, 0) for worker in previous}
+    for status in statuses or ():
+        if not isinstance(status, dict):
+            continue
+        worker, state = status.get("id"), status.get("state")
+        if not isinstance(worker, str) or worker not in position:
+            continue
+        rank.pop(worker, None)
+        beat = status.get("heartbeat_at")
+        if (not isinstance(state, str) or status.get("alive") is not True or type(beat) not in (int, float)
+                or not now - ADMISSION_HEARTBEAT_SECONDS <= beat <= now + ADMISSION_HEARTBEAT_SECONDS):
+            continue
+        launch = status.get("launch_held_since")
+        holding = (state == "waiting-capacity" and type(launch) in (int, float)
+                   and now - LAUNCH_HOLD_SECONDS <= launch <= now)
+        if worker in previous:
+            rank[worker] = (0, 0 if holding or state in ROUND_STATES else 1)
+        elif holding:
+            rank[worker] = (1, launch)
+        elif state in ROUND_STATES:
+            rank[worker] = (2, 0)
+    for worker in held:
+        if worker in position:
+            rank[worker] = (4, 0)
+    return sorted(ids, key=lambda worker: (*rank.get(worker, (3, 0)), position[worker]))
+
+
+def allot(ids, target, order, kinds):
+    """The first `target` workers of `order` that keep the configured mix.
+
+    The configured order is a policy as well as a list: slot groups take proportional shares, and
+    maintenance, both-forge and Forgejo-routed slots sit at fixed places in it. Each kind of
+    definition (`kinds`, by worker id) gets as many places as it has among the first `target`
+    configured ids, so reordering only swaps workers with identical definitions. A worker of
+    unknown kind keeps its configured place.
+    """
+    quota = collections.Counter(kinds.get(worker, worker) for worker in ids[:target])
+    chosen = []
+    for worker in order:
+        kind = kinds.get(worker, worker)
+        if quota[kind] > 0:
+            quota[kind] -= 1
+            chosen.append(worker)
+    return chosen
 
 
 # How long the controller keeps AI workers admitted while the CI runner list is unavailable.
@@ -2075,6 +2563,17 @@ def daemon():
         last_tree = 0
         tree_state = None
         previous_tasks = None
+        # The last pass's worker status: reading it before publication would delay admission.
+        statuses = None
+        # A live handover keeps the cohort the previous controller admitted while it is current.
+        admitted_before = ()
+        try:
+            handed = read(state_dir() / "admission.json", {})
+        except FleetError:
+            handed = {}
+        if (isinstance(handed, dict) and isinstance(handed.get("workers"), list)
+                and type(handed.get("expires_at")) in (int, float) and handed["expires_at"] > time.time()):
+            admitted_before = [worker for worker in handed["workers"] if isinstance(worker, str)]
         heartbeat = AdmissionHeartbeat()
         heartbeat.start()
         while not stopping:
@@ -2188,6 +2687,9 @@ def daemon():
                 outside = window.get("reason") if config["workers_enabled"] else None
                 if outside:
                     maximum = 0
+                disk = worker_disk_shortfall(config) if config["workers_enabled"] else None
+                if disk:
+                    maximum = 0
                 memory = worker_memory() if config["workers_enabled"] or any(w.get("alive") for w in worker_statuses()) else None
                 if memory:
                     memory["tasks"] = task_observation(memory.get("tasks") or {}, previous_tasks, time.time())
@@ -2205,7 +2707,7 @@ def daemon():
                 pressure = memory_pressure(memory, caps, recovering=memory_paused, reserve=reserve) if memory else []
                 memory_paused = bool(pressure)
                 pause_reason = (
-                    "; ".join(pressure) if pressure else ("worker admission lease expired" if lease_expired else outside)
+                    "; ".join(pressure) if pressure else ("worker admission lease expired" if lease_expired else outside or disk)
                 )
                 target, reason = scaler.step(
                     now=time.time(),
@@ -2226,7 +2728,11 @@ def daemon():
                 with locked(state_dir() / "worker-definitions.lock"):
                     held = acknowledge_workers()
                     maintenance = maintenance_workers()
-                    admitted = [wid for wid in ids[:target] if wid not in held]
+                    order = ids
+                    if 0 < target < len(ids):
+                        ranked = admission_order(ids, statuses, admitted_before, now=time.time(), held=held)
+                        order = allot(ids, target, ranked, worker_kinds())
+                    admitted = [wid for wid in order[:target] if wid not in held]
                     roadmap_focus = focus.policy(config, [w for w in admitted if w not in maintenance])
                     published = dict(
                         version=1,
@@ -2238,6 +2744,7 @@ def daemon():
                     )
                     with admission_lock():
                         atomic(state_dir() / "admission.json", published)
+                admitted_before = admitted
                 grace.settle(target)
                 heartbeat.publish(published, until=deadline)
                 statuses = worker_statuses()  # Parsed after publication: on a loaded host it is slow.
@@ -2292,6 +2799,7 @@ def daemon():
                 error = None
             except (FleetError, OSError, ValueError, KeyError) as exc:
                 heartbeat.withdraw()
+                admitted_before = ()
                 message = str(exc)
                 if message != error:
                     print("tauceti-fleet: " + message, file=sys.stderr, flush=True)
@@ -2495,6 +3003,8 @@ def rpc(payload):
         return set_infra_slots(payload["count"], payload.get("pr_slots"))
     if action == "drain":
         return drain()
+    if action == "clear-halt":
+        return clear_halt(payload.get("worker"))
     if action == "budget":
         return budget(payload)
     if action == "snapshot":

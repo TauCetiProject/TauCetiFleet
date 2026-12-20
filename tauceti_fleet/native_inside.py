@@ -2,6 +2,7 @@
 
 import json
 import os
+import secrets
 import socket
 import stat
 import subprocess
@@ -12,6 +13,8 @@ from pathlib import Path
 
 LINK = Path("/fleet-link")
 WORK = Path("/opt/actions-runner/_work")
+SHARED_TREE = Path("/opt/tauceti-shared-tree")
+SHARED_TREE_WAIT = 30
 # Must admit a from-source build of the whole library, not just a cache-backed PR
 # build: the nightly verification packs every output into a workspace-local Lake
 # cache as well. A 56 GiB budget stopped that build at 97% of its jobs while
@@ -39,6 +42,11 @@ def hook(kind):
         stream.write(json.dumps(dict(kind=kind, run_id=os.environ.get("GITHUB_RUN_ID"), at=time.time())) + '\n')
         stream.flush()
         os.fsync(stream.fileno())
+    if kind == "ci_started":
+        try:
+            refresh_shared_tree()
+        except Exception as error:  # noqa: BLE001 - the tree is an optimisation; never fail the job
+            print(f"Shared CI tree: refresh failed ({type(error).__name__}); keeping the guest's entry")
     workspace = os.environ.get("GITHUB_WORKSPACE")
     if kind == "ci_completed" and workspace:
         source = Path(workspace) / "pr/.lake/telemetry"
@@ -54,6 +62,35 @@ def hook(kind):
                     outgoing.write(content)
             except OSError:
                 pass
+
+
+def refresh_shared_tree(wait=SHARED_TREE_WAIT):
+    """Ask the host to bind the newest shared-tree entry, if newer than the guest's, and wait.
+
+    The guest's entry was leased when it was staged, perhaps long before this job; this runs
+    before any step reads the tree. Without an answer the job keeps the entry it has.
+    """
+    if not SHARED_TREE.is_dir():
+        return None
+    request = secrets.token_hex(8)
+    with (LINK / "events.jsonl").open("a") as stream:
+        stream.write(json.dumps(dict(kind="shared_tree_refresh", request=request, at=time.time())) + '\n')
+        stream.flush()
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        try:
+            answer = json.loads((LINK / f"shared-tree-lease-{request}.json").read_text())
+        except (OSError, ValueError):
+            answer = None
+        if isinstance(answer, dict) and answer.get("request") == request:
+            if answer.get("refreshed"):
+                print(f"Shared CI tree: now entry {answer.get('entry')} (was {answer.get('previous')})")
+            else:
+                print(f"Shared CI tree: kept entry {answer.get('entry')} ({answer.get('reason')})")
+            return answer
+        time.sleep(.2)
+    print("Shared CI tree: no answer from the host; keeping the guest's entry")
+    return None
 
 
 def pressure():
@@ -296,5 +333,7 @@ if __name__ == '__main__':
             time.sleep(2)
     elif action in ('ci_started','ci_completed'):
         hook(action)
+    elif action == 'shared-tree-refresh':
+        refresh_shared_tree()
     else:
         raise SystemExit(boot())

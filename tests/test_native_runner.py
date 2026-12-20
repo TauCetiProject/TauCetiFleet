@@ -367,6 +367,65 @@ class NativeRunner(unittest.TestCase):
         with self.assertRaises(store.FleetError):
             native.hook_lines(self.root)
 
+    def test_hook_reader_collects_shared_tree_requests_outside_the_history(self):
+        path = self.root / "control/events.jsonl"
+        started = b'{"kind":"ci_started","run_id":"42"}\n'
+        path.write_bytes(started + b'{"kind":"shared_tree_refresh","request":"0123456789abcdef"}\n'
+                         b'{"kind":"shared_tree_refresh","request":"../x"}\n')
+        requests = []
+        lines, _ = native.hook_lines(self.root, 0, requests)
+        self.assertEqual((lines, requests), ([started], ["0123456789abcdef"]))
+        path.write_bytes(started + b'{"kind":"shared_tree_refresh","request":"0123456789abcdef"}\n' * 9)
+        requests = []
+        native.hook_lines(self.root, 0, requests)
+        self.assertEqual(len(requests), native.SHARED_TREE_REFRESHES)
+        self.assertEqual(native.hook_lines(self.root)[0], [started])
+
+    def test_supervisor_answers_a_shared_tree_request_with_the_guests_pid(self):
+        (self.root / "control/events.jsonl").write_text(
+            '{"kind":"ci_started","run_id":"42"}\n'
+            + ''.join('{"kind":"shared_tree_refresh","request":"%016x"}\n' % n for n in range(6)))
+        child = Mock(pid=4242)
+        polls = iter([None] * 16)
+        child.poll.side_effect = lambda: next(polls, 0)
+        child.wait.return_value = 0
+        running = Mock()
+        # One refresh at a time: the first is still running on the next pass.
+        running.poll.side_effect = [None, 0, 0, 0, 0, 0, 0, 0]
+        with patch.object(native, "materialize"), patch.object(native, "publish_memory"), \
+                patch.object(subprocess, "Popen", return_value=child), \
+                patch.object(native, "start_refresh", return_value=running) as refresh:
+            self.assertEqual(native.serve(self.root), 0)
+        # Bounded: a guest cannot make the supervisor lease and bind without end.
+        self.assertEqual([c.args for c in refresh.call_args_list],
+                         [(self.root, 4242, "%016x" % n) for n in range(native.SHARED_TREE_REFRESHES)])
+
+    def test_started_hook_asks_for_the_newest_shared_tree_only_when_bound(self):
+        link = self.root / "control"
+        tree = self.root / "tree"
+        with patch.object(native_inside, "LINK", link), patch.object(native_inside, "SHARED_TREE", tree), \
+                patch.dict(os.environ, GITHUB_RUN_ID="42"):
+            native_inside.hook("ci_started")
+            self.assertEqual(len((link / "events.jsonl").read_text().splitlines()), 1)
+            tree.mkdir()
+
+            def host_answers(_seconds):
+                request = json.loads((link / "events.jsonl").read_text().splitlines()[-1])
+                store.atomic(link / f"shared-tree-lease-{request['request']}.json",
+                             dict(request=request["request"], refreshed=True, entry="new"))
+            with patch.object(native_inside.time, "sleep", side_effect=host_answers):
+                native_inside.hook("ci_started")
+        kinds = [json.loads(line)["kind"] for line in (link / "events.jsonl").read_text().splitlines()]
+        self.assertEqual(kinds, ["ci_started", "ci_started", "shared_tree_refresh"])
+
+    def test_shared_tree_request_without_an_answer_keeps_the_entry(self):
+        link = self.root / "control"
+        tree = self.root / "tree"
+        tree.mkdir()
+        (link / "events.jsonl").touch()
+        with patch.object(native_inside, "LINK", link), patch.object(native_inside, "SHARED_TREE", tree):
+            self.assertIsNone(native_inside.refresh_shared_tree(wait=0.3))
+
     def test_completed_hook_is_durable_before_optional_telemetry(self):
         (self.root / "control/telemetry").mkdir()
         with patch.object(native_inside, "LINK", self.root / "control"), patch.dict(os.environ, GITHUB_RUN_ID="42", GITHUB_WORKSPACE="/missing"):
