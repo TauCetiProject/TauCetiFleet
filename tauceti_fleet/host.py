@@ -2040,8 +2040,10 @@ class Scaler:
         self.psi_cut_at = None
         self.psi = None
         self.pressed = False
-        # Recent growth of the memory-limited allowance, [time, workers] pairs (WORKER_RAMP_WORKERS).
+        # Recent growth of the memory-limited allowance, [time, workers] pairs (WORKER_RAMP_WORKERS),
+        # and whether a stale runner list's held count stopped growth on the last step.
         self.grown = []
+        self.held_back = False
         decision = previous.get("worker_admission") or {}
         if not isinstance(decision, dict):
             decision = {}
@@ -2134,11 +2136,13 @@ class Scaler:
         if ramp_workers is None:
             self.grown = []
         else:
-            self.grown = [item for item in self.grown if now - ramp_seconds < item[0] <= now]
+            # Kept while now < time + seconds, the same sum the forecast below uses.
+            self.grown = [item for item in self.grown if item[0] <= now < item[0] + ramp_seconds]
         # Workers the allowance may still grow by now.
         budget = (None if ramp_workers is None
                   else max(0, ramp_workers - sum(count for _, count in self.grown)))
         self.short = False
+        self.held_back = False
         self.psi = dict(psi) if psi else None
         level = psi_level(self.psi)
         # High but no longer high now (avg10 under PSI_CUT): the last cut is working; treat as hold.
@@ -2249,6 +2253,9 @@ class Scaler:
 
             cap, pace = paced_limits(base)
             step = min(pace, room, cap - base, maximum - base)
+            # Whether that cap, not memory, is what stops growth now (the controller's reason).
+            self.held_back = (budget is not None and held is not None and step <= 0 < budget
+                              and min(pace, room, limits(base)[0] - base, maximum - base) > 0)
             if budget is not None:
                 step = min(step, budget)
             if step > 0 and not paced:
@@ -2272,7 +2279,7 @@ class Scaler:
                     # in the window leaves room for at least one worker.
                     def free(at):
                         return max(0, ramp_workers - sum(count for when, count in self.grown
-                                                         if at - ramp_seconds < when))
+                                                         if at < when + ramp_seconds))
                     for at in sorted({due, *(when + ramp_seconds for when, _ in self.grown)}):
                         if at >= due and free(at) > 0:
                             break
@@ -3090,7 +3097,7 @@ def daemon():
                 )
                 # Capped after the scaler, so a memory recovery it is part way through keeps its pace;
                 # a shortfall's cuts are from the held count (Scaler.hold).
-                if grace.limit(target) < target or (grace.stale and 0 < target == grace.limit(maximum) < maximum):
+                if grace.limit(target) < target or (grace.stale and scaler.held_back):
                     # The second case: the ramp keeps the memory allowance at the held count itself.
                     target = grace.limit(target)
                     scaler.hold(target)

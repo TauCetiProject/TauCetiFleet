@@ -620,7 +620,19 @@ class RampLimit(unittest.TestCase):
         for now in range(400, 1000, 30):
             self.assertEqual(step(scaler, now, 100, ramp=self.RAMP, held=4), 4)
         self.assertEqual(scaler.target, 4)
+        self.assertTrue(scaler.held_back)
         self.assertEqual(step(scaler, 1000, 100, ramp=self.RAMP), 8)
+        # Held at 8 but with no memory room either: memory is what holds it, not the list.
+        step(scaler, 1030, 21.0, ramp=self.RAMP, held=8)
+        self.assertFalse(scaler.held_back)
+
+    def test_a_fractional_window_still_forecasts(self):
+        scaler = self.drained()
+        ramp = (4, 180.3)
+        self.assertEqual(step(scaler, 400.125, 100, ramp=ramp), 4)
+        self.assertEqual(scaler.decision["next_increase_at"], 400.125 + 180.3)
+        self.assertEqual(scaler.decision["next_worker_limit"], 8)
+        self.assertEqual(step(scaler, 400.125 + 180.3, 100, ramp=ramp), 8)
 
     def test_the_forecast_is_the_budget_at_the_next_increase(self):
         scaler = self.drained()
