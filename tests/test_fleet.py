@@ -1347,7 +1347,7 @@ class Isolated(unittest.TestCase):
         legacy = str(self.root / "legacy-data")
         store.update_host(max_workers=1, worker_env={"TAUCETI_LEGACY_DATA_ROOT": legacy})
         with patch.object(host, "shared_attempts_ready", return_value=False):
-            [wid] = host._worker_config(store.host_config())
+            [wid] = host.worker_config(store.host_config())
         store.atomic(store.state_dir() / "workers" / f"{wid}.json",
                      dict(id=wid, state="halted", alive=False, halt_reason="forgejo:account-halt"))
         argv = ["/runtime/old/bin/python", "/runtime/old/bin/tauceti", "workers", "--config", "w.toml", "manager"]
