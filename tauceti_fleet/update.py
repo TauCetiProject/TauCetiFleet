@@ -53,7 +53,11 @@ def stage_worker(revision):
     root = data_dir() / "worker-runtimes" / revision
     candidates = [root, *sorted(root.parent.glob(revision + "-*"))]
     for candidate in candidates:
-        if read(candidate / "ready.json", {}).get("revision") == revision and (candidate / "bin/tauceti").is_file():
+        ready = read(candidate / "ready.json", {})
+        # A virtualenv names its interpreter by absolute path, so one found away from where it was
+        # built (a moved data directory) is rebuilt. A symlink from the old path keeps it usable.
+        in_place = "path" not in ready or Path(ready["path"]).resolve() == candidate.resolve()
+        if ready.get("revision") == revision and in_place and (candidate / "bin/tauceti").is_file():
             return candidate
     if root.exists():
         # An interrupted install is retained for diagnosis. Use a distinct path:
@@ -66,7 +70,7 @@ def stage_worker(revision):
     run([uv, "pip", "install", "--python", root / "bin/python",
          "git+https://github.com/TauCetiProject/TauCetiWorker.git@" + revision], timeout=600)
     run([root / "bin/python", "-m", "tauceti_worker", "--help"], timeout=30)
-    atomic(root / "ready.json", dict(revision=revision))
+    atomic(root / "ready.json", dict(revision=revision, path=str(root)))
     return root
 
 
