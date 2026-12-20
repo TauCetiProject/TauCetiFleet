@@ -192,7 +192,7 @@ class BrokerOutage(unittest.TestCase):
                              "CI runner list unavailable; holding admission at 1 workers")
         # The ramp continued on its schedule instead of ending at the held count.
         self.assertFresh(passes[3], ["w1", "w2", "w3", "w4"])
-        self.assertEqual(passes[3]["status"]["worker_admission"]["state"], "ramping")
+        self.assertEqual(passes[3]["status"]["worker_admission"]["state"], "reduced")
 
     def test_local_pauses_still_apply_during_the_grace(self):
         def disable(index):

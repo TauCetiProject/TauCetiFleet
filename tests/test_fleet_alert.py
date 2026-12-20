@@ -84,6 +84,12 @@ class Episodes(unittest.TestCase):
         run.minutes(60, lambda now: dict(error="ssh"))
         self.assertEqual(len(run.sent), 1)
 
+    def test_a_memory_reduced_allowance_is_still_open_admission(self):
+        run = Run()
+        # Memory holds the allowance below the ceiling for hours; blocked workers still alert.
+        run.minutes(20, lambda now: report(["backoff"] * 10, now=now, admission="reduced"))
+        self.assertEqual(len(run.sent), 1)
+
     def test_admission_waits_and_single_workers_are_not_incidents(self):
         run = Run()
         run.minutes(60, lambda now: report(["waiting-capacity"] * 30 + ["waiting-budget"] * 30, now=now))

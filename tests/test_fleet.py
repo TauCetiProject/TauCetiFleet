@@ -1142,16 +1142,20 @@ class Isolated(unittest.TestCase):
                 host.workers_swap_bytes(dict(workers_swap_gib=value))
 
     def test_low_memory_or_disable_blocks_new_work_and_recovers(self):
+        gib = 1024**3
         scaler = host.Scaler()
-        args = dict(enabled=True, available=20, reserve=10, idle=0, maximum=12, ci_busy=True)
+        args = dict(enabled=True, available=40 * gib, reserve=30 * gib, idle=0, maximum=12, ci_busy=True)
         self.assertEqual(scaler.step(now=100, **args)[0], 12)
-        self.assertEqual(scaler.step(now=101, **{**args, "available": 1})[0], 0)
+        # A shortfall of 29 GiB at 2 GiB a worker cuts every worker.
+        self.assertEqual(scaler.step(now=101, **{**args, "available": gib})[0], 0)
         self.assertEqual(scaler.decision["state"], "paused")
-        self.assertIn("host memory", scaler.decision["reason"])
-        self.assertEqual(scaler.step(now=102, **args)[0], 2)
-        self.assertEqual(scaler.decision["state"], "ramping")
+        self.assertIn("host memory headroom below reserve", scaler.decision["reason"])
+        # Recovery waits one interval after the cut, then grows by at most ceil(12 / 6).
+        self.assertEqual(scaler.step(now=102, **args)[0], 0)
+        self.assertEqual(scaler.step(now=131, **args)[0], 2)
+        self.assertEqual(scaler.decision["state"], "reduced")
         for step in range(1, 6):
-            limit = scaler.step(now=102 + step * host.RAMP_INTERVAL, **args)[0]
+            limit = scaler.step(now=131 + step * host.RAMP_INTERVAL, **args)[0]
         self.assertEqual(limit, 12)
         reason = "worker working set near hard memory limit"
         self.assertEqual(scaler.step(now=300, **{**args, "enabled": False, "pause_reason": reason})[0], 0)
@@ -1164,34 +1168,44 @@ class Isolated(unittest.TestCase):
         self.assertEqual(scaler.decision["reason"], "worker admission lease expired")
 
     def test_memory_pause_restores_admission_in_steps(self):
+        gib = 1024**3
         scaler = host.Scaler()
-        args = dict(enabled=True, available=30, reserve=10, idle=0, maximum=60, ci_busy=True)
+        args = dict(enabled=True, available=60 * gib, reserve=20 * gib, idle=0, maximum=60, ci_busy=True)
         self.assertEqual(scaler.step(now=0, **args)[0], 60)
-        pause = dict(args, enabled=False, pause_reason="host memory headroom low", memory_pause=True)
+        # The workers' own hard limit still pauses every worker.
+        pause = dict(args, enabled=False, pause_reason="worker working set near hard memory limit", memory_pause=True)
         self.assertEqual(scaler.step(now=1, **pause)[0], 0)
-        limits = [scaler.step(now=t, **args)[0] for t in (2, 10, 32, 33, 62, 92, 122, 152, 182)]
-        self.assertEqual(limits, [10, 10, 20, 20, 30, 40, 50, 60, 60])
+        limits = [scaler.step(now=t, **args)[0] for t in (2, 10, 31, 33, 61, 91, 121, 151, 181)]
+        self.assertEqual(limits, [0, 0, 10, 10, 20, 30, 40, 50, 60])
         self.assertEqual(scaler.decision["state"], "at_ceiling")
-        # A pause during the ramp starts it again from the first step.
+        # A pause during the recovery starts it again from 0.
         scaler.step(now=200, **pause)
-        self.assertEqual(scaler.step(now=201, **args)[0], 10)
+        self.assertEqual(scaler.step(now=230, **args)[0], 10)
         self.assertEqual(scaler.decision["next_worker_limit"], 20)
-        self.assertEqual(scaler.decision["next_increase_at"], 201 + host.RAMP_INTERVAL)
-        # A lower ceiling during the ramp caps it.
+        self.assertEqual(scaler.decision["next_increase_at"], 230 + host.RAMP_INTERVAL)
+        # A lower ceiling during the recovery caps it.
         self.assertEqual(scaler.step(now=240, **{**args, "maximum": 8})[0], 8)
         self.assertEqual(scaler.decision["state"], "at_ceiling")
 
     def test_memory_recovery_survives_a_zero_ceiling_and_a_controller_restart(self):
-        args = dict(enabled=True, available=30, reserve=10, idle=0, maximum=60, ci_busy=True)
+        gib = 1024**3
+        args = dict(enabled=True, available=60 * gib, reserve=20 * gib, idle=0, maximum=60, ci_busy=True)
         scaler = host.Scaler()
         scaler.step(now=0, **dict(args, enabled=False, pause_reason="host memory headroom low", memory_pause=True))
         self.assertEqual(scaler.step(now=1, **{**args, "maximum": 0})[0], 0)
-        self.assertEqual(scaler.step(now=2, **args)[0], 10)
+        self.assertEqual(scaler.step(now=30, **args)[0], 10)
         for previous in (
-            dict(worker_admission=dict(state="ramping"), memory_pressure=[]),
+            # A controller from before proportional admission, part way through its ramp.
+            dict(worker_admission=dict(state="ramping"), memory_pressure=[], active_worker_limit=0),
             dict(worker_admission=dict(state="paused"), memory_pressure=["host memory headroom low"]),
         ):
             self.assertEqual(host.Scaler(previous).step(now=3, **args)[0], 10)
+        # A reduced allowance resumes from what was published, on its own schedule.
+        previous = dict(worker_admission=dict(state="reduced", changed_at=2), active_worker_limit=37)
+        self.assertEqual(host.Scaler(previous).step(now=3, **args)[0], 37)
+        self.assertEqual(host.Scaler(previous).step(now=32, **args)[0], 47)
+        previous = dict(worker_admission=dict(state="ramping"), active_worker_limit=30)
+        self.assertEqual(host.Scaler(previous).step(now=3, **args)[0], 40)
         for previous in (None, {}, dict(worker_admission=dict(state="paused"), memory_pressure=[]),
                          dict(error="controller error")):
             self.assertEqual(host.Scaler(previous).step(now=3, **args)[0], 60)
