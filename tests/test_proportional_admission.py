@@ -440,6 +440,53 @@ class PressureHold(unittest.TestCase):
             self.assertEqual(step(plain, 100 + 30 * n, available), step(low, 100 + 30 * n, available, psi=psi(1)))
 
 
+class PressureHoldGrowth(unittest.TestCase):
+    """A host's worker_psi_hold_growth lets the allowance creep up in the 3 to 10% band."""
+
+    def test_the_allowance_creeps_by_the_setting_each_interval(self):
+        scaler = at_ceiling()
+        self.assertEqual(step(scaler, 100, 40, psi=psi(20)), 30)
+        limits = [step(scaler, 130 + 30 * n, 40, psi=psi(6), hold_growth=2) for n in range(5)]
+        self.assertEqual(limits, [32, 34, 36, 38, 40])
+        self.assertTrue(scaler.decision["reason"].startswith("host memory pressure moderate, growing slowly"))
+        self.assertEqual(scaler.decision["next_worker_limit"], 42)
+        # Without the setting it holds, as before.
+        scaler = at_ceiling()
+        step(scaler, 100, 40, psi=psi(20))
+        self.assertEqual([step(scaler, 130 + 30 * n, 40, psi=psi(6)) for n in range(3)], [30, 30, 30])
+
+    def test_from_zero_it_first_regains_one_step(self):
+        scaler = at_ceiling()
+        for now in range(100, 400, 30):
+            step(scaler, now, 0)
+        limits = [step(scaler, 400 + 30 * n, 40, psi=psi(6), hold_growth=2) for n in range(3)]
+        self.assertEqual(limits, [10, 12, 14])
+
+    def test_the_floor_and_headroom_still_bound_it(self):
+        scaler = at_ceiling()
+        step(scaler, 100, 40, psi=psi(20))
+        # 21 GiB is within one footprint of the reserve: no room, no creep.
+        self.assertEqual(step(scaler, 130, 21.0, psi=psi(6), hold_growth=2), 30)
+        # Under the reserve the shortfall cuts, setting or not.
+        self.assertEqual(step(scaler, 160, 17.0, psi=psi(6), hold_growth=2), 28)
+
+    def test_no_creep_on_a_spike_or_while_pressure_is_easing_from_high(self):
+        scaler = at_ceiling()
+        step(scaler, 100, 40, psi=psi(20))
+        # avg60 in the band but avg10 at 12%: hold.
+        self.assertEqual(step(scaler, 130, 40, psi=psi(6, avg10=12), hold_growth=2), 30)
+        # avg60 still 12% but avg10 down to 5%: the easing hold, not growth.
+        self.assertEqual(step(scaler, 160, 40, psi=psi(12, avg10=5), hold_growth=2), 30)
+        # High again: the cut as before.
+        self.assertEqual(step(scaler, 190, 40, psi=psi(12), hold_growth=2), 21)
+
+    def test_the_setting_is_read_from_host_json(self):
+        self.assertEqual(host.worker_psi_hold_growth({}), 0)
+        self.assertEqual(host.worker_psi_hold_growth(dict(worker_psi_hold_growth=2)), 2)
+        for bad in (True, -1, 1.5, "2", None):
+            self.assertEqual(host.worker_psi_hold_growth(dict(worker_psi_hold_growth=bad)), 0, bad)
+
+
 class PressureAndFloor(unittest.TestCase):
     """MemAvailable under the reserve still cuts, whatever PSI says; high PSI cuts on top."""
 
@@ -639,6 +686,18 @@ class DaemonAdmission(unittest.TestCase):
         self.assertEqual(unreadable, plain)
         self.assertEqual(missing, plain)
         self.assertEqual([count for count, _ in plain], [6, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5])
+
+    def test_the_host_setting_lets_admission_creep_under_moderate_pressure(self):
+        store.update_host(workers_enabled=True, max_workers=6, ci_enabled=False, worker_psi_hold_growth=1)
+        published = self.run_passes([
+            (40, 12, 1, 1),
+            (40, 12, 30, 20),  # half: 3
+            *[(40, 12, 6, 6)] * 12,  # moderate: one more each 30 s after the cut, where it would hold
+        ])
+        counts = [count for count, _ in published]
+        self.assertEqual(counts[:2], [6, 3])
+        self.assertEqual(counts[-1], 5)
+        self.assertTrue(published[-1][1].startswith("host memory pressure moderate, growing slowly"))
 
 if __name__ == "__main__":
     unittest.main()

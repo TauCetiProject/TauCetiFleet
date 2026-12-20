@@ -821,7 +821,12 @@ that pacing. A pressure cut delays growth, not the shortfall's own cuts. While a
 list holds admission, the cut is taken from the held count. When avg60 is still at or above 10%
 but avg10 has dropped below it, the earlier cuts are working, and the hold below applies. Between 3 and 10% the allowance holds: available memory can still cut it but not grow
 it, except that an allowance below a sixth of the maximum may grow back to that sixth, so a
-host whose CI alone keeps pressure in that band does not sit at 0 workers. With both averages
+host whose CI alone keeps pressure in that band does not sit at 0 workers. A host can instead
+let the allowance creep up in the band with `worker_psi_hold_growth` in `host.json` (workers per
+30 seconds, default 0 to hold). It creeps only while both averages are below 10%, and only by
+whole footprints of headroom above the reserve. tauchonki ran all 60 workers at avg60 0.4 to 9%
+for hours on 20 Dec 2026 with no OOM, but under a strict hold it sat at 10 of 60 while avg60
+was 5 to 7%. With both averages
 below 3% available memory alone decides, as above. A full allowance is left alone below 10%.
 Without a reading (no PSI support, an unreadable or malformed file) the rule above applies
 unchanged. The reason names the pressure, for example `host memory pressure high: 40.0 GiB
