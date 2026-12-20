@@ -1326,7 +1326,9 @@ def set_idle_reserve(setting):
         event("worker_idle_reserve_setting", value=setting)
     config = host_config()
     caps = resources()
-    gib = lambda value: round(value / GIB, 1)
+    # Without a host measurement the reserves would be the 4 GiB floor, which no host uses.
+    measured = bool(caps.get("memory_total"))
+    gib = lambda value: round(value / GIB, 1) if measured else None
     return dict(worker_idle_reserve_during_ci=capacity.idle_reserve(config),
                 reserve_ci_idle_gib=gib(worker_headroom(caps)),
                 reserve_ci_busy_gib=gib(admission_reserve(config, caps, ci_busy=True)))
@@ -2968,6 +2970,7 @@ def daemon():
                         worker_memory=memory,
                         repair_memory=repair_memory,
                         memory_pressure=pressure,
+                        worker_admission_reserve=reserve,
                         ci_starved_memory_relief=ci_memory_relief(config),
                         resources=caps,
                         drive_io=drives.poll(),

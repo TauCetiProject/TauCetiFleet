@@ -1,10 +1,11 @@
 """Worker admission that keeps the CI-idle reserve while CI is busy, on hosts that opt in (decision 473)."""
 
 import os
+import signal
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
@@ -15,7 +16,7 @@ GIB = 1024**3
 CAPS = dict(memory_total=int(125.4 * GIB), memory_available=int(16 * GIB))
 
 
-class IdleReserve(unittest.TestCase):
+class Home(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -25,6 +26,8 @@ class IdleReserve(unittest.TestCase):
         self.addCleanup(environment.stop)
         self.config = store.update_host(ci_enabled=True, workers_enabled=True, max_workers=60)
 
+
+class IdleReserve(Home):
     def reserves(self, config):
         return [round(host.admission_reserve(config, CAPS, ci_busy=busy) / GIB, 1) for busy in (False, True)]
 
@@ -72,6 +75,80 @@ class IdleReserve(unittest.TestCase):
             host.rpc(dict(action="idle-reserve", setting="maybe"))
         with self.assertRaises(store.FleetError):
             capacity.validate_idle_reserve({capacity.IDLE_RESERVE: "on"})
+
+
+class ControllerPasses(Home):
+    """The controller applies the switch on its next pass while a CI guest is busy."""
+
+    def run_passes(self, settings):
+        """One controller pass per entry of `settings` (the switch before that pass): what it published."""
+        clock = [1_000_000.0]
+        passes, handlers, current = [], {}, {}
+
+        def publish(path, value):
+            name = Path(path).name
+            if name == "admission.json":
+                current["admission"] = value
+            elif name == "status.json":
+                passes.append(dict(current, status=value))
+                current.clear()
+                clock[0] += 30
+                if len(passes) == len(settings):
+                    handlers[signal.SIGTERM]()
+                else:
+                    store.update_host(**{capacity.IDLE_RESERVE: settings[len(passes)]})
+
+        def refresh(config, caps, memory, *, ci_busy=False):
+            current["memory_high_ci_busy"] = ci_busy
+
+        store.update_host(**{capacity.IDLE_RESERVE: settings[0]})
+        with (
+            patch.multiple(
+                host,
+                install_pressure_service=Mock(),
+                resources=Mock(return_value=dict(CAPS)),
+                cpu_sample=Mock(return_value=(10, 9)),
+                collect_ci_results=Mock(),
+                worker_config=Mock(return_value=[f"w{n}" for n in range(1, 61)]),
+                start_workers=Mock(),
+                worker_statuses=Mock(return_value=[]),
+                worker_memory=Mock(return_value=dict(pinned=0, working_set=0, swap=0, maximum=100 * GIB)),
+                refresh_worker_memory=refresh,
+                refresh_repair_memory=Mock(return_value={}),
+                event=Mock(),
+                atomic=publish,
+            ),
+            patch.object(host.github, "runners", return_value=[dict(id=7, status="online", busy=True)]),
+            patch.object(host.ci_pool, "priority_observation", return_value=None),
+            patch.object(host.ci_pool, "plan", return_value={0}),
+            patch.object(host.vm, "slots_in_use", return_value=[0]),
+            patch.object(host.vm, "outstanding", return_value=False),
+            patch.object(host.CISlot, "step", autospec=True,
+                         side_effect=lambda *a, **k: dict(slot=0, instance="guest-0", runner_id=7, busy=True)),
+            patch.object(host.signal, "signal", side_effect=handlers.__setitem__),
+            patch.object(host.time, "sleep"),
+            patch.object(host.time, "time", side_effect=lambda: clock[0]),
+        ):
+            host.daemon()
+        return passes
+
+    def test_off_on_off_while_ci_is_busy(self):
+        passes = self.run_passes([False, True, False])
+        self.assertEqual(len(passes), 3)
+        for record in passes:
+            self.assertTrue(record["status"]["ci_busy"])
+            # The worker slice's memory.high keeps its busy-CI headroom whatever the switch.
+            self.assertTrue(record["memory_high_ci_busy"])
+        reserves = [round(record["status"]["worker_admission_reserve"] / GIB, 1) for record in passes]
+        self.assertEqual(reserves, [20.0, 12.5, 20.0])
+        # 16 GiB available is short of 20.0 GiB but not of 12.5 GiB.
+        low = ["host memory headroom low" in record["status"]["memory_pressure"] for record in passes]
+        self.assertEqual(low, [True, False, True])
+        self.assertTrue(passes[0]["status"]["worker_admission"]["reason"].startswith(
+            "host memory headroom below reserve: 16.0 GiB available against a 20.0 GiB reserve"))
+        self.assertNotIn("below reserve", passes[1]["status"]["worker_admission"]["reason"])
+        self.assertTrue(passes[2]["status"]["worker_admission"]["reason"].startswith(
+            "host memory headroom below reserve: 16.0 GiB available against a 20.0 GiB reserve"))
 
 
 if __name__ == "__main__":

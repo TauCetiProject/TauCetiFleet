@@ -677,6 +677,9 @@ def main(argv=None, *, _status_results=None, _standalone=False):
                     else:
                         print("Worker rounds: unknown")
                     print(f"New-round admission limit: {status.get('active_worker_limit', 0)} / {value.get('max_workers', 0)}")
+                    if type(status.get("worker_admission_reserve")) is int:
+                        print(f"Worker admission memory reserve: {status['worker_admission_reserve'] / 1024**3:.1f} GiB"
+                              + (" (CI-idle reserve kept while CI is busy)" if value.get("worker_idle_reserve_during_ci") else ""))
                     pressure = value.get("lean_host_pressure")
                     if pressure is not None:
                         health = "healthy" if pressure.get("healthy") else "STALE or unavailable; new CI compilers wait"
@@ -712,8 +715,6 @@ def main(argv=None, *, _status_results=None, _standalone=False):
                     if value.get("ci_pr_yields_to_nightly"):
                         print("Shared CI slots yield to the nightly: " + ("nightly running, no new guests start"
                               if status.get("ci_pr_yielding_to_nightly") else "nightly not running"))
-                    if value.get("worker_idle_reserve_during_ci"):
-                        print("Worker admission keeps the CI-idle memory reserve while CI is busy")
                     if value.get("ci_staging_reservation_error"):
                         print("Staging reservation invalid: " + value["ci_staging_reservation_error"])
                     memory = status.get("worker_memory")

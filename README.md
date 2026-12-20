@@ -484,8 +484,9 @@ Destination selection belongs to the
 existing `pick-runner.yml` dispatcher and its shared selector/recovery scripts;
 Fleet advertises and enforces each machine's capacity.
 
-While CI builds are active, the worker reserve and the worker soft memory budget
-leave the compiler gate's headroom plus a 1 GiB cushion. Below that reserve the
+While CI builds are active, the worker admission reserve leaves the compiler gate's
+headroom plus a 1 GiB cushion (unless the host keeps the CI-idle reserve, below), and the worker
+slice's memory.high, a reclaim threshold, leaves one worst-case file plus 1 GiB. Below that reserve the
 worker allowance shrinks in proportion to the shortfall (see the memory section
 below) rather than closing, so workers still admitted may start rounds while it
 lasts; a lasting shortfall takes the allowance to 0. Existing rounds keep
@@ -498,9 +499,10 @@ tauchonki) for worker admission while CI is busy:
 and both reserves). It sets `worker_idle_reserve_during_ci` in `host.json`, is off by
 default, and applies live on the controller's next pass: no drain, no restart of
 workers or guests. Only the admission reserve moves. The worker slice's memory.high
-still leaves CI one worst-case Lean file, and CI's own compiler start check is
-unchanged, so a busy guest may wait to start a compile while workers hold the
-difference. `tauceti-fleet status` shows when it is on. It was added for tauchonki
+still leaves CI one worst-case Lean file, and CI's own compiler start check and
+guest start check are unchanged, so a busy guest may wait to start a compile, and a
+new guest to start, while workers hold the difference. `tauceti-fleet status` shows
+when it is on and the reserve the controller applied on its last pass. It was added for tauchonki
 (decision 473), where about 23 GiB of kernel memory that MemAvailable does not count held
 admission at 0 of 60 workers with memory PSI near 0 (December 2026).
 
@@ -793,7 +795,8 @@ reservation, deducted from its resident RAM limit; swapped bytes also count in
 the estimated working set. This bounds zram use outside resident accounting.
 
 Host available memory below the worker reserve (the OS reserve, or the compiler gate's
-two-file headroom plus 1 GiB while CI is busy: 12.5 and 20.0 GiB on a 125 GiB host) reduces
+two-file headroom plus 1 GiB while CI is busy, unless the host keeps the CI-idle reserve
+(`idle-reserve`, above): 12.5 and 20.0 GiB on a 125 GiB host) reduces
 the worker allowance in proportion to the shortfall instead of pausing every worker. Each
 worker counts at its footprint: the workers slice's pinned memory per round under way, at
 least 2 GiB (also the figure while fewer than four rounds run) and at most 6 GiB. The
