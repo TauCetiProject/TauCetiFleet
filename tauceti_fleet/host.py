@@ -16,6 +16,7 @@ from pathlib import Path
 
 from . import (
     activity,
+    attention,
     capacity,
     ci,
     ci_overview,
@@ -202,6 +203,8 @@ def configure(payload):
         "claude_billing",
         "sandbox",
         "pace",
+        "incidents",
+        "hold_declined",
         "slots",
         "runner_group_id",
         "github_state_url",
@@ -227,6 +230,7 @@ def configure(payload):
     current = host_config()
     updates.update(claude_credentials.selected(dict(payload, credentials=credentials)))
     capacity.staging_slots(dict(current, **updates))
+    attention.validate(updates)
     if updates.get("slots") is not None:
         updates["slots"] = slot_groups.validate(updates["slots"])
     loadable_workers(dict(current, **updates))
@@ -761,9 +765,12 @@ def definition_env(config, shared_attempts=True):
     if shared_attempts and SHARED_ATTEMPTS_ENV not in env:
         env[SHARED_ATTEMPTS_ENV] = str(state_dir() / "worker-attempts")
     env.update(claude_credentials.worker_env(config))
+    env.update(attention.worker_env(config))
     # The worker refuses to load a definition whose env table is larger than this.
     if sum(len(k) + len(v) + 2 for k, v in env.items()) > 16 * 1024:
-        raise FleetError("worker_env and the variables Fleet adds to it exceed 16 KB; shorten worker_env")
+        raise FleetError(
+            "worker_env and the Claude and incident variables Fleet adds to it exceed 16 KB; shorten worker_env"
+        )
     return env
 
 
@@ -2658,6 +2665,7 @@ def daemon():
         ids = []
         manifest = None
         last_results = 0
+        last_attention = 0
         memory_paused = False
         export = StatusExport()
         drives = drive_io.DriveIO()
@@ -2686,6 +2694,9 @@ def daemon():
                 if time.time() - last_results >= 60:
                     collect_ci_results(config)
                     last_results = time.time()
+                if time.time() - last_attention >= 60:
+                    attention.prepare(config)
+                    last_attention = time.time()
                 if time.time() - last_tree >= 60:
                     last_tree = time.time()
                     try:
@@ -2962,6 +2973,7 @@ def status_report(config):
         activity=activity.cached(config["machine_id"]),
         ci_overview=ci_overview.cached(config),
         claude_credentials=claude_credentials.report(config, wait=False),
+        **({"attention": needs} if (needs := attention.prepared()) or attention.enabled(config) else {}),
     )
 
 
@@ -3087,6 +3099,8 @@ def rpc(payload):
                       memory_budget_gib=payload.get("memory_budget_gib"))
     if action == "focus":
         return focus.configure(payload)
+    if action == "attention":
+        return attention.host_action(payload)
     if action == "slots":
         return configure_slots(payload)
     if action == "targets":
