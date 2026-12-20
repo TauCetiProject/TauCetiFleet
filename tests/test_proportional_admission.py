@@ -53,8 +53,9 @@ class Shortfall(unittest.TestCase):
         # Still short an interval after the last cut: cut again for the whole shortfall.
         self.assertEqual(step(scaler, 140, 15.0), 57)
         self.assertEqual(step(scaler, 145, 15.0), 54)
-        self.assertEqual(scaler.decision["next_increase_at"], 145 + host.RAMP_INTERVAL)
-        self.assertEqual(scaler.decision["next_worker_limit"], 51)
+        self.assertIsNone(scaler.decision["next_increase_at"])
+        self.assertEqual(scaler.decision["memory_target"], 54)
+        self.assertEqual(scaler.decision["shortfall_workers"], 3)
 
     def test_a_lasting_shortfall_reaches_zero(self):
         scaler = at_ceiling()
@@ -134,6 +135,13 @@ class Oscillation(unittest.TestCase):
         self.assertTrue(all(b - a >= host.RAMP_INTERVAL for a, b in zip(changes, changes[1:])), changes)
         self.assertGreaterEqual(min(limits), 60 - 300 // host.RAMP_INTERVAL)
 
+    def test_intermittent_dips_do_not_ratchet_the_allowance_down(self):
+        scaler = at_ceiling()
+        # Half an hour of 19.9 and 20.1 GiB on alternate passes: no dip lasts an interval.
+        limits = [step(scaler, 100 + t, 19.9 if t % 10 else 20.1) for t in range(0, 1800, 5)]
+        self.assertEqual(limits[0], 60)
+        self.assertEqual(set(limits[1:]), {59})
+
     def test_a_noisy_band_across_the_reserve_stays_near_its_level(self):
         scaler = at_ceiling()
         # Hidden kernel memory swings MemAvailable between 18 and 25 GiB every 26 s (ref-445).
@@ -175,6 +183,23 @@ class CIIdle(unittest.TestCase):
                                                              " against a 12.5 GiB reserve"))
 
 
+class HeldPublication(unittest.TestCase):
+    def test_cuts_are_from_the_count_a_stale_runner_list_held(self):
+        scaler = at_ceiling()
+        self.assertEqual(step(scaler, 100, 0.0), 50)
+        # The runner list holds the published count at 20 while the memory allowance would grow.
+        published = step(scaler, 130, 40.0)
+        self.assertEqual(published, 60)
+        scaler.hold(20)
+        self.assertEqual(scaler.target, 60)
+        # Short while held: the cut is from the 20 published, and the list's return does not lift it.
+        self.assertEqual(step(scaler, 135, 17.0), 58)
+        scaler.hold(20)
+        self.assertEqual(scaler.target, 20)
+        self.assertEqual(step(scaler, 140, 17.0), 20)
+        self.assertEqual(step(scaler, 170, 17.0), 18)
+
+
 class HardLimitPause(unittest.TestCase):
     def test_the_workers_hard_limit_still_pauses_everyone(self):
         scaler = at_ceiling()
@@ -187,19 +212,22 @@ class HardLimitPause(unittest.TestCase):
 
 
 class Footprint(unittest.TestCase):
-    @staticmethod
-    def rounds(count, state="running"):
-        return [dict(id=f"w{n}", state=state, alive=True) for n in range(count)]
+    NOW = 1_000_000.0
+
+    @classmethod
+    def rounds(cls, count, state="running", beat=None):
+        return [dict(id=f"w{n}", state=state, alive=True, heartbeat_at=cls.NOW - 1 if beat is None else beat)
+                for n in range(count)]
 
     def test_measured_per_round_memory_within_bounds(self):
-        footprint = host.worker_footprint
+        footprint = lambda memory, statuses: host.worker_footprint(memory, statuses, now=self.NOW)
         # tauchonki, 20 Dec 2026: 38.3 GiB pinned over 58 rounds is under the floor.
         self.assertEqual(footprint(dict(pinned=int(38.3 * GIB)), self.rounds(58)), host.WORKER_FOOTPRINT)
         self.assertEqual(footprint(dict(pinned=45 * GIB), self.rounds(10)), int(4.5 * GIB))
         self.assertEqual(footprint(dict(pinned=90 * GIB), self.rounds(10)), host.WORKER_FOOTPRINT_MAX)
 
     def test_without_a_measurement_the_constant(self):
-        footprint = host.worker_footprint
+        footprint = lambda memory, statuses: host.worker_footprint(memory, statuses, now=self.NOW)
         self.assertEqual(footprint(None, self.rounds(10)), host.WORKER_FOOTPRINT)
         self.assertEqual(footprint(dict(pinned=40 * GIB), None), host.WORKER_FOOTPRINT)
         self.assertEqual(footprint(dict(pinned=40 * GIB), self.rounds(3)), host.WORKER_FOOTPRINT)
@@ -208,9 +236,48 @@ class Footprint(unittest.TestCase):
             dict(id="x", state="running", alive=False)]
         self.assertEqual(footprint(dict(pinned=40 * GIB), statuses), host.WORKER_FOOTPRINT)
         self.assertEqual(footprint(dict(pinned=40 * GIB), self.rounds(8, "verifying")), 5 * GIB)
+        # A wrapper that stopped heartbeating left alive=True behind: not a round.
+        self.assertEqual(footprint(dict(pinned=40 * GIB), self.rounds(8, beat=self.NOW - 600)), host.WORKER_FOOTPRINT)
 
 
 class Handover(unittest.TestCase):
+    @staticmethod
+    def restart(scaler):
+        return host.Scaler(dict(worker_admission=scaler.decision, active_worker_limit=0, memory_pressure=[]))
+
+    def test_a_restart_keeps_an_allowance_cut_to_zero_and_held_in_the_band(self):
+        scaler = at_ceiling()
+        self.assertEqual(step(scaler, 100, 0.0), 50)
+        self.assertEqual(step(scaler, 130, 0.0), 40)
+        for now in range(160, 400, 30):
+            step(scaler, now, 0.0)
+        self.assertEqual(step(scaler, 400, 21.0), 0)
+        self.assertEqual(scaler.decision["state"], "paused")
+        # Published as paused with no pressure, it still resumes as a memory limit.
+        self.assertEqual(step(self.restart(scaler), 401, 21.0), 0)
+
+    def test_other_pauses_keep_the_memory_limit(self):
+        scaler = at_ceiling()
+        self.assertEqual(step(scaler, 100, 15.0), 57)
+        lease = scaler.step(now=105, enabled=False, ci_busy=True, available=40 * GIB, reserve=BUSY_RESERVE, idle=0,
+                            maximum=60, pause_reason="worker admission lease expired")
+        self.assertEqual(lease[0], 0)
+        self.assertTrue(scaler.decision["memory_limited"])
+        self.assertEqual(scaler.decision["memory_target"], 57)
+        # A zero ceiling (schedule, disk) during a shortfall cuts the kept allowance, not 0.
+        self.assertEqual(step(self.restart(scaler), 110, 15.0, maximum=0), 0)
+        self.assertEqual(step(scaler, 110, 15.0, maximum=0), 0)
+        self.assertEqual(scaler.decision["memory_target"], 57)
+        # When the pause ends the limit is where it was, and growth is paced from the last cut.
+        self.assertEqual(step(scaler, 115, 40.0), 57)
+        self.assertEqual(step(scaler, 130, 40.0), 60)
+
+    def test_a_legacy_ramp_keeps_its_next_increase(self):
+        previous = dict(worker_admission=dict(state="ramping", next_increase_at=130), active_worker_limit=30)
+        scaler = host.Scaler(previous)
+        self.assertEqual(step(scaler, 105, 40.0), 30)
+        self.assertEqual(step(scaler, 130, 40.0), 40)
+
     def test_a_restart_keeps_a_reduced_allowance_and_its_shortfall(self):
         scaler = at_ceiling()
         step(scaler, 100, 15.0)
@@ -249,7 +316,7 @@ class DaemonAdmission(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def run_passes(self, passes):
+    def run_passes(self, passes, caps=None):
         """One controller pass per (MemAvailable GiB, worker pinned GiB) entry, 5 s apart."""
         clock = [1_000_000.0]
         published, handlers = [], {}
@@ -274,12 +341,13 @@ class DaemonAdmission(unittest.TestCase):
             patch.multiple(
                 host,
                 install_pressure_service=Mock(),
-                resources=lambda: dict(memory_total=int(125.4 * GIB), memory_available=int(current()[0] * GIB)),
+                resources=caps or (lambda: dict(memory_total=int(125.4 * GIB),
+                                                memory_available=int(current()[0] * GIB))),
                 cpu_sample=Mock(return_value=(10, 9)),
                 collect_ci_results=Mock(),
                 worker_config=Mock(return_value=ids),
                 start_workers=Mock(),
-                worker_statuses=Mock(return_value=[dict(id=w, state="running", alive=True, heartbeat_at=0) for w in ids]),
+                worker_statuses=lambda: [dict(id=w, state="running", alive=True, heartbeat_at=clock[0]) for w in ids],
                 worker_memory=memory,
                 refresh_worker_memory=Mock(),
                 refresh_repair_memory=Mock(return_value={}),
@@ -309,6 +377,22 @@ class DaemonAdmission(unittest.TestCase):
         self.assertIn("4 of 6 workers allowed", published[1][1])
         self.assertTrue(published[2][1].startswith("host memory headroom near reserve"))
         self.assertEqual(published[3][1], "worker working set near hard memory limit")
+
+    def test_an_unreadable_host_pauses_every_worker(self):
+        store.update_host(workers_enabled=True, max_workers=6, ci_enabled=False)
+        unreadable = Mock(return_value=dict(cpus=0, memory_total=0, memory_available=0, cgroup=None))
+        published = self.run_passes([(0, 12), (0, 12)], caps=unreadable)
+        self.assertEqual(published, [(0, "host memory measurement unavailable")] * 2)
+
+    def test_a_restart_keeps_the_hard_limit_pause_until_85_percent(self):
+        store.update_host(workers_enabled=True, max_workers=6, ci_enabled=False)
+        store.atomic(host.state_dir() / "status.json", dict(
+            worker_admission=dict(state="paused"), memory_pressure=["worker working set near hard memory limit"]))
+        # 87% of the hard limit: below the 90% pause, above the 85% resume.
+        published = self.run_passes([(40, 87), (40, 80)])
+        self.assertEqual(published[0], (0, "worker working set near hard memory limit"))
+        self.assertEqual(published[1][0], 0)
+        self.assertTrue(published[1][1].startswith("host memory headroom recovering"))
 
 
 if __name__ == "__main__":
