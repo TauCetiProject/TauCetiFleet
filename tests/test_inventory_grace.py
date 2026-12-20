@@ -179,8 +179,9 @@ class BrokerOutage(unittest.TestCase):
         self.assertFresh(passes[4], ["w1", "w2", "w3", "w4"])
 
     def test_a_memory_ramp_keeps_its_pace_through_an_outage(self):
-        # The previous controller left a memory recovery: six workers come back one per 30 s.
-        store.update_host(max_workers=6)
+        # The previous controller left a memory recovery: six workers come back one per 30 s
+        # (worker_ramp_workers 0, the pace before the ramp limit).
+        store.update_host(max_workers=6, worker_ramp_workers=0)
         store.atomic(store.state_dir() / "status.json", dict(worker_admission=dict(state="ramping")))
         passes = self.run_passes([RUNNERS, BROKER_DOWN, BROKER_DOWN, RUNNERS])
         self.assertFresh(passes[0], ["w1"])
@@ -191,6 +192,19 @@ class BrokerOutage(unittest.TestCase):
         # The ramp continued on its schedule instead of ending at the held count.
         self.assertFresh(passes[3], ["w1", "w2", "w3", "w4"])
         self.assertEqual(passes[3]["status"]["worker_admission"]["state"], "reduced")
+
+    def test_under_the_ramp_limit_nothing_accrues_behind_the_held_count(self):
+        # The default ramp, 4 workers in any 3 minutes: growth hidden by a stale list would be
+        # released as one cohort when it returns, so recovery resumes from the held count.
+        store.update_host(max_workers=6)
+        store.atomic(store.state_dir() / "status.json", dict(worker_admission=dict(state="ramping")))
+        passes = self.run_passes([RUNNERS, BROKER_DOWN, BROKER_DOWN, RUNNERS])
+        self.assertFresh(passes[0], ["w1"])
+        for record in passes[1:3]:
+            self.assertHeld(record, ["w1"])
+            self.assertEqual(record["admission"]["reason"],
+                             "CI runner list unavailable; holding admission at 1 workers")
+        self.assertFresh(passes[3], ["w1", "w2"])
 
     def test_local_pauses_still_apply_during_the_grace(self):
         def disable(index):
