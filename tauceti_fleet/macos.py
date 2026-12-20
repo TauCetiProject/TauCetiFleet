@@ -304,6 +304,9 @@ class Scaler:
     def __init__(self, previous=None):
         self.target = 0
         self.decision = {}
+        # The daemon reads this while a stale CI runner list holds admission (host.Scaler's ramp).
+        # A Mac has no ramp: each pass recomputes the prefix from free memory.
+        self.held_back = False
 
     def hold(self, limit):
         # Each pass recomputes the prefix from free memory, so there is no cut to carry over.

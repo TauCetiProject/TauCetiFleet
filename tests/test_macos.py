@@ -384,6 +384,28 @@ class MacOS(unittest.TestCase):
         with patch.object(host, "worker_statuses", return_value=[]):
             self.assertEqual(scaler.step(enabled=False, available=31 * GIB, reserve=reserve, maximum=8)[0], 0)
 
+    def test_the_mac_scaler_has_what_the_controller_reads_and_ignores_the_ramp(self):
+        # Every scaler attribute the controller uses exists on the Mac scaler.
+        used = {node.attr for node in ast.walk(ast.parse(inspect.getsource(host.daemon)))
+                if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "scaler"}
+        self.assertIn("held_back", used)
+        scaler = host.Scaler()
+        self.assertIsInstance(scaler, macos.Scaler)
+        for name in used:
+            self.assertTrue(hasattr(scaler, name), name)
+        ids = [f"w{n}" for n in range(1, 9)]
+
+        def step(**extra):
+            with patch.object(host, "worker_statuses", return_value=[]):
+                return scaler.step(now=0, ci_busy=False, idle=0, enabled=True, available=31 * GIB,
+                                   reserve=4 * GIB, maximum=8, workers=ids, **extra)
+
+        # The ramp and a held count do not pace the memory count: six fit at once, and nothing is held back.
+        plain = step()
+        self.assertEqual(plain[0], 6)
+        self.assertEqual(step(ramp=(4, 180), held=2, hold_growth=1), plain)
+        self.assertIs(scaler.held_back, False)
+
     def test_controller_admits_no_idle_worker_ahead_of_running_ones_beyond_free_memory(self):
         machine = store.update_host(ci_allowed=False, workers_enabled=True, max_workers=4)["machine_id"]
         ids = [f"fleet-{machine[:8]}-{n}" for n in range(1, 5)]
