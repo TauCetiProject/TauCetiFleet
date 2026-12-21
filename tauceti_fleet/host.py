@@ -35,7 +35,16 @@ from . import (
     vm,
     worker_view,
 )
-from .capabilities import GIB, clean_file_bytes, doctor, memory_pressure, resources, task_observation, worker_memory
+from .capabilities import (
+    GIB,
+    clean_file_bytes,
+    doctor,
+    memory_pressure,
+    resources,
+    task_observation,
+    worker_data_root,
+    worker_memory,
+)
 from .process import executable, run
 from .report import snapshot
 from .store import (
@@ -236,10 +245,15 @@ def configure(payload):
     loadable_workers(dict(current, **updates))
     fields = worker_fields(dict(current, **updates))
     if pinned := claude_source_pinned(fields):
+        try:
+            # Located from the definitions' env, as has_run located the slots.
+            homes = f"{worker_data_root(fields.get('env', {}))}/state/<slot>/home/.claude"
+        except OSError:
+            homes = "state/<slot>/home/.claude under the worker's data root"
         raise FleetError(
             "Worker slots " + ", ".join(pinned) + " have run with a different Claude credential directory and keep the "
             "first one they ran with. With the workers role stopped, remove .credentials.json and .tauceti-creds-source "
-            f"from each slot's isolated Claude config directory, {worker_data_root(fields.get('env', {}))}/state/<slot>/home/.claude, "
+            f"from each slot's isolated Claude config directory, {homes}, "
             f"and the slot's status file under {state_dir() / 'workers'}, then repeat add (README: Profiles)"
         )
     # Worker definition settings apply between rounds, like `workers`; the rest need a drain. Slot groups
@@ -626,35 +640,17 @@ def claude_sources_path():
     return state_dir() / "claude-sources.json"
 
 
-def worker_data_root(env):
-    """The data root whose state/ a Fleet-staged Worker on Linux keeps its slots' homes under, chosen as
-    TauCetiWorker paths.py's legacy_data_root and _installed_data_root choose it: TAUCETI_LEGACY_DATA_ROOT
-    from the definitions' env table `env`; otherwise Worker's per-user root while that holds state and
-    Fleet's root holds none, as on a host whose workers ran before Fleet's root existed; otherwise Fleet's."""
-    if env.get("TAUCETI_LEGACY_DATA_ROOT"):
-        return Path(env["TAUCETI_LEGACY_DATA_ROOT"]).expanduser()
-    fleet = data_dir() / "worker-data/root"
-    try:
-        # Worker's user_data_root(): an absolute XDG_DATA_HOME, else the login home, which is $HOME here.
-        xdg = os.environ.get("XDG_DATA_HOME")
-        user = (Path(xdg).expanduser() if xdg and Path(xdg).expanduser().is_absolute() else Path.home() / ".local/share") / "tauceti"
-        if (user / "state").is_dir() and not (fleet / "state").exists():
-            return user
-    except (OSError, RuntimeError):
-        pass
-    return fleet
-
-
 def has_run(wid, env):
     """Whether the slot has run: its status file, or, once the manager has retired the slot and removed
     that file, the source marker its isolated home keeps until a reset removes it. `env` is the
-    definitions' env table, which can place the worker's data root."""
+    definitions' env table, which the manager lays over its own environment, so its
+    TAUCETI_LEGACY_DATA_ROOT or XDG_DATA_HOME places the worker's data root (capabilities.worker_data_root)."""
     if (state_dir() / "workers" / f"{wid}.json").exists():
         return True
     # TauCetiWorker agents.py: _worker_iso_home and isolate_home, for a Fleet-staged slot on Linux.
     try:
         return (worker_data_root(env) / "state" / wid / "home/.claude/.tauceti-creds-source").exists()
-    except (OSError, RuntimeError):
+    except OSError:
         return False
 
 

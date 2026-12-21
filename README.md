@@ -221,8 +221,11 @@ counts as having run while that home holds `.tauceti-creds-source`. To move them
 delete `.credentials.json` and `.tauceti-creds-source` from its isolated Claude
 config directory (`state/<slot>/home/.claude` under the worker's data root,
 which the refusal names: `TAUCETI_LEGACY_DATA_ROOT` when `worker_env` sets it,
-else Worker's per-user root `~/.local/share/tauceti` while that holds state and
-`worker-data/root` in Fleet's data directory holds none, else the latter) and its status file
+else Worker's per-user root while that holds state and `worker-data/root` in
+Fleet's data directory holds none, else the latter; the per-user root is
+`$XDG_DATA_HOME/tauceti`, taking `XDG_DATA_HOME` from `worker_env` when that
+sets it, even to an empty value, or `~/.local/share/tauceti` in the account's
+passwd home when the value is unset, empty or relative) and its status file
 `workers/<slot>.json` in Fleet's state directory; then repeat `add`. The slot
 copies the stored token, or the host's own login, at its next start. The usage login is never copied: each
 worker reads it where it is stored, so changing it reaches every slot at its
