@@ -626,6 +626,14 @@ watchdog entry point, so capacity waits do not spend the compiler's execution
 deadline. It leaves the
 official Lean installation untouched, preserving toolchain snapshot cache hits.
 Metadata probes stay fast and ordinary waits stay silent for `lake build --iofail`.
+Waits are bounded, because a held compiler has not yet reached the watchdog's timeout.
+Once a guest's host pressure signal or admission broker has been unavailable for 5 minutes,
+it starts compilers on its own one-worst-file RAM check instead. After 50 minutes, any
+compiler starts once that local check passes, whatever the shared margins, CPU use or
+admission queue say. A compiler held for 5 minutes writes a line to Lake's own stderr every
+5 minutes, plus a `::warning::` when it starts after the bound or on local RAM, so a stalled
+build shows in its log. These lines bypass the compiler's captured output, so `--iofail`
+results do not change.
 Already-running guests finish with their existing setup before replacement.
 
 CI guests use the host's CPU and memory pressure rather than their own utilization

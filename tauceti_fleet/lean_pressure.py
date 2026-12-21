@@ -29,6 +29,16 @@ HOST_PRESSURE = Path("/usr/local/share/tauceti/host-pressure.json")
 HOST_REQUIRED = Path("/usr/local/share/tauceti/host-pressure.required")
 MAX_SAMPLE_AGE = 10
 ADMISSION_SOCKET = Path("/usr/local/share/tauceti/admission.sock")
+# A held compiler has not reached the watchdog's timeout, so these bound the wait itself.
+# Without a fresh host signal or a reachable admission broker (host publisher, serial link or
+# guest receiver down), fall back to the guest-local one-worst-file check after this long.
+SIGNAL_GRACE_SECONDS = 300
+# After this long, start whenever the local one-worst-file check passes, whatever the shared
+# margins, CPU use or admission queue say. The watchdog bounds the compile itself (3000 s).
+MAX_WAIT_SECONDS = 3000
+# How often a held compiler reports itself in the build log.
+NOTICE_SECONDS = 300
+_clock = time.monotonic  # The wait's own clock, independent of sample timestamps.
 _TRACE = None
 
 
@@ -239,33 +249,84 @@ def cpu_usage():
         return None
 
 
-def wait_for_capacity():
+def notice(message):
+    """Write one line to the build log, never into the compiler's own captured output.
+
+    Lake captures a compiler's stderr, shows it only when the job ends, and `lake build --iofail`
+    fails the job on it. Write to Lake's own stderr instead, so the line appears while the
+    compiler is still held and changes no job's result. Outside Lake, stay silent.
+    """
+    try:
+        parent = os.getppid()
+        if Path(f"/proc/{parent}/comm").read_text().strip() != "lake":
+            return
+        with open(f"/proc/{parent}/fd/2", "a") as stream:
+            stream.write(f"tauceti-lean: {message}\n")
+    except (OSError, ValueError):
+        pass
+
+
+def admission_granted():
+    """True when the broker grants a start, False when it does not, None when it is unreachable."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            if _TRACE:
+                _TRACE.event("admission")
+            client.settimeout(30)
+            try:
+                client.connect(str(ADMISSION_SOCKET))
+            except OSError:
+                return None
+            return client.recv(1) == b"1"
+    except OSError:
+        return False
+    finally:
+        if _TRACE:
+            _TRACE.event("prepare")
+
+
+def wait_for_capacity(label="Lean"):
     waiting = False
     # Successful compiler output is a build failure under `lake build --iofail`.
     debug = os.environ.get("TAUCETI_LEAN_PRESSURE_DEBUG") == "1"
+    started = _clock()
+    host_seen = started  # Last time the host signal and admission broker were both usable.
+    noticed = started
     while True:
+        now = _clock()
+        held = now - started
+        if held >= MAX_WAIT_SECONDS and memory()[1] >= WORST_FILE_RSS_BYTES:
+            # Margins and fairness may starve a start indefinitely; real exhaustion of this
+            # guest's (or host's) own RAM still holds it.
+            notice(f"::warning::{label}: starting after {held:.0f} s held by the Lean pressure check")
+            return
+        if waiting and now - noticed >= NOTICE_SECONDS:
+            noticed = now
+            notice(f"{label}: held {held:.0f} s waiting for host capacity (starts anyway after {MAX_WAIT_SECONDS} s)")
         host_ready = capacity_available()
         if host_ready is not None:
+            sample = host_pressure(include_priority=True)
+            broker = True  # Reachable unless asked and found missing.
             if host_ready:
-                try:
-                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-                        if _TRACE:
-                            _TRACE.event("admission")
-                        client.settimeout(30)
-                        client.connect(str(ADMISSION_SOCKET))
-                        if client.recv(1) == b"1" and capacity_available():
-                            return
-                except OSError:
-                    pass
-                finally:
-                    if _TRACE:
-                        _TRACE.event("prepare")
+                broker = admission_granted()
+                if broker and capacity_available():
+                    return
+            if sample is not None and broker is not None:
+                host_seen = _clock()
+            elif _clock() - host_seen >= SIGNAL_GRACE_SECONDS and memory()[1] >= WORST_FILE_RSS_BYTES:
+                # A missing host signal or broker is an outage, not pressure: the guest-local
+                # one-worst-file check keeps its absolute OOM guard.
+                notice(
+                    f"::warning::{label}: "
+                    + ("host pressure signal" if sample is None else "admission broker")
+                    + f" unavailable for {_clock() - host_seen:.0f} s; starting on guest-local RAM"
+                )
+                return
             if not waiting and debug:
                 print(
                     "tauceti-lean: waiting for fresh host capacity or guest RAM headroom", file=sys.stderr, flush=True
                 )
             waiting = True
-            sample = host_pressure(include_priority=True)
             reason = (
                 "signal"
                 if sample is None
@@ -367,7 +428,7 @@ def real_lean():
 
 
 def install_watchdog(binary):
-    """Gate before the watchdog's timeout; never replace the official compiler."""
+    """Wait before the watchdog's timeout, bounded by MAX_WAIT_SECONDS; never replace the official compiler."""
     binary = Path(binary).absolute()
     if binary.name != "lean-real":
         raise ValueError("expected the watchdog's bin/lean-real symlink")
@@ -463,7 +524,7 @@ def main(args=None):
         # Lake probes these during discovery. Keep them fast and stdout pristine.
         if args not in (["--githash"], ["--version"], ["-v"], ["--help"], ["-h"], ["--print-libdir"]):
             _TRACE = None if "--server" in args else Trace()
-            wait_for_capacity()
+            wait_for_capacity(next((a for a in args if a.endswith(".lean")), "Lean"))
             if _TRACE:
                 _TRACE.event("run")
         exec_lean(lean, args)
