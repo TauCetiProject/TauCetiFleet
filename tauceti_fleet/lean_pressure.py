@@ -12,6 +12,7 @@ import random
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -38,6 +39,8 @@ SIGNAL_GRACE_SECONDS = 300
 MAX_WAIT_SECONDS = 3000
 # How often a held compiler reports itself in the build log.
 NOTICE_SECONDS = 300
+# Starts that bypass the host's checks are spaced per guest, so earlier ones show in free RAM.
+FALLBACK_SPACING_SECONDS = 30
 _clock = time.monotonic  # The wait's own clock, independent of sample timestamps.
 _TRACE = None
 
@@ -249,19 +252,30 @@ def cpu_usage():
         return None
 
 
-def notice(message):
+def notice(message, *, warning=False):
     """Write one line to the build log, never into the compiler's own captured output.
 
     Lake captures a compiler's stderr, shows it only when the job ends, and `lake build --iofail`
     fails the job on it. Write to Lake's own stderr instead, so the line appears while the
-    compiler is still held and changes no job's result. Outside Lake, stay silent.
+    compiler is still held and changes no job's result. Only pipes and terminals are written:
+    a regular file keeps Lake's own offset, so Lake would overwrite the line. A full pipe drops
+    the line rather than blocking. Outside Lake, stay silent.
     """
+    text = "tauceti-lean: " + message
+    if warning:
+        text = "::warning::" + text.replace("%", "%25")
+    line = (text.replace("\r", " ").replace("\n", " ") + "\n").encode()
     try:
         parent = os.getppid()
         if Path(f"/proc/{parent}/comm").read_text().strip() != "lake":
             return
-        with open(f"/proc/{parent}/fd/2", "a") as stream:
-            stream.write(f"tauceti-lean: {message}\n")
+        fd = os.open(f"/proc/{parent}/fd/2", os.O_WRONLY | os.O_APPEND | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            mode = os.fstat(fd).st_mode
+            if stat.S_ISFIFO(mode) or stat.S_ISCHR(mode):
+                os.write(fd, line)
+        finally:
+            os.close(fd)
     except (OSError, ValueError):
         pass
 
@@ -285,20 +299,58 @@ def admission_granted():
             _TRACE.event("prepare")
 
 
+def fallback_slot():
+    """Claim this guest's next start that bypasses the host's checks, at most one per spacing."""
+    try:
+        base = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "lean-throttle"
+        base.mkdir(parents=True, exist_ok=True)
+        with (base / "fallback.json").open("a+") as record:
+            fcntl.flock(record, fcntl.LOCK_EX)
+            now = _clock()
+            record.seek(0)
+            try:
+                last = float(json.loads(record.read(4096))["at"])
+            except (ValueError, TypeError, KeyError):
+                last = None
+            if last is not None and 0 <= now - last < FALLBACK_SPACING_SECONDS:
+                return False
+            record.seek(0)
+            record.truncate()
+            json.dump(dict(at=now), record)
+            return True
+    except OSError:
+        # No shared record (read-only cache): the RAM checks still apply to each start.
+        return True
+
+
+def may_start_unchecked(sample):
+    """The absolute RAM guards that still hold a start once the host's checks are bypassed.
+
+    Local RAM must hold one measured worst file, and so must the host's while its signal is
+    fresh. Starts are spaced per guest so a batch of waiters does not start at once.
+    """
+    if memory()[1] < WORST_FILE_RSS_BYTES:
+        return False
+    if sample is not None and sample[2] < WORST_FILE_RSS_BYTES:
+        return False
+    return fallback_slot()
+
+
 def wait_for_capacity(label="Lean"):
     waiting = False
     # Successful compiler output is a build failure under `lake build --iofail`.
     debug = os.environ.get("TAUCETI_LEAN_PRESSURE_DEBUG") == "1"
     started = _clock()
-    host_seen = started  # Last time the host signal and admission broker were both usable.
+    signal_seen = started  # Last fresh host pressure sample.
+    broker_failing = None  # Start of the current run of failed broker connections.
     noticed = started
     while True:
         now = _clock()
         held = now - started
-        if held >= MAX_WAIT_SECONDS and memory()[1] >= WORST_FILE_RSS_BYTES:
-            # Margins and fairness may starve a start indefinitely; real exhaustion of this
-            # guest's (or host's) own RAM still holds it.
-            notice(f"::warning::{label}: starting after {held:.0f} s held by the Lean pressure check")
+        guarded = HOST_REQUIRED.exists()
+        if held >= MAX_WAIT_SECONDS and may_start_unchecked(host_pressure() if guarded else None):
+            # Margins and fairness may starve a start indefinitely; real exhaustion still holds it.
+            notice(f"{label}: starting after {held:.0f} s held by the Lean pressure check", warning=True)
             return
         if waiting and now - noticed >= NOTICE_SECONDS:
             noticed = now
@@ -306,20 +358,30 @@ def wait_for_capacity(label="Lean"):
         host_ready = capacity_available()
         if host_ready is not None:
             sample = host_pressure(include_priority=True)
-            broker = True  # Reachable unless asked and found missing.
+            if sample is not None:
+                signal_seen = _clock()
             if host_ready:
                 broker = admission_granted()
+                if broker is None:
+                    broker_failing = _clock() if broker_failing is None else broker_failing
+                else:
+                    broker_failing = None
                 if broker and capacity_available():
                     return
-            if sample is not None and broker is not None:
-                host_seen = _clock()
-            elif _clock() - host_seen >= SIGNAL_GRACE_SECONDS and memory()[1] >= WORST_FILE_RSS_BYTES:
-                # A missing host signal or broker is an outage, not pressure: the guest-local
-                # one-worst-file check keeps its absolute OOM guard.
+            # A missing host signal or broker is an outage, not pressure. A probe skipped for
+            # real pressure leaves the broker's state as it was.
+            now = _clock()
+            outage = (
+                ("host pressure signal", signal_seen)
+                if now - signal_seen >= SIGNAL_GRACE_SECONDS
+                else ("admission broker", broker_failing)
+                if broker_failing is not None and now - broker_failing >= SIGNAL_GRACE_SECONDS
+                else None
+            )
+            if outage and may_start_unchecked(sample):
                 notice(
-                    f"::warning::{label}: "
-                    + ("host pressure signal" if sample is None else "admission broker")
-                    + f" unavailable for {_clock() - host_seen:.0f} s; starting on guest-local RAM"
+                    f"{label}: {outage[0]} unavailable for {now - outage[1]:.0f} s; starting on local RAM checks",
+                    warning=True,
                 )
                 return
             if not waiting and debug:
