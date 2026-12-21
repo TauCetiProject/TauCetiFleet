@@ -127,12 +127,14 @@ def refresh():
         saved_queue = queue_status.cached() or previous.get("queue", {})
         value["queue"] = dict(saved_queue, error="Public manifest unavailable; using cached queue", checked_at=time.time())
     if isinstance(manifest, dict) and "queue" in manifest.get("domains", {}):
-        from . import merged, queue_history
+        from . import queue_history
         queue_history.refresh()
-        try:
-            merged.refresh(manifest)
-        except Exception:  # its cache keeps the reason; it must never cost the pool refresh
-            pass
+    from . import merged
+    try:
+        # Without a queue snapshot this records the outage against the last figures.
+        merged.refresh(manifest)
+    except Exception:  # its cache keeps the reason; it must never cost the pool refresh
+        pass
     try:
         atomic(cache_path(), value)
     except (OSError, ValueError):

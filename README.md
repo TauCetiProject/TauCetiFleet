@@ -1806,20 +1806,25 @@ to load a new client release.
 
 `status` opens with a project-wide throughput line, for example `Merged last 24 h:
 1,070 PRs, 380,885 Lean LOC (as of 08:03 AEDT)`, and `--json` has the same figures,
-with per-batch rows, under `_ci.merged_24h`. It covers every PR merged into TauCeti
-main, not only Fleet-authored ones. The window ends at the public queue snapshot's
-observation time. PRs are members of the batches that landed in the window, less
-members the queue removed, withdrew or landed as empty commits; this matches the
-`PRs landed` 24h ledger count. `lean_lines_inserted` is the lines inserted in
-`*.lean` files by each landed batch's `base..tip`, from Forgejo's compare diff
-(`git diff -M --histogram`, so renamed files count only their edits; deletions are
-not subtracted), summed over the batches. A line replaced later in the window
-counts each time it lands, so the sum can slightly exceed one diff across the whole
-window. Each landed batch is measured once and cached in
-`status-cache/merged-24h.json`; later refreshes read only the public queue snapshot,
-and at most every five minutes. If the window's landings do not form an unbroken
-chain of base and tip commits, or a source is unreachable, the line says so and
-keeps the last figures marked cached.
+with per-batch rows, under `_ci.merged_24h`. It covers every PR the queue merged into
+TauCeti main, not only Fleet-authored ones. The window is the 24 hours up to the public
+queue snapshot's observation time. PRs are the distinct members of the batches that
+landed in the window with a landing receipt, less members the queue removed or
+withdrew; this matches the `PRs landed` 24h ledger count. `lean_lines_inserted` is
+the lines inserted in `*.lean` files by each landed batch's `base..tip`, from
+Forgejo's compare diff (`git diff -M --histogram`, so renamed files count only their
+edits; deletions are not subtracted), summed over the batches. A line replaced later
+in the window counts each time it lands, so the sum can slightly exceed one diff
+across the whole window. The window's landings must form one unbroken chain of base
+and tip commits from the landing before it, and diffs are checked against their hunk
+headers and declared length; otherwise the refresh fails rather than undercounting.
+Commits pushed to main outside the queue are not counted, and the line says so when
+main's tip is not the last landing. Each landed batch is measured once and cached in
+`status-cache/merged-24h.json`, including batches measured by a refresh that failed
+or hit its 30-second limit. Later refreshes read only the public queue snapshot and a
+few batch shards, at most every five minutes (every minute after a failure), one
+process at a time. A failed refresh keeps the last figures marked cached with the
+reason, and `STALE` once they are over an hour old.
 
 The queue table labels the oldest sealed non-head batch `next head`, with later
 sealed batches `sealed, waiting`. A sealed batch has fixed membership even when
