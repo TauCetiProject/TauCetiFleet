@@ -115,7 +115,8 @@ def assess(value, now):
 def classify(health, record, now):
     """("bad", description), ("good", None), or None when this report is no evidence either way."""
     alive, rounds = health["alive"], health["rounds"]
-    if health["enabled"] and health["admission"] not in ("paused", "at_ceiling"):
+    # A reduced allowance (memory) still admits workers: their progress is evidence like at the ceiling.
+    if health["enabled"] and health["admission"] not in ("paused", "at_ceiling", "reduced"):
         return None
     if (not health["enabled"] or health["admission"] == "paused"
             or (alive and health["waiting"] >= STUCK_SHARE * alive)):
