@@ -32,6 +32,10 @@ def parser():
                          help="hosts to show side by side" if name == "status" else None)
         cmd.add_argument("--json", action="store_true")
         if name == "status":
+            cmd.description = (
+                "The 'Merged last 24 h' line counts PRs whose changes landed on TauCeti main and the lines "
+                "they inserted in *.lean files (rename-aware insertions summed over landed batches; "
+                "deletions not subtracted). --json has it as _ci.merged_24h.")
             cmd.add_argument("-f", "--follow", action="store_true", help="follow prepared reports in a live, scrollable view")
             cmd.add_argument("--timezone", default="Australia/Sydney", help="merge-queue timestamp timezone (default: Australia/Sydney)")
             cmd.add_argument("--all-jobs", action="store_true", help="include CI control jobs in the pool activity table")
@@ -604,9 +608,10 @@ def main(argv=None, *, _status_results=None, _standalone=False):
             overview = ci_overview.combine([v.get("ci_overview", {}) for v in results.values()], pool_names)
             if not _standalone:
                 overview["pool_activity"] = pool_activity.cached() if _status_results is not None else pool_activity.refresh()
-                from . import queue_history, queue_status
+                from . import merged, queue_history, queue_status
                 overview["queue"] = overview["pool_activity"].get("queue") or queue_status.cached()
                 overview["queue_history"] = queue_history.cached()
+                overview["merged_24h"] = merged.cached()
             overview["queue_timezone"] = args.timezone
             bors_printed = False
 

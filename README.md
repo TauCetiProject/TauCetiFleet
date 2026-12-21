@@ -1804,6 +1804,23 @@ publication, and are labelled separately from build-only time. Failed refreshes 
 the original facts visibly cached/stale. Existing follow processes need a restart
 to load a new client release.
 
+`status` opens with a project-wide throughput line, for example `Merged last 24 h:
+1,070 PRs, 380,885 Lean LOC (as of 08:03 AEDT)`, and `--json` has the same figures,
+with per-batch rows, under `_ci.merged_24h`. It covers every PR merged into TauCeti
+main, not only Fleet-authored ones. The window ends at the public queue snapshot's
+observation time. PRs are members of the batches that landed in the window, less
+members the queue removed, withdrew or landed as empty commits; this matches the
+`PRs landed` 24h ledger count. `lean_lines_inserted` is the lines inserted in
+`*.lean` files by each landed batch's `base..tip`, from Forgejo's compare diff
+(`git diff -M --histogram`, so renamed files count only their edits; deletions are
+not subtracted), summed over the batches. A line replaced later in the window
+counts each time it lands, so the sum can slightly exceed one diff across the whole
+window. Each landed batch is measured once and cached in
+`status-cache/merged-24h.json`; later refreshes read only the public queue snapshot,
+and at most every five minutes. If the window's landings do not form an unbroken
+chain of base and tip commits, or a source is unreachable, the line says so and
+keeps the last figures marked cached.
+
 The queue table labels the oldest sealed non-head batch `next head`, with later
 sealed batches `sealed, waiting`. A sealed batch has fixed membership even when
 its preparation has finished; only unsealed batches receive incoming PRs.
