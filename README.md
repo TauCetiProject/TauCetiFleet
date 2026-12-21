@@ -221,8 +221,11 @@ counts as having run while that home holds `.tauceti-creds-source`. To move them
 delete `.credentials.json` and `.tauceti-creds-source` from its isolated Claude
 config directory (`state/<slot>/home/.claude` under the worker's data root,
 which the refusal names: `TAUCETI_LEGACY_DATA_ROOT` when `worker_env` sets it,
-else Worker's per-user root `~/.local/share/tauceti` while that holds state and
-`worker-data/root` in Fleet's data directory holds none, else the latter) and its status file
+else Worker's per-user root while that holds state and `worker-data/root` in
+Fleet's data directory holds none, else the latter; the per-user root is
+`$XDG_DATA_HOME/tauceti`, taking `XDG_DATA_HOME` from `worker_env` when that
+sets it, even to an empty value, or `~/.local/share/tauceti` in the account's
+passwd home when the value is unset, empty or relative) and its status file
 `workers/<slot>.json` in Fleet's state directory; then repeat `add`. The slot
 copies the stored token, or the host's own login, at its next start. The usage login is never copied: each
 worker reads it where it is stored, so changing it reaches every slot at its
@@ -541,9 +544,11 @@ Destination selection belongs to the
 existing `pick-runner.yml` dispatcher and its shared selector/recovery scripts;
 Fleet advertises and enforces each machine's capacity.
 
-While CI builds are active, worker admission and the worker soft memory budget
-leave the compiler gate's headroom plus a 1 GiB cushion. This prevents worker
-preparation from consuming freed RAM before CI can resume. Existing rounds keep
+While CI builds are active, the worker reserve and the worker soft memory budget
+leave the compiler gate's headroom plus a 1 GiB cushion. Below that reserve the
+worker allowance shrinks in proportion to the shortfall (see the memory section
+below) rather than closing, so workers still admitted may start rounds while it
+lasts; a lasting shortfall takes the allowance to 0. Existing rounds keep
 running and the hard worker memory limit remains unchanged; when CI finishes,
 workers return to the ordinary host headroom policy.
 
@@ -555,7 +560,7 @@ fleet. Runtime decisions and reasons appear in status output. Host settings are
 in `~/.config/tauceti-fleet/host.json`; role/resource changes should be made while
 drained. Fleet worker state is separate from the account's existing manager.
 
-A reduced allowance (a memory pause, its ramp, a lowered ceiling) admits the same number
+A reduced allowance (a memory shortfall or pause, a lowered ceiling) admits the same number
 of workers, but chooses them by work already invested. Live workers it admitted last pass
 keep their places, so the admitted set only grows as fast as the allowance does; a
 restarted controller keeps the cohort of a decision that has not expired. Places the
@@ -835,16 +840,79 @@ parent ceiling. A 1 GiB swap cap is included within the worker
 reservation, deducted from its resident RAM limit; swapped bytes also count in
 the estimated working set. This bounds zram use outside resident accounting.
 
-New work pauses when host available memory falls below the OS reserve or worker
-working memory reaches 90% of its hard RAM limit. After a memory pause, working
-memory must fall below 85% and host available memory must exceed the reserve by
-max(2 GiB, 5% of host RAM) before resuming, preventing repeated start/pause cycles. Missing
-memory evidence fails closed. Existing paid sessions finish. When safe memory
-returns, the configured allowance comes back in six steps 30 seconds apart, so the
-surveys of newly admitted rounds cannot push headroom back below the reserve at once;
-after other pauses it is restored immediately. External admission leases and manual pauses
-retain their existing semantics. JSON status includes the decision under
-`worker_admission`.
+Host available memory below the worker reserve (the OS reserve, or the compiler gate's
+two-file headroom plus 1 GiB while CI is busy: 12.5 and 20.0 GiB on a 125 GiB host) reduces
+the worker allowance in proportion to the shortfall instead of pausing every worker. Each
+worker counts at its footprint: the workers slice's pinned memory per round under way, at
+least 2 GiB (also the figure while fewer than four rounds run) and at most 6 GiB. The
+allowance drops by the number of footprints the shortfall needs, rounded up, at once when a
+shortfall begins or deepens, and again every 30 seconds while it lasts, so a lasting
+shortfall still reaches 0; a shortfall broken by a pass at or above the reserve does not
+count as lasting. At or above the reserve it grows, 30 seconds after its last
+change, by the number of whole footprints of headroom above the reserve, at most a sixth of
+the configured maximum at a time, and never past that maximum; within one footprint of the
+reserve it holds. Until headroom has stayed at or above the reserve for 30 seconds, a new dip
+cuts only for the part deeper than the one already cut. So memory moving across the reserve moves the allowance
+by a few workers instead of between 0 and the maximum: hosts held the full count 5 to 21% of
+the time while above the reserve 38 to 82% of it under the earlier pause, which also needed
+max(2 GiB, 5% of host RAM) above the reserve to resume (20 Dec 2026). Worker working memory at
+90% of its hard RAM limit still pauses every worker, until it falls below 85%; the allowance
+then grows back the same way, and a restarted controller keeps that pause until the 85% level.
+A host memory reading that fails pauses every worker. Existing paid sessions
+finish. After other pauses the allowance is restored immediately, to the memory limit if one
+is in force. External admission leases
+and manual pauses retain their existing semantics. JSON status includes the decision under
+`worker_admission` (state `reduced` while memory limits the allowance), and its reason gives
+the available memory, the reserve, the footprint and the allowance, for example `host memory
+headroom below reserve: 17.6 GiB available against a 20.0 GiB reserve at 2.0 GiB per worker;
+58 of 60 workers allowed`. The decision also records the memory limit (`memory_limited`,
+`memory_target`, the time of its last change and the shortfall it was cut for), which a lease,
+schedule, disk or drain pause keeps while it lasts and a restarted controller resumes. While a
+stale CI runner list holds admission below the memory allowance during a shortfall, cuts are
+from the held count.
+
+Host memory pressure acts on the same allowance, with the available-memory reserve above as its
+floor. The controller reads the "full" line of `/proc/pressure/memory` (the share of time every
+non-idle task stalled on memory) each pass. When its 60-second average is at or above 10% and
+the 10-second average is too, the allowance is cut at once by avg60 / 40 of itself, rounded up
+(a quarter at 10%, at most half from 20%), and again every 30 seconds while both stay there;
+no pressure cut comes within 30 seconds of the last one, and a restarted controller resumes
+that pacing. A pressure cut delays growth, not the shortfall's own cuts. While a stale CI runner
+list holds admission, the cut is taken from the held count. When avg60 is still at or above 10%
+but avg10 has dropped below it, the earlier cuts are working, and the hold below applies. Between 3 and 10% the allowance holds: available memory can still cut it but not grow
+it, except that an allowance below a sixth of the maximum may grow back to that sixth, so a
+host whose CI alone keeps pressure in that band does not sit at 0 workers. A host can instead
+let the allowance creep up in the band with `worker_psi_hold_growth` in `host.json` (workers per
+30 seconds, default 0 to hold). It creeps only while both averages are below 10%, and only by
+whole footprints of headroom above the reserve. tauchonki ran all 60 workers at avg60 0.4 to 9%
+for hours on 20 Dec 2026 with no OOM, but under a strict hold it sat at 10 of 60 while avg60
+was 5 to 7%. With both averages
+below 3% available memory alone decides, as above. A full allowance is left alone below 10%.
+Without a reading (no PSI support, an unreadable or malformed file) the rule above applies
+unchanged. The reason names the pressure, for example `host memory pressure high: 40.0 GiB
+available against a 20.0 GiB reserve at 2.0 GiB per worker, memory pressure 20.0% (PSI full
+avg60); 30 of 60 workers allowed`, and the decision records the reading as `memory_psi`. The
+levels come from 20 Dec 2026: avg60 sat at 3 to 9% on tauchonki and chungus4 in normal
+running and at 15 to 34% on chungus5 with all 35 workers admitted on more than 20 GiB
+available; at 22 to 27% on chungus4 the shortfall cut alone took 2 minutes to go from 28 to
+19 of 50 workers. Admission gates new sessions, not running ones, so pressure falls as those
+finish; the 10-second confirmation stops repeated cuts once it does.
+
+However a memory-limited allowance grows (headroom recovering, the one-step catch-up under
+pressure, the hold-band creep), it grows by at most 4 workers in any 3 minutes, so a reopening
+admits a few new rounds at a time instead of a cohort. Cuts are not paced by it. The reason
+says `host memory headroom recovering, pacing new rounds` while the ramp holds growth back, the
+decision records the recent growth as `ramp_grown`, and a restarted controller keeps it.
+While a stale CI runner list holds admission, the allowance does not grow past the held count,
+so the list's return does not release growth that accrued behind it.
+`worker_ramp_workers` (a whole number, 0 for the earlier pace of a sixth of the maximum every 30
+seconds) and `worker_ramp_seconds` (more than 0, at most 86400) in `host.json` override it. On 21 Dec 2026 chungus5 went from
+6 to 35 allowed in 3.5 minutes and its workers' memory rose by 24 GiB over the next 20 minutes
+before pressure cut it to 0, and tauchonki started 62 rounds in 11 minutes; those cohorts swapped
+and prepared their caches together, and their roadmap rounds took 80 to 100 minutes against
+about 50. At 4 every 3 minutes chungus5 takes about 18 minutes to go from 6 to 34 and tauchonki
+about 36 from 10 to 60. Pauses that are not about memory (disable, drain, lease, schedule, disk)
+still restore the allowance at once when they end.
 
 Ad hoc scheduling, capacity experiments and their reports belong to external
 operator scripts. The dated script under `experiments/` records the October 2026

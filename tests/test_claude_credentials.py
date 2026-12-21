@@ -162,35 +162,60 @@ class ClaudeCredentials(unittest.TestCase):
 
     def test_a_retired_slot_keeps_its_pin_under_the_per_user_data_root(self):
         # Workers that ran before Fleet's root existed: with no explicit root in the definitions, Worker keeps
-        # ~/.local/share/tauceti while that holds state and Fleet's root holds none.
+        # ~/.local/share/tauceti while that holds state and Fleet's root holds none, at the passwd home.
         home = self.root / "login"
-        with patch.dict(os.environ, HOME=str(home)):
+        with patch.dict(os.environ, HOME=str(self.root / "elsewhere")), patch.object(capabilities, "login_home", return_value=home):
             os.environ.pop("XDG_DATA_HOME", None)
             (home / ".local/share/tauceti/state").mkdir(parents=True)
             self.retired_slot_keeps_its_pin(home / ".local/share/tauceti")
         self.assertFalse((store.data_dir() / "worker-data/root/state").exists())
 
+    def test_a_retired_slot_keeps_its_pin_under_the_workers_own_xdg_data_home(self):
+        # The manager lays the definitions' env over its own environment, so an XDG_DATA_HOME set only in
+        # worker_env places the per-user root, whatever the controller's says.
+        worker = self.root / "worker-xdg"
+        (worker / "tauceti/state").mkdir(parents=True)
+        with patch.dict(os.environ, XDG_DATA_HOME=str(self.root / "controller-xdg")), \
+                patch.object(capabilities, "login_home", return_value=self.root / "login"):
+            self.retired_slot_keeps_its_pin(worker / "tauceti", XDG_DATA_HOME=str(worker))
+
+    def test_a_retired_slot_keeps_its_pin_when_worker_env_empties_xdg_data_home(self):
+        # An empty XDG_DATA_HOME in worker_env replaces the one the workers would inherit, and Worker then
+        # takes the per-user root at the passwd home.
+        login, inherited = self.root / "login", self.root / "controller-xdg"
+        for root in (login / ".local/share/tauceti", inherited / "tauceti"):
+            (root / "state").mkdir(parents=True)
+        with patch.dict(os.environ, XDG_DATA_HOME=str(inherited)), patch.object(capabilities, "login_home", return_value=login):
+            self.retired_slot_keeps_its_pin(login / ".local/share/tauceti", XDG_DATA_HOME="")
+
     def test_the_worker_data_root_is_the_one_worker_selects(self):
         fleet, user, explicit = store.data_dir() / "worker-data/root", self.root / "xdg/tauceti", self.root / "explicit"
-        with patch.dict(os.environ, XDG_DATA_HOME=str(self.root / "xdg")):
-            self.assertEqual(host.worker_data_root({}), fleet)
+        login, worker = self.root / "login", self.root / "worker-xdg"
+        with patch.dict(os.environ, XDG_DATA_HOME=str(self.root / "xdg")), patch.object(capabilities, "login_home", return_value=login):
+            self.assertEqual(capabilities.worker_data_root({}), fleet)
             (user / "state").mkdir(parents=True)
-            self.assertEqual(host.worker_data_root({}), user)
-            self.assertEqual(host.worker_data_root(dict(TAUCETI_LEGACY_DATA_ROOT=str(explicit))), explicit)
+            self.assertEqual(capabilities.worker_data_root({}), user)
+            self.assertEqual(capabilities.worker_data_root(dict(TAUCETI_LEGACY_DATA_ROOT=str(explicit))), explicit)
+            # The definitions' XDG_DATA_HOME replaces the inherited one; an empty one selects the passwd home.
+            (worker / "tauceti/state").mkdir(parents=True)
+            self.assertEqual(capabilities.worker_data_root(dict(XDG_DATA_HOME=str(worker))), worker / "tauceti")
+            self.assertEqual(capabilities.worker_data_root(dict(XDG_DATA_HOME="")), fleet)
+            (login / ".local/share/tauceti/state").mkdir(parents=True)
+            self.assertEqual(capabilities.worker_data_root(dict(XDG_DATA_HOME="")), login / ".local/share/tauceti")
             # Once Fleet's root holds state, Worker selects it.
             (fleet / "state").mkdir(parents=True)
-            self.assertEqual(host.worker_data_root({}), fleet)
+            self.assertEqual(capabilities.worker_data_root({}), fleet)
+            self.assertEqual(capabilities.worker_data_root(dict(XDG_DATA_HOME=str(worker))), fleet)
             (fleet / "state").rmdir()
-        # Worker ignores a relative XDG_DATA_HOME.
-        with patch.dict(os.environ, XDG_DATA_HOME="xdg", HOME=str(self.root)):
-            self.assertEqual(host.worker_data_root({}), fleet)
-            (self.root / ".local/share/tauceti/state").mkdir(parents=True)
-            self.assertEqual(host.worker_data_root({}), self.root / ".local/share/tauceti")
+            # Worker ignores a relative XDG_DATA_HOME, and finds the default at the passwd home, not $HOME.
+            with patch.dict(os.environ, XDG_DATA_HOME="xdg", HOME=str(self.root)):
+                self.assertEqual(capabilities.worker_data_root({}), login / ".local/share/tauceti")
 
-    def retired_slot_keeps_its_pin(self, root):
+    def retired_slot_keeps_its_pin(self, root, **worker_env):
         """Two slots run with the token, keeping their isolated homes under the worker data root `root`, the
-        pool shrinks to one and the manager removes slot 2's status file; slot 2 stays pinned until its own reset."""
-        store.update_host(max_workers=2)
+        pool shrinks to one and the manager removes slot 2's status file; slot 2 stays pinned until its own reset.
+        `worker_env` is the host's, which every definition's env table carries."""
+        store.update_host(max_workers=2, **(dict(worker_env=worker_env) if worker_env else {}))
         self.add()
         first, second = (w["id"] for w in self.workers()[1])
         statuses = store.state_dir() / "workers"

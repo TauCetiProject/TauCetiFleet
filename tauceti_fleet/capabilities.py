@@ -126,10 +126,16 @@ def worker_memory():
     return memory
 
 
-def memory_pressure(memory, caps, *, recovering=False, reserve=None):
+def memory_pressure(memory, caps, *, recovering=False, reserve=None, headroom_margin=True):
+    """Why new worker rounds should wait for memory, as reasons.
+
+    `headroom_margin=False` leaves the resume margin off the host headroom test, for a caller
+    that paces its own recovery (the controller's proportional allowance, host.Scaler); the
+    working-set test keeps its 85% resume level either way.
+    """
     reasons = []
     floor = reserve if reserve is not None else max(4 * GIB, int(caps["memory_total"] * 0.1))
-    if recovering:
+    if recovering and headroom_margin:
         # Resuming admits every worker at once, and their surveys alone use
         # gigabytes. Without a margin, availability hovering at the floor
         # flaps admission: rounds start, survey, then stop before inference
@@ -141,7 +147,32 @@ def memory_pressure(memory, caps, *, recovering=False, reserve=None):
         reasons.append("worker working set near hard memory limit")
     # Reclaim PSI includes throttling against MemoryHigh and is not evidence of
     # host exhaustion. Let the kernel reclaim cache without pausing API work.
+    # The controller's allowance reads the host's own "full" PSI (host_memory_psi) instead.
     return reasons
+
+
+def host_memory_psi(path=None):
+    """The host's memory pressure: the "full" line's avg10, avg60 and avg300 (percent of wall time
+    every non-idle task stalled on memory), or None when it cannot be read or parsed.
+
+    TAUCETI_FLEET_MEMORY_PSI names another file to read (the test suite points it at none).
+    """
+    path = path or os.environ.get("TAUCETI_FLEET_MEMORY_PSI") or "/proc/pressure/memory"
+    try:
+        for line in Path(path).read_text().splitlines():
+            name, *fields = line.split()
+            if name == "full":
+                pairs = [field.split("=", 1) for field in fields]
+                values = dict(pairs)
+                if len(values) != len(pairs):
+                    return None
+                psi = {key: float(values[key]) for key in ("avg10", "avg60", "avg300")}
+                if all(0 <= value <= 100 for value in psi.values()):
+                    return psi
+                return None
+    except (OSError, ValueError, KeyError):
+        return None
+    return None
 
 
 def resources():

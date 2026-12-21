@@ -13,6 +13,8 @@ Importing this module, before any test runs:
 - drops every inherited TAUCETI_* variable except the TAUCETI_TEST_* test controls, then points TAUCETI_FLEET_CONFIG, _STATE and _DATA
   inside that home, so a developer's own settings cannot leak in;
 - puts a `systemctl` first on PATH that records its arguments and succeeds without output.
+- points TAUCETI_FLEET_MEMORY_PSI at a missing file, so the host's memory pressure (PSI) never
+  moves a controller pass's worker allowance;
 - reports at least 1 TiB free from `shutil.disk_usage`, so a controller pass under test never pauses
   its workers for the free space of the machine running the tests.
 
@@ -64,6 +66,9 @@ os.environ.update(
     TAUCETI_FLEET_CONFIG=str(HOME / ".config/tauceti-fleet"),
     TAUCETI_FLEET_STATE=str(HOME / ".local/state/tauceti-fleet"),
     TAUCETI_FLEET_DATA=str(HOME / ".local/share/tauceti-fleet"),
+    # A file that does not exist: no host memory pressure reading, so the machine running the tests
+    # cannot move a controller pass's worker allowance. Tests that want one supply it.
+    TAUCETI_FLEET_MEMORY_PSI=str(ROOT / "no-memory-psi"),
 )
 HOME.mkdir(parents=True, exist_ok=True)
 BIN.mkdir(exist_ok=True)
