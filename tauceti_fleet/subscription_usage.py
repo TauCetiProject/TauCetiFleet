@@ -9,6 +9,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from . import slot_groups
 from .store import data_dir, state_dir, worker_data_home
 
 SESSION, WEEK = 5 * 3600.0, 7 * 86400.0
@@ -19,12 +20,17 @@ KEYCHAIN = sys.platform == "darwin"
 
 
 def providers(config):
-    """Providers whose usage windows the profile's workers follow; none under API billing."""
-    agent = config.get("agent") or "claude"
+    """Providers whose usage windows the host's workers follow; none under API billing.
+
+    Each slot group's workers run the agent their definitions are written with
+    (slot_groups.agents), and an auto worker reads both providers' usage. Claude's
+    billing is the account's, the same for every group.
+    """
+    agents = set(slot_groups.agents(config))
     names = []
-    if agent != "codex" and config.get("claude_billing") == "subscription":
+    if agents - {"codex"} and config.get("claude_billing") == "subscription":
         names.append("claude")
-    if agent != "claude":
+    if agents - {"claude"}:
         names.append("codex")
     return names
 
@@ -307,7 +313,7 @@ def is_current(provider, entry, now):
 
 
 def readings(config, now=None):
-    """The cached readings per provider the profile uses, as plain data.
+    """The cached readings per provider the host's workers use (providers), as plain data.
 
     {provider: None before any reading, or {credential, other_credentials, fetched_at,
     windows: {session | weekly: {seconds, used, left, resets_at}}}}, and for Codex

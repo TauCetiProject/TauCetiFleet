@@ -1059,15 +1059,17 @@ rate pools spending over summed worker time; the elapsed-hour rate pools spendin
 over the longest covered wall-clock duration. These values come from the same
 prepared worker summary, with no extra collector or GitHub requests.
 
-For a profile with subscription billing or a Codex agent, `status` prints one
-usage line per provider above these tables, and `status --json` carries the
-same figures per host under `subscription_usage`:
+For a host whose workers run Codex, or Claude under subscription billing,
+`status` prints one usage line per provider above these tables, and
+`status --json` carries the same figures per host under `subscription_usage`:
 
 ```
 Claude usage: 5h 62% left, resets in 2h00m; 7d 41% left, resets in 3d08h (read 10m ago)
 ```
 
-These are the responses the workers' pacer last cached on the host. Fleet sends
+The agents counted are those the worker definitions are written with: the
+profile's, or each [slot group](#slot-groups)'s, and an `auto` worker uses both
+providers. The figures are the responses the workers' pacer last cached on the host. Fleet sends
 no usage request, so a line ages while no worker is checking its quota, and a
 window that has reset since the reading shows no figure. When Codex reported its
 limit reached, the line says so before the percentages, and the JSON reading has
@@ -1282,7 +1284,8 @@ an agent, and optionally the phases it is limited to:
 `agent` uses the profile's. Fleet writes each group as the `agent` and `only`
 keys of its workers' definitions and holds every group to the profile's other
 keys: API billing admits only `claude` groups, and an `auto` group excludes
-`author_model` and `author_effort`. `doctor` checks the agent CLI of every group.
+`author_model` and `author_effort`. `doctor` checks the agent CLI of every group,
+and `status` shows the subscription usage of every group's agent.
 
 The same list can be read and replaced on a running host, without a drain:
 

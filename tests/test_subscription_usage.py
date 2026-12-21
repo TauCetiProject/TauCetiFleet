@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
-from tauceti_fleet import cli, host, remote, store, subscription_usage
+from tauceti_fleet import cli, host, remote, slot_groups, store, subscription_usage
 
 NOW = 1_800_000_000.0
 SUBSCRIPTION = dict(claude_billing="subscription", agent="auto")
@@ -65,6 +65,70 @@ class SubscriptionUsage(unittest.TestCase):
         self.cache(self.login / "quota-claude-0123456789abcdef.json", flat(None, None), 60)
         self.assertEqual(subscription_usage.readings(store.host_config(), NOW), {})
         self.assertNotIn("subscription_usage", host.rpc(dict(action="status")))
+
+    def test_without_slot_groups_the_profile_agent_alone_selects_the_providers(self):
+        def profile_agent(config):
+            agent = config.get("agent") or "claude"
+            return [name for name, follows in (
+                ("claude", agent != "codex" and config.get("claude_billing") == "subscription"),
+                ("codex", agent != "claude"),
+            ) if follows]
+
+        for agent in (None, "claude", "codex", "auto"):
+            for billing in (None, "api", "subscription"):
+                for slots in ({}, dict(slots=None), dict(slots=[])):
+                    config = dict(dict(agent=agent, claude_billing=billing), **slots)
+                    self.assertEqual(subscription_usage.providers(config), profile_agent(config), config)
+
+    def test_slot_groups_select_the_providers_of_the_agents_their_workers_run(self):
+        claude, codex = dict(count=1, agent="claude"), dict(count=1, agent="codex")
+        for profile, groups, expected in (
+            (dict(agent="claude"), [claude, codex], ["claude", "codex"]),
+            (dict(agent="codex"), [claude, codex], ["claude", "codex"]),
+            # A group without an agent runs the profile's, and the profile's default is claude.
+            (dict(agent="codex"), [dict(count=1), claude], ["claude", "codex"]),
+            (dict(agent="claude"), [dict(count=2)], ["claude"]),
+            ({}, [dict(count=1), codex], ["claude", "codex"]),
+            # An auto worker reads both providers' usage each round.
+            (dict(agent="claude"), [dict(count=1, agent="auto")], ["claude", "codex"]),
+            # No group runs the profile's agent, so its usage is not followed.
+            (dict(agent="claude"), [dict(count=2, agent="codex")], ["codex"]),
+            (dict(agent="codex"), [claude], ["claude"]),
+        ):
+            config = dict(profile, claude_billing="subscription", slots=slot_groups.validate(groups))
+            host.loadable_workers(config)
+            self.assertEqual(subscription_usage.providers(config), expected, config)
+            # The same agents the definitions are written with.
+            written = {fields["agent"] for fields, _ in slot_groups.layout(config, [], host.worker_fields)}
+            self.assertEqual(written, set(slot_groups.agents(config)), config)
+        # Claude's billing is the account's: API billing admits only Claude groups, which then read no usage.
+        api = dict(agent="claude", claude_billing="api")
+        self.assertEqual(subscription_usage.providers(dict(api, slots=[dict(count=2), claude])), [])
+        with self.assertRaisesRegex(store.FleetError, "claude_billing api"):
+            host.loadable_workers(dict(api, slots=[claude, codex]))
+
+    def test_each_slot_groups_usage_reaches_status_beside_the_profile_agents(self):
+        hour = 3600
+        root = store.worker_data_home() / "root"
+        self.cache(self.login / "quota-claude-0123456789abcdef.json", flat(dict(utilization=30, resets_at=iso(NOW + hour)), None), 60)
+        self.codex(root / "state/fleet-2/cache/quota-codex.json", 30, (25, 5 * hour, hour))
+        mixed = [dict(count=1, agent="claude"), dict(count=1, agent="codex")]
+        output = io.StringIO()
+        for agent in ("claude", "codex"):
+            store.update_host(validate=host.loadable_workers, agent=agent, claude_billing="subscription", slots=mixed)
+            with patch.object(subscription_usage.time, "time", return_value=NOW):
+                usage = host.rpc(dict(action="status"))["subscription_usage"]
+                self.assertEqual({provider: reading["windows"]["session"]["left"] for provider, reading in usage.items()},
+                                 dict(claude=70.0, codex=75.0), agent)
+                with contextlib.redirect_stdout(output):
+                    subscription_usage.display(usage)
+        self.assertEqual(output.getvalue().splitlines(), [
+            "Claude usage: 5h 70% left, resets in 1h00m; 7d 100% left, no window open (read 1m ago)",
+            "Codex usage: 5h 75% left, resets in 59m (read 0m ago)",
+        ] * 2)
+        # With the groups cleared, the profile's agent alone is followed again.
+        store.update_host(slots=None)
+        self.assertEqual(list(subscription_usage.readings(store.host_config(), NOW)), ["codex"])
 
     def test_newest_reading_per_provider_reaches_status_from_the_worker_caches(self):
         hour = 3600
