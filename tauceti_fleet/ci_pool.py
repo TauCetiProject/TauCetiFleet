@@ -172,11 +172,51 @@ def priority_waiting(observation):
     return sum(PRIORITY_CLASS in {label.lower() for label in queued} for queued in observation["queued"])
 
 
-def priority_wanted(values, observation):
+def priority_max(config):
+    """The most priority-only guests this host holds at once (capacity.PRIORITY_MAX), never more
+    than its priority-capable PR slots. Unset, or invalid in host.json, means half those slots
+    rounded down, and at least one when there are any."""
+    slots = priority_slot_count(config)
+    try:
+        capacity.validate_priority_max(config)
+        value = config.get(capacity.PRIORITY_MAX)
+    except FleetError:
+        value = None
+    return min(slots, max(1, slots // 2) if value is None else value) if slots else 0
+
+
+def priority_slot_count(config):
+    """How many slots priority_slot accepts, without checking the slot map once per slot.
+    0 when the slot map is invalid."""
+    try:
+        if capacity.kinds(config) != ["pr"]:
+            return 0
+        protected = capacity.protected_slots(config)
+        reserved, _ = capacity.reservation(config)
+        return sum(1 for index in range(reserved, capacity.jobs(config)) if index not in protected)
+    except FleetError:
+        return 0
+
+
+def priority_records(config, values, intents):
+    """Each slot's guest record, or for a slot with no guest yet a pending broker registration
+    that asked for a priority-only runner: vm.start replays such a registration with the same
+    choice whatever the controller now asks, so it holds a priority-only place already."""
+    return [value or ({"ci_priority_only": True, "instance": intent.get("instance")}
+                      if config.get("ci_broker_url") and intent.get("priority_only") else {})
+            for value, intent in zip(values, intents, strict=True)]
+
+
+def priority_wanted(config, values, observation):
     """Priority-only registrations to add: waiting priority builds that this host's unassigned
-    priority-only guests (booting or idle) do not already cover. Unknown means none."""
-    spare = sum(1 for value in values if value and value.get("ci_priority_only") and not value.get("busy"))
-    return max(0, priority_waiting(observation) - spare)
+    priority-only guests (booting or idle) do not already cover, within what priority_max leaves
+    after every priority-only guest it holds, busy or idle. Unknown means none."""
+    waiting = priority_waiting(observation)
+    if not waiting:
+        return 0
+    held = [value for value in values if value and value.get("ci_priority_only")]
+    spare = sum(1 for value in held if not value.get("busy"))
+    return max(0, min(waiting - spare, priority_max(config) - len(held)))
 
 
 def priority_slot(config, index):

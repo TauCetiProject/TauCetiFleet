@@ -206,6 +206,19 @@ slot registers an ordinary guest next. A lost reply is replayed with the same ch
 choice cannot reuse the slot's registration. Staging, mixed PR and staging, reserved and special
 slots never register priority-only runners, so staging capacity is unchanged.
 
+The share of a host's PR slots that may be priority-only is bounded, so the rest register
+runners that take any PR build, oldest first. Every priority-only guest the host holds, busy or
+idle, counts against the bound, as does a pending priority-only registration (it is replayed
+with the same choice); once the bound is reached, freed slots register ordinary runners however
+many priority builds wait. The bound is `ci_priority_max` in `host.json`. Unset, it is half the
+host's PR-only general slots, rounded down, and at least one when there are any: 7 of 15 on
+chungus5. Set it with `tauceti-fleet priority-max HOST --slots N` (`0` registers no new
+priority-only runners; any value from the slot count up to 4096 allows every slot), restore the
+default with `--default`, and show it with no flag. The change applies live on the controller's
+next pass, with no drain, admission change or guest restart. Lowering it retires nothing:
+priority-only guests above the new bound finish their builds, or retire unassigned as above,
+and their slots then register ordinary runners.
+
 ## Special runner classes
 
 Operator hosts can be authorized for `queue-control` and `pr-status` as well as

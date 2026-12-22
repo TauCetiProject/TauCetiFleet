@@ -198,6 +198,20 @@ def nightly_yield(config):
     return config.get(NIGHTLY_YIELD) is True
 
 
+# Per host: the most priority-only PR runners (ci_pool.PRIORITY_CLASS) the host holds at once,
+# busy or idle. Unset means half its priority-capable PR slots, rounded down, and at least one
+# when it has any; 0 registers none. Without a bound, a steady supply of priority builds turned
+# 13 of chungus5's 15 PR slots priority-only and ordinary PR builds waited over 6 hours
+# (decision 549, 22 Dec 2026).
+PRIORITY_MAX = "ci_priority_max"
+
+
+def validate_priority_max(config):
+    value = config.get(PRIORITY_MAX)
+    if value is not None and (type(value) is not int or not 0 <= value <= MAX_JOBS):
+        raise FleetError(f"{PRIORITY_MAX} must be unset or an integer between 0 and {MAX_JOBS}")
+
+
 def nightly_slots(config):
     """Protected nightly slot numbers; none when the protected slot map is invalid."""
     try:

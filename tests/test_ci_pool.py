@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
-from tauceti_fleet import ci_pool, github, host, store, vm
+from tauceti_fleet import capacity, ci_pool, github, host, store, vm
 
 
 class Pool(unittest.TestCase):
@@ -141,9 +141,74 @@ class PriorityRegistration(unittest.TestCase):
         self.assertEqual(ci_pool.priority_waiting(observation), 3)
         self.assertEqual(ci_pool.priority_waiting(None), 0)
         values = [dict(ci_priority_only=True), dict(ci_priority_only=True, busy=True), dict(), {}]
-        self.assertEqual(ci_pool.priority_wanted(values, observation), 2)
-        self.assertEqual(ci_pool.priority_wanted(values, dict(queued=[self.ordinary])), 0)
-        self.assertEqual(ci_pool.priority_wanted([], None), 0)
+        pr = dict(self.config, ci_kinds=["pr"], ci_staging_slots=0, **{capacity.PRIORITY_MAX: 8})
+        self.assertEqual(ci_pool.priority_wanted(pr, values, observation), 2)
+        self.assertEqual(ci_pool.priority_wanted(pr, values, dict(queued=[self.ordinary])), 0)
+        self.assertEqual(ci_pool.priority_wanted(pr, [], None), 0)
+        # A host without priority-capable slots never asks, whatever waits.
+        self.assertEqual(ci_pool.priority_wanted(self.config, [], observation), 0)
+
+    def test_default_bound_is_half_the_priority_capable_pr_slots(self):
+        def bound(jobs, **settings):
+            return ci_pool.priority_max(dict(ci_enabled=True, ci_max_jobs=jobs, ci_kinds=["pr"], **settings))
+
+        # chungus5: 15 PR slots, so 7 priority-only runners at most and 8 for ordinary builds.
+        self.assertEqual(bound(15), 7)
+        self.assertEqual([bound(n) for n in (1, 2, 3, 4)], [1, 1, 1, 2])
+        # Protected slots are not priority-capable and do not count.
+        protected = {str(i): dict(kind="infra", runner_group_id=6) for i in range(10, 15)}
+        self.assertEqual(bound(15, ci_protected_slots=protected), 5)
+        # Mixed PR and staging, staging-only, and reserved slots never register priority-only runners.
+        self.assertEqual(ci_pool.priority_max(self.config), 0)
+        self.assertEqual(ci_pool.priority_max(dict(self.config, ci_kinds=["staging"])), 0)
+
+    def test_slot_count_matches_priority_slot(self):
+        protected = {str(i): dict(kind="infra", runner_group_id=6) for i in range(10, 15)}
+        for config in (dict(ci_max_jobs=15, ci_kinds=["pr"]), dict(ci_max_jobs=15, ci_kinds=["pr"], ci_protected_slots=protected),
+                       self.config, dict(self.config, ci_kinds=["staging"]), dict(self.config, ci_kinds=["pr"], ci_staging_slots=0)):
+            self.assertEqual(ci_pool.priority_slot_count(config),
+                             sum(ci_pool.priority_slot(config, i) for i in range(config["ci_max_jobs"])))
+        self.assertEqual(ci_pool.priority_slot_count(dict(ci_max_jobs=2, ci_kinds=["pr"], ci_protected_slots=[])), 0)
+
+    def test_pending_priority_registrations_hold_a_place(self):
+        config = dict(ci_max_jobs=4, ci_kinds=["pr"], ci_broker_url="https://broker.example")
+        guest = dict(instance="a" * 16, ci_priority_only=True, busy=True)
+        intents = [dict(instance="a" * 16, priority_only=True), dict(instance="b" * 16, priority_only=True),
+                   dict(instance="c" * 16), {}]
+        records = ci_pool.priority_records(config, [guest, {}, {}, {}], intents)
+        self.assertEqual(records, [guest, dict(ci_priority_only=True, instance="b" * 16), {}, {}])
+        # The bound is 2: the busy guest and the pending registration fill it.
+        self.assertEqual(ci_pool.priority_wanted(config, records, dict(queued=[self.priority] * 5)), 0)
+        # Without a broker vm.start ignores registration files.
+        self.assertEqual(ci_pool.priority_records(dict(config, ci_broker_url=None), [{}], intents[1:2]), [{}])
+
+    def test_setting_bounds_within_the_pr_slots_and_falls_back_when_invalid(self):
+        def bound(value):
+            return ci_pool.priority_max(dict(ci_enabled=True, ci_max_jobs=15, ci_kinds=["pr"],
+                                             **{capacity.PRIORITY_MAX: value}))
+
+        self.assertEqual([bound(v) for v in (0, 3, 15, 40)], [0, 3, 15, 15])
+        self.assertEqual(bound(None), 7)
+        for invalid in (-1, "3", 2.0, True):
+            self.assertEqual(bound(invalid), 7)
+            with self.assertRaises(store.FleetError):
+                capacity.validate_priority_max({capacity.PRIORITY_MAX: invalid})
+        capacity.validate_priority_max({})
+        capacity.validate_priority_max({capacity.PRIORITY_MAX: None})
+        capacity.validate_priority_max({capacity.PRIORITY_MAX: 0})
+
+    def test_every_priority_only_guest_counts_against_the_bound(self):
+        chungus = dict(ci_enabled=True, ci_max_jobs=15, ci_kinds=["pr"])
+        waiting = dict(queued=[self.priority] * 20)
+        busy, idle = dict(ci_priority_only=True, busy=True), dict(ci_priority_only=True)
+        self.assertEqual(ci_pool.priority_wanted(chungus, [], waiting), 7)
+        self.assertEqual(ci_pool.priority_wanted(chungus, [busy] * 7 + [{}] * 8, waiting), 0)
+        self.assertEqual(ci_pool.priority_wanted(chungus, [busy] * 5 + [idle] + [{}] * 9, waiting), 1)
+        # Over the bound (for example just after it was lowered) asks for none, and retires none.
+        self.assertEqual(ci_pool.priority_wanted(chungus, [busy] * 13 + [{}] * 2, waiting), 0)
+        # Idle priority-only guests still cover waiting builds first.
+        self.assertEqual(ci_pool.priority_wanted(chungus, [idle] * 2, dict(queued=[self.priority] * 2)), 0)
+        self.assertEqual(ci_pool.priority_wanted(dict(chungus, **{capacity.PRIORITY_MAX: 0}), [], waiting), 0)
 
     def test_only_general_pr_only_slots_register_priority_only_runners(self):
         pr = dict(self.config, ci_kinds=["pr"], ci_staging_slots=0)
@@ -223,3 +288,48 @@ class PriorityRegistration(unittest.TestCase):
         self.assertNotIn("tauceti-fleet-pr", github.runner_labels(dict(config, ci_priority_only=True), name))
         self.assertNotIn("tauceti-fleet-pr-priority", github.runner_labels(dict(config, ci_kinds=["staging"]), name))
 
+
+
+class PriorityMaxSetting(unittest.TestCase):
+    """`tauceti-fleet priority-max` changes host.json live and touches no guest or admission."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        environment = patch.dict(os.environ, {"TAUCETI_FLEET_" + key.upper(): str(self.root / key)
+                                             for key in ("config", "state", "data")})
+        environment.start()
+        self.addCleanup(environment.stop)
+        store.update_host(ci_enabled=True, workers_enabled=True, max_workers=20, ci_max_jobs=15, ci_kinds=["pr"])
+
+    def test_set_show_and_restore_the_default_live(self):
+        guest = dict(slot=3, instance="a" * 16, runner_id=7, busy=True, ci_kinds=["pr"], ci_priority_only=True)
+        store.atomic(vm.slot_file({"ci_slot": 3}, "vm.json"), guest)
+        store.atomic(vm.slot_file({"ci_slot": 4}, "ci-registration.json"),
+                     dict(instance="b" * 16, ci_kinds=["pr"], priority_only=True))
+        store.update_host(ci_broker_url="https://broker.example")
+        with patch.object(host, "run") as run, patch.object(vm, "retire") as retire, \
+                patch.object(vm, "retire_idle") as retire_idle:
+            shown = host.rpc(dict(action="priority-max"))
+            lowered = host.rpc(dict(action="priority-max", maximum=0))
+            restored = host.rpc(dict(action="priority-max", default=True))
+        run.assert_not_called()
+        retire.assert_not_called()
+        retire_idle.assert_not_called()
+        self.assertEqual(shown, dict(ci_priority_max_setting=None, ci_priority_max=7, priority_slots=15,
+                                     priority_only_guests=2))
+        self.assertEqual((lowered["ci_priority_max_setting"], lowered["ci_priority_max"]), (0, 0))
+        self.assertEqual((restored["ci_priority_max_setting"], restored["ci_priority_max"]), (None, 7))
+        self.assertEqual(store.read(vm.slot_file({"ci_slot": 3}, "vm.json")), guest)
+        config = store.host_config()
+        self.assertTrue(config["ci_enabled"] and config["workers_enabled"])
+        host.rpc(dict(action="priority-max", maximum=4))
+        self.assertEqual(host.status_report(store.host_config())["ci_priority_max"], 4)
+
+    def test_invalid_values_are_refused_and_leave_the_setting(self):
+        host.rpc(dict(action="priority-max", maximum=3))
+        for payload in (dict(maximum=-1), dict(maximum="2"), dict(maximum=2, default=True)):
+            with self.assertRaises(store.FleetError):
+                host.rpc(dict(action="priority-max", **payload))
+        self.assertEqual(store.host_config()[capacity.PRIORITY_MAX], 3)
