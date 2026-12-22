@@ -88,6 +88,14 @@ def parser():
     switch.add_argument("--on", dest="setting", action="store_const", const="on")
     switch.add_argument("--off", dest="setting", action="store_const", const="off")
     yielding.add_argument("--json", action="store_true")
+    priority = sub.add_parser("priority-max",
+                              help="show or set the most priority-only PR runners the host holds at once")
+    priority.add_argument("host")
+    bound = priority.add_mutually_exclusive_group()
+    bound.add_argument("--slots", dest="maximum", type=int, help="the bound (0: no priority-only runners)")
+    bound.add_argument("--default", action="store_true",
+                       help="clear the setting: half the host's PR slots, at least one")
+    priority.add_argument("--json", action="store_true")
     reserve = sub.add_parser("reserve-staging", help="reserve CI slots for staging as current guests finish")
     reserve.add_argument("host")
     reserve.add_argument("--slots", dest="maximum", type=int, required=True)
@@ -515,6 +523,11 @@ def main(argv=None, *, _status_results=None, _standalone=False):
                 payload.update(setting=args.setting, slots=args.slots)
             if args.command == "nightly-yield":
                 payload.update(setting=args.setting)
+            if args.command == "priority-max":
+                if args.maximum is not None:
+                    payload.update(maximum=args.maximum)
+                if args.default:
+                    payload.update(default=True)
             if args.command == "infra-slots":
                 payload.update(count=args.count)
                 if args.pr_slots is not None:
@@ -710,6 +723,8 @@ def main(argv=None, *, _status_results=None, _standalone=False):
                     if value.get("ci_pr_yields_to_nightly"):
                         print("Shared CI slots yield to the nightly: " + ("nightly running, no new guests start"
                               if status.get("ci_pr_yielding_to_nightly") else "nightly not running"))
+                    if value.get("ci_priority_max_setting") is not None:
+                        print(f"Priority-only PR runners: at most {value.get('ci_priority_max')}")
                     if value.get("ci_staging_reservation_error"):
                         print("Staging reservation invalid: " + value["ci_staging_reservation_error"])
                     memory = status.get("worker_memory")

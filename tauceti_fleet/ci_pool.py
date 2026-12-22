@@ -172,11 +172,32 @@ def priority_waiting(observation):
     return sum(PRIORITY_CLASS in {label.lower() for label in queued} for queued in observation["queued"])
 
 
-def priority_wanted(values, observation):
+def priority_max(config):
+    """The most priority-only guests this host holds at once (capacity.PRIORITY_MAX), never more
+    than its priority-capable PR slots. Unset, or invalid in host.json, means half those slots
+    rounded down, and at least one when there are any."""
+    try:
+        slots = sum(priority_slot(config, index) for index in range(capacity.jobs(config)))
+    except FleetError:
+        return 0
+    try:
+        capacity.validate_priority_max(config)
+        value = config.get(capacity.PRIORITY_MAX)
+    except FleetError:
+        value = None
+    return min(slots, max(1, slots // 2) if value is None else value) if slots else 0
+
+
+def priority_wanted(config, values, observation):
     """Priority-only registrations to add: waiting priority builds that this host's unassigned
-    priority-only guests (booting or idle) do not already cover. Unknown means none."""
-    spare = sum(1 for value in values if value and value.get("ci_priority_only") and not value.get("busy"))
-    return max(0, priority_waiting(observation) - spare)
+    priority-only guests (booting or idle) do not already cover, within what priority_max leaves
+    after every priority-only guest it holds, busy or idle. Unknown means none."""
+    waiting = priority_waiting(observation)
+    if not waiting:
+        return 0
+    held = [value for value in values if value and value.get("ci_priority_only")]
+    spare = sum(1 for value in held if not value.get("busy"))
+    return max(0, min(waiting - spare, priority_max(config) - len(held)))
 
 
 def priority_slot(config, index):

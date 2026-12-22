@@ -1338,6 +1338,28 @@ def set_nightly_yield(setting):
                 nightly_busy=nightly_busy(config))
 
 
+def set_priority_max(maximum=None, default=False):
+    """Show, or change live, the most priority-only PR runners this host holds at once.
+
+    `maximum` is an integer (0 registers none); `default` clears the setting, which leaves
+    half the host's priority-capable PR slots. The controller reads it on its next pass. No guest
+    is retired: above a lowered bound, priority-only guests finish their builds, or retire
+    unassigned as before, and their slots register ordinary runners.
+    """
+    if default and maximum is not None:
+        raise FleetError("Give a bound or --default, not both")
+    if default or maximum is not None:
+        update_host(validate=capacity.validate_priority_max, **{capacity.PRIORITY_MAX: maximum})
+        event("ci_priority_max_setting", value=maximum)
+    config = host_config()
+    existing = [read(vm.slot_file({"ci_slot": index}, "vm.json"), {})
+                for index in sorted(set(range(capacity.jobs(config))) | set(vm.slots_in_use()))]
+    return dict(ci_priority_max_setting=config.get(capacity.PRIORITY_MAX),
+                ci_priority_max=ci_pool.priority_max(config),
+                priority_slots=sum(ci_pool.priority_slot(config, i) for i in range(capacity.jobs(config))),
+                priority_only_guests=sum(1 for value in existing if value.get("ci_priority_only")))
+
+
 def reserve_staging(maximum, memory_gib=None):
     """Change future guest classes without stopping guests or either admission role.
 
@@ -3025,7 +3047,7 @@ def daemon():
                 recovery_records = ci_pool.recoveries(existing, reservations) if config.get("ci_idle_pool") else []
                 recovery_slots = ci_pool.recovery_slots(config, existing, inventory, reservations, recovery_records)
                 admitted = ci_pool.plan(config, existing, inventory, reservations, recovery_slots, bool(recovery_records))
-                priority_wanted = ci_pool.priority_wanted(existing, priority_reservations)
+                priority_wanted = ci_pool.priority_wanted(config, existing, priority_reservations)
                 live_instances = {value.get("instance") for value in existing if value}
                 circuit = read(state_dir() / "ci-backoff.json", {})
                 cooling = circuit.get("until", 0) > time.time()
@@ -3257,6 +3279,8 @@ def status_report(config):
         ci_staging_memory_gib=config.get("ci_staging_memory_gib"),
         ci_staging_reservation_error=capacity.reservation(config)[1],
         ci_pr_yields_to_nightly=capacity.nightly_yield(config),
+        ci_priority_max_setting=config.get(capacity.PRIORITY_MAX),
+        ci_priority_max=ci_pool.priority_max(config),
         ci_enrolled=bool(config.get("ci_broker_url")),
         workers_enabled=config["workers_enabled"],
         max_workers=config["max_workers"],
@@ -3361,6 +3385,8 @@ def rpc(payload):
         return dict(ci_tree.status(), enabled=ci_tree.enabled(config), slots=ci_tree.slots(config))
     if action == "nightly-yield":
         return set_nightly_yield(payload.get("setting"))
+    if action == "priority-max":
+        return set_priority_max(payload.get("maximum"), default=payload.get("default") is True)
     if action == "configure":
         return configure(payload)
     if action == "enroll":
