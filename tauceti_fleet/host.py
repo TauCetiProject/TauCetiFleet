@@ -1338,6 +1338,15 @@ def set_nightly_yield(setting):
                 nightly_busy=nightly_busy(config))
 
 
+def registration_intent(index):
+    """A slot's pending broker registration; {} when there is none or it cannot be read
+    (vm.start reports an unreadable one when the slot next starts a guest)."""
+    try:
+        return read(vm.slot_file({"ci_slot": index}, "ci-registration.json"), {}) or {}
+    except FleetError:
+        return {}
+
+
 def set_priority_max(maximum=None, default=False):
     """Show, or change live, the most priority-only PR runners this host holds at once.
 
@@ -1352,12 +1361,19 @@ def set_priority_max(maximum=None, default=False):
         update_host(validate=capacity.validate_priority_max, **{capacity.PRIORITY_MAX: maximum})
         event("ci_priority_max_setting", value=maximum)
     config = host_config()
-    existing = [read(vm.slot_file({"ci_slot": index}, "vm.json"), {})
-                for index in sorted(set(range(capacity.jobs(config))) | set(vm.slots_in_use()))]
-    return dict(ci_priority_max_setting=config.get(capacity.PRIORITY_MAX),
-                ci_priority_max=ci_pool.priority_max(config),
-                priority_slots=sum(ci_pool.priority_slot(config, i) for i in range(capacity.jobs(config))),
-                priority_only_guests=sum(1 for value in existing if value.get("ci_priority_only")))
+    result = dict(ci_priority_max_setting=config.get(capacity.PRIORITY_MAX),
+                  ci_priority_max=ci_pool.priority_max(config),
+                  priority_slots=ci_pool.priority_slot_count(config))
+    try:
+        indexes = sorted(set(range(capacity.jobs(config))) | set(vm.slots_in_use()))
+        records = ci_pool.priority_records(config, [read(vm.slot_file({"ci_slot": index}, "vm.json"), {})
+                                                    for index in indexes],
+                                           [registration_intent(index) for index in indexes])
+        result["priority_only_guests"] = sum(1 for value in records if value.get("ci_priority_only"))
+    except FleetError as exc:
+        # The setting is saved either way; only the count is unavailable.
+        result["priority_only_guests_error"] = str(exc)
+    return result
 
 
 def reserve_staging(maximum, memory_gib=None):
@@ -3047,8 +3063,11 @@ def daemon():
                 recovery_records = ci_pool.recoveries(existing, reservations) if config.get("ci_idle_pool") else []
                 recovery_slots = ci_pool.recovery_slots(config, existing, inventory, reservations, recovery_records)
                 admitted = ci_pool.plan(config, existing, inventory, reservations, recovery_slots, bool(recovery_records))
-                priority_wanted = ci_pool.priority_wanted(config, existing, priority_reservations)
-                live_instances = {value.get("instance") for value in existing if value}
+                intents = [registration_intent(index) for index in indexes]
+                priority_wanted = ci_pool.priority_wanted(
+                    config, ci_pool.priority_records(config, existing, intents), priority_reservations)
+                # A guest replaying a pending registration was already counted above.
+                live_instances = {value.get("instance") for value in existing + intents if value}
                 circuit = read(state_dir() / "ci-backoff.json", {})
                 cooling = circuit.get("until", 0) > time.time()
                 stale = grace.stale
@@ -3066,12 +3085,13 @@ def daemon():
                                           admitted=index in admitted, reservations=reservations, recovery=recovery_slots.get(index), priority=True,
                                           priority_only=priority_wanted > 0 and ci_pool.priority_slot(config, index),
                                           nightly=nightly)
-                        if value.get("ci_priority_only") and value.get("instance") not in live_instances:
-                            priority_wanted -= 1
                     except (FleetError, OSError, ValueError, KeyError) as exc:
                         slot_errors[str(index)] = str(exc)
                         slot.next_vm = max(slot.next_vm, time.time() + 60)
                         value = read(vm.slot_file({"ci_slot": index}, "vm.json"), {})
+                    # Also after an error: a guest may have started before it.
+                    if value.get("ci_priority_only") and value.get("instance") not in live_instances:
+                        priority_wanted -= 1
                     if value:
                         values.append(value)
                         if value.get("ci_priority_error"):

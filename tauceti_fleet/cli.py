@@ -724,7 +724,7 @@ def main(argv=None, *, _status_results=None, _standalone=False):
                         print("Shared CI slots yield to the nightly: " + ("nightly running, no new guests start"
                               if status.get("ci_pr_yielding_to_nightly") else "nightly not running"))
                     if value.get("ci_priority_max_setting") is not None:
-                        print(f"Priority-only PR runners: at most {value.get('ci_priority_max')}")
+                        print(f"Priority-only PR runner bound: {value.get('ci_priority_max')} (new registrations stop there)")
                     if value.get("ci_staging_reservation_error"):
                         print("Staging reservation invalid: " + value["ci_staging_reservation_error"])
                     memory = status.get("worker_memory")

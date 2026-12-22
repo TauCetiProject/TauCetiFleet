@@ -162,6 +162,26 @@ class PriorityRegistration(unittest.TestCase):
         self.assertEqual(ci_pool.priority_max(self.config), 0)
         self.assertEqual(ci_pool.priority_max(dict(self.config, ci_kinds=["staging"])), 0)
 
+    def test_slot_count_matches_priority_slot(self):
+        protected = {str(i): dict(kind="infra", runner_group_id=6) for i in range(10, 15)}
+        for config in (dict(ci_max_jobs=15, ci_kinds=["pr"]), dict(ci_max_jobs=15, ci_kinds=["pr"], ci_protected_slots=protected),
+                       self.config, dict(self.config, ci_kinds=["staging"]), dict(self.config, ci_kinds=["pr"], ci_staging_slots=0)):
+            self.assertEqual(ci_pool.priority_slot_count(config),
+                             sum(ci_pool.priority_slot(config, i) for i in range(config["ci_max_jobs"])))
+        self.assertEqual(ci_pool.priority_slot_count(dict(ci_max_jobs=2, ci_kinds=["pr"], ci_protected_slots=[])), 0)
+
+    def test_pending_priority_registrations_hold_a_place(self):
+        config = dict(ci_max_jobs=4, ci_kinds=["pr"], ci_broker_url="https://broker.example")
+        guest = dict(instance="a" * 16, ci_priority_only=True, busy=True)
+        intents = [dict(instance="a" * 16, priority_only=True), dict(instance="b" * 16, priority_only=True),
+                   dict(instance="c" * 16), {}]
+        records = ci_pool.priority_records(config, [guest, {}, {}, {}], intents)
+        self.assertEqual(records, [guest, dict(ci_priority_only=True, instance="b" * 16), {}, {}])
+        # The bound is 2: the busy guest and the pending registration fill it.
+        self.assertEqual(ci_pool.priority_wanted(config, records, dict(queued=[self.priority] * 5)), 0)
+        # Without a broker vm.start ignores registration files.
+        self.assertEqual(ci_pool.priority_records(dict(config, ci_broker_url=None), [{}], intents[1:2]), [{}])
+
     def test_setting_bounds_within_the_pr_slots_and_falls_back_when_invalid(self):
         def bound(value):
             return ci_pool.priority_max(dict(ci_enabled=True, ci_max_jobs=15, ci_kinds=["pr"],
@@ -286,6 +306,9 @@ class PriorityMaxSetting(unittest.TestCase):
     def test_set_show_and_restore_the_default_live(self):
         guest = dict(slot=3, instance="a" * 16, runner_id=7, busy=True, ci_kinds=["pr"], ci_priority_only=True)
         store.atomic(vm.slot_file({"ci_slot": 3}, "vm.json"), guest)
+        store.atomic(vm.slot_file({"ci_slot": 4}, "ci-registration.json"),
+                     dict(instance="b" * 16, ci_kinds=["pr"], priority_only=True))
+        store.update_host(ci_broker_url="https://broker.example")
         with patch.object(host, "run") as run, patch.object(vm, "retire") as retire, \
                 patch.object(vm, "retire_idle") as retire_idle:
             shown = host.rpc(dict(action="priority-max"))
@@ -295,7 +318,7 @@ class PriorityMaxSetting(unittest.TestCase):
         retire.assert_not_called()
         retire_idle.assert_not_called()
         self.assertEqual(shown, dict(ci_priority_max_setting=None, ci_priority_max=7, priority_slots=15,
-                                     priority_only_guests=1))
+                                     priority_only_guests=2))
         self.assertEqual((lowered["ci_priority_max_setting"], lowered["ci_priority_max"]), (0, 0))
         self.assertEqual((restored["ci_priority_max_setting"], restored["ci_priority_max"]), (None, 7))
         self.assertEqual(store.read(vm.slot_file({"ci_slot": 3}, "vm.json")), guest)
