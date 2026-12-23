@@ -1005,6 +1005,16 @@ def configure_slots(payload):
 WORKER_OOM_SCORE_ADJ = 500
 
 
+def worker_path():
+    """The worker manager's PATH: the controller's, with ~/.local/bin first when it is missing.
+
+    User-installed agent CLIs (the native Claude Code installer, uv tools) live in ~/.local/bin, and
+    must win over an older system package of the same name. A PATH that already lists it keeps its order."""
+    path = os.environ.get("PATH", "/usr/bin:/bin")
+    local = str(Path.home() / ".local/bin")
+    return path if local in path.split(os.pathsep) else local + os.pathsep + path
+
+
 def start_workers():
     root = RUNNING_RELEASE
     argv = " ".join(unit_argument(a) for a in [*command(), "run-workers"])
@@ -1017,7 +1027,7 @@ def start_workers():
         + unit_argument("PYTHONPATH=" + root)
         # systemd's default PATH lacks ~/.local/bin, where doctor finds uvx and bubble from the installing shell.
         + "\nEnvironment="
-        + unit_argument("PATH=" + os.environ.get("PATH", "/usr/bin:/bin"))
+        + unit_argument("PATH=" + worker_path())
         + "\nLimitNOFILE=65536\nRestart=on-failure\nRestartSec=10\nTimeoutStopSec=30\nOOMPolicy=continue\nOOMScoreAdjust=100\n"
     )
     run(["systemctl", "--user", "daemon-reload"])

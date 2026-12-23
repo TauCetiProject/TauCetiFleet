@@ -1933,6 +1933,11 @@ runtime directories, OOM score, grant ledger `TAUCETI_BUDGET_DIR`, GitHub state 
 `TAUCETI_GITHUB_SHARED_DIR`, `XDG_STATE_HOME`) and the login locations `CLAUDE_CONFIG_DIR`,
 `CODEX_HOME` and `HOME` are refused; a worker keeps the login it was first seeded from.
 
+The worker manager's `PATH` is the controller's, with `~/.local/bin` put first when it is
+missing, so an agent CLI installed there (the native Claude Code installer, `uv tool`) wins
+over an older system package of the same name. The controller's `PATH` is the one `add` or
+`enable` ran with; the worker manager unit takes the new value when a controller starts.
+
 Set the swap the workers slice may use with `tauceti-fleet workers HOST --swap-gib N` (default 1).
 The host stores it as `workers_swap_gib`, rewrites only that line of its workers slice unit and
 reloads systemd, so the running slice takes it immediately; workers and admissions continue.
