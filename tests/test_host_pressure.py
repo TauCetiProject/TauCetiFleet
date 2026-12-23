@@ -156,7 +156,7 @@ class HostPressure(unittest.TestCase):
         (binary.parent / "lean-real").symlink_to(compiler)
         lean_pressure.install_watchdog(binary.parent / "lean-real")
         code = ("import sys,time; from tauceti_fleet import lean_pressure as p; "
-                "p.sys.argv[0]=sys.argv[1]; p.wait_for_capacity=lambda:time.sleep(0.2); p.main(['file.lean'])")
+                "p.sys.argv[0]=sys.argv[1]; p.wait_for_capacity=lambda *_:time.sleep(0.2); p.main(['file.lean'])")
         result = subprocess.run(["python3", "-c", code, str(binary)], capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, "compiled")

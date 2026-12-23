@@ -1019,6 +1019,16 @@ def configure_slots(payload):
 WORKER_OOM_SCORE_ADJ = 500
 
 
+def worker_path():
+    """The worker manager's PATH: the controller's, with ~/.local/bin first when it is missing.
+
+    User-installed agent CLIs (the native Claude Code installer, uv tools) live in ~/.local/bin, and
+    must win over an older system package of the same name. A PATH that already lists it keeps its order."""
+    path = os.environ.get("PATH", "/usr/bin:/bin")
+    local = str(Path.home() / ".local/bin")
+    return path if local in path.split(os.pathsep) else local + os.pathsep + path
+
+
 @hostos.linux
 def start_workers():
     root = RUNNING_RELEASE
@@ -1032,7 +1042,7 @@ def start_workers():
         + unit_argument("PYTHONPATH=" + root)
         # systemd's default PATH lacks ~/.local/bin, where doctor finds uvx and bubble from the installing shell.
         + "\nEnvironment="
-        + unit_argument("PATH=" + os.environ.get("PATH", "/usr/bin:/bin"))
+        + unit_argument("PATH=" + worker_path())
         + "\nLimitNOFILE=65536\nRestart=on-failure\nRestartSec=10\nTimeoutStopSec=30\nOOMPolicy=continue\nOOMScoreAdjust=100\n"
     )
     run(["systemctl", "--user", "daemon-reload"])
@@ -1256,6 +1266,7 @@ def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None,
     config = host_config()
     if ci and not config["ci_allowed"]:
         raise FleetError("This host was deployed with --no-ci; reconfigure its role first")
+    narrowing = False
     if ci:
         proposed = capacity.settings(config, ci=ci, maximum=maximum, vcpus=vcpus, memory_gib=memory_gib, disk_gib=disk_gib, memory_budget_gib=memory_budget_gib)
         changed = any(proposed.get(k) != config.get(k) for k in ("ci_kinds", "ci_max_jobs", "ci_vcpus", "ci_memory_gib", "ci_disk_gib"))
@@ -1277,16 +1288,44 @@ def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None,
             and capacity.staging_slots(config) > 0 and capacity.jobs(proposed) == capacity.jobs(config)
             and all(proposed.get(k) == config.get(k) for k in ("ci_vcpus", "ci_memory_gib", "ci_disk_gib"))
         )
+        # Adding PR to a staging-only host is the mirror image when no running
+        # guest changes class: the host has a staging reservation (its other
+        # ordinary slots are empty) or every current slot is protected. Reserved
+        # and protected slots keep their shape, labels and CPU weight, and the
+        # other slots start PR-and-staging guests. A leftover staging guest in
+        # such a slot finishes its one job first.
+        widening = (
+            capacity.kinds(config) == ["staging"] and capacity.kinds(proposed) == ["pr", "staging"]
+            and (capacity.staging_slots(config) > 0
+                 or set(range(capacity.jobs(config))) <= set(capacity.protected_slots(config)))
+            and capacity.staging_slots(proposed) == capacity.staging_slots(config)
+            and capacity.jobs(proposed) >= capacity.jobs(config)
+            and all(proposed.get(k) == config.get(k) for k in ("ci_vcpus", "ci_memory_gib", "ci_disk_gib"))
+        )
+        # Infra slots must stay the contiguous tail (capacity.with_infra_slots):
+        # a different count here would leave them below an ordinary slot.
+        if (capacity.jobs(proposed) != capacity.jobs(config) and capacity.infra_slots(config)
+                and capacity.infra_slots(proposed) != list(range(capacity.pr_jobs(proposed), capacity.jobs(proposed)))):
+            raise FleetError("This host has infra slots; change its slot count with infra-slots --pr-slots")
         # Running workers need no drain: write_slices refuses a CI budget that
         # leaves them too little memory, and no CI guest exists to retire.
-        if changed and not (growing or narrowing) and not ci_role_idle(config):
+        if changed and not (growing or narrowing or widening) and not ci_role_idle(config):
             raise FleetError("Drain this host and wait for every CI slot to retire before changing its CI classes or capacity")
+        # Only a live back-out on an enabled, admitting host skips a check, and
+        # only the memory one: a disabled or draining host is being activated
+        # and keeps every readiness check.
+        # A raised CI memory budget is not a reduction, so it keeps the check.
+        narrowing = (changed and narrowing and config["ci_enabled"] and not config.get("draining")
+                     and proposed.get("ci_memory_budget_gib") == config.get("ci_memory_budget_gib"))
         config = proposed
     result = doctor(config)
     for role, requested in (("ci", ci), ("workers", workers)):
         if requested and result["readiness"][role] == "blocked":
             reasons = [c["name"] for c in result["checks"] if role in c["roles"] and c["status"] == "blocked"]
-            raise FleetError(f"Cannot enable {role}: {', '.join(reasons)}. Run doctor for remedies")
+            # Dropping PR only lowers CI load, so a busy host (low available
+            # memory) must not block the live back-out.
+            if not (role == "ci" and narrowing and reasons == ["available-memory-headroom"]):
+                raise FleetError(f"Cannot enable {role}: {', '.join(reasons)}. Run doctor for remedies")
     if ci:
         capacity.authorize(config, github.capacity_policy(config))
         if not (data_dir() / "images/prepared.json").exists():

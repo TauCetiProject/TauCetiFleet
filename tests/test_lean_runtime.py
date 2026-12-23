@@ -155,14 +155,30 @@ class LeanRuntime(unittest.TestCase):
             tempfile.TemporaryDirectory() as directory,
             patch.object(host, "units", return_value=Path(directory)),
             patch.object(host, "run"),
-            patch.dict(host.os.environ, PATH="/home/op/.local/bin:/usr/bin"),
+            patch.object(host.Path, "home", return_value=Path("/home/op")),
+            patch.dict(host.os.environ, PATH="/usr/bin:/home/op/.local/bin"),
         ):
             host.start_workers()
             text = (Path(directory) / "tauceti-fleet-workers.service").read_text()
-            self.assertIn('Environment="PATH=/home/op/.local/bin:/usr/bin"\n', text)
+            # A PATH that already lists ~/.local/bin keeps its order.
+            self.assertIn('Environment="PATH=/usr/bin:/home/op/.local/bin"\n', text)
             # Only the supervisor is protected; run_workers keeps workers at 500.
             self.assertIn("OOMScoreAdjust=100", text)
             self.assertEqual(host.WORKER_OOM_SCORE_ADJ, 500)
+
+    def test_worker_service_puts_user_tools_ahead_of_system_packages(self):
+        # A host whose installing shell lacked ~/.local/bin (a NixOS ssh login) would otherwise run the
+        # system package's claude instead of the native installer's.
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(host, "units", return_value=Path(directory)),
+            patch.object(host, "run"),
+            patch.object(host.Path, "home", return_value=Path("/home/op")),
+            patch.dict(host.os.environ, PATH="/run/wrappers/bin:/run/current-system/sw/bin"),
+        ):
+            host.start_workers()
+            text = (Path(directory) / "tauceti-fleet-workers.service").read_text()
+            self.assertIn('Environment="PATH=/home/op/.local/bin:/run/wrappers/bin:/run/current-system/sw/bin"\n', text)
 
 
 if __name__ == "__main__":

@@ -484,6 +484,23 @@ runs staging in its reserved slots only: they and any `ci_protected_slots` keep 
 guests, while each other slot retires its idle runner and lets a busy one finish its
 job, then stays empty. Nothing is cancelled.
 
+The reverse is live too: `tauceti-fleet enable HOST --ci both --max-jobs N` adds PR
+without a drain to a staging-only host that has a staging reservation, or whose
+current slots are all `ci_protected_slots` (such as a host running only a nightly
+slot), provided the guest shape is unchanged and N is no lower than the current slot
+count. The reserved and protected slots keep their guests, labels and CPU weight, so
+staging keeps its priority over PR builds. The other slots start PR guests (disk-native
+PR-only runners on a host with a staging reservation, which can lease the shared build
+tree when `ci-tree HOST --on` is set; PR-and-staging VMs otherwise); a staging guest
+still in one of them finishes its job first. The broker enrollment must already allow
+PR; otherwise the command fails before changing anything. On a host with infra slots,
+keep the slot count (omit `--max-jobs`) so the infra slots stay on top.
+`tauceti-fleet enable HOST --ci staging` undoes this live on a host with a staging
+reservation, even while low available memory would block enabling more CI (only
+while CI is enabled and the host is not draining; every other readiness check still
+applies); a host
+widened only through its protected slots has no reservation, so undoing it needs a drain.
+
 Reserved staging slots used to keep a persistent `warm.qcow2` disk for reusing a
 batch's build tree between attempts. TauCetiTools no longer uses it, so guests get no
 such disk, and a slot deletes its leftover `warm.qcow2` when it next starts a guest
@@ -502,7 +519,7 @@ shared ceiling unless a specific constraint calls for less.
 Increase `--max-jobs` live when the guest shape and accepted job classes are
 unchanged: existing builds keep running and the controller starts the added
 slots independently. Enabling does not restart the controller. Other changes to guest
-shape or job classes (apart from dropping PR from a reserved host, above), and
+shape or job classes (apart from dropping or adding PR on a reserved host, above), and
 reductions in the slot count, still require retiring the current guests first. Each host chooses its runner count with local
 `--max-jobs`; there is no separate broker or dispatcher ceiling for a machine.
 Enrollment authorizes job classes, and a host can select a subset of them.
@@ -668,6 +685,16 @@ watchdog entry point, so capacity waits do not spend the compiler's execution
 deadline. It leaves the
 official Lean installation untouched, preserving toolchain snapshot cache hits.
 Metadata probes stay fast and ordinary waits stay silent for `lake build --iofail`.
+Waits are bounded, because a held compiler has not yet reached the watchdog's timeout.
+Once a guest's host pressure signal, or its admission broker, has been unavailable for
+5 minutes, its compilers start on local checks instead. After 50 minutes, any compiler starts
+on those checks, whatever the shared margins, CPU use or admission queue say. The local
+checks still need one measured worst file of free RAM in the guest, and on the host while its
+signal is fresh, and allow one such start per guest every 30 seconds. A compiler held for
+5 minutes writes a line to Lake's own stderr every 5 minutes, plus a `::warning::` when it
+starts on the local checks, so a stalled build shows in its log. These lines bypass the
+compiler's captured output, so `--iofail` results do not change; they are written only to a
+pipe or terminal, and dropped when the pipe is full.
 Already-running guests finish with their existing setup before replacement.
 
 CI guests use the host's CPU and memory pressure rather than their own utilization
@@ -1851,6 +1878,28 @@ publication, and are labelled separately from build-only time. Failed refreshes 
 the original facts visibly cached/stale. Existing follow processes need a restart
 to load a new client release.
 
+`status` opens with a project-wide throughput line, for example `Merged last 24 h:
+1,070 PRs, 380,885 Lean LOC (as of 08:03 AEDT)`, and `--json` has the same figures,
+with per-batch rows, under `_ci.merged_24h`. It covers every PR the queue merged into
+TauCeti main, not only Fleet-authored ones. The window is the 24 hours up to the public
+queue snapshot's observation time. PRs are the distinct members of the batches that
+landed in the window with a landing receipt, less members the queue removed or
+withdrew; this matches the `PRs landed` 24h ledger count. `lean_lines_inserted` is
+the lines inserted in `*.lean` files by each landed batch's `base..tip`, from
+Forgejo's compare diff (`git diff -M --histogram`, so renamed files count only their
+edits; deletions are not subtracted), summed over the batches. A line replaced later
+in the window counts each time it lands, so the sum can slightly exceed one diff
+across the whole window. The window's landings must form one unbroken chain of base
+and tip commits from the landing before it, and diffs are checked against their hunk
+headers and declared length; otherwise the refresh fails rather than undercounting.
+Commits pushed to main outside the queue are not counted, and the line says so when
+main's tip is not the last landing. Each landed batch is measured once and cached in
+`status-cache/merged-24h.json`, including batches measured by a refresh that failed
+or hit its 30-second limit. Later refreshes read only the public queue snapshot and a
+few batch shards, at most every five minutes (every minute after a failure), one
+process at a time. A failed refresh keeps the last figures marked cached with the
+reason, and `STALE` once they are over an hour old.
+
 The queue table labels the oldest sealed non-head batch `next head`, with later
 sealed batches `sealed, waiting`. A sealed batch has fixed membership even when
 its preparation has finished; only unsealed batches receive incoming PRs.
@@ -1930,6 +1979,16 @@ runtime directories, OOM score, grant ledger `TAUCETI_BUDGET_DIR`, GitHub state 
 `GH_TOKEN`, `GH_CONFIG_DIR`, `PATH`), the stores Fleet reads (`TAUCETI_ACTIVITY_DIR`,
 `TAUCETI_GITHUB_SHARED_DIR`, `XDG_STATE_HOME`) and the login locations `CLAUDE_CONFIG_DIR`,
 `CODEX_HOME` and `HOME` are refused; a worker keeps the login it was first seeded from.
+
+The worker manager's `PATH` is Fleet's `bin` directory, then `~/.local/bin` when the
+controller's `PATH` lacks it, then the controller's `PATH` in its own order. So an agent CLI
+installed in `~/.local/bin` (the native Claude Code installer, `uv tool`) wins over an older
+system package of the same name. The controller's `PATH` is the one `add` or `enable` ran
+with on the host; for a remote host that is its non-interactive SSH login. A controller start,
+such as `update`, rewrites the worker manager unit, but a running manager keeps its old `PATH`
+until it restarts (`tauceti workers --config ~/.config/tauceti-fleet/workers.toml manager-stop
+--leave-workers`, then `systemctl --user start tauceti-fleet-workers.service`), and each worker
+takes it at its own next restart.
 
 Set the swap the workers slice may use with `tauceti-fleet workers HOST --swap-gib N` (default 1).
 The host stores it as `workers_swap_gib`, rewrites only that line of its workers slice unit and
