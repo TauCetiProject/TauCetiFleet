@@ -204,6 +204,8 @@ def configure(payload):
         "claude_billing",
         "sandbox",
         "pace",
+        "progress_repo",
+        "progress_ref",
         "incidents",
         "hold_declined",
         "slots",
@@ -545,6 +547,11 @@ FLEET_OWNED_ENV = {
     "TAUCETI_BUDGET_DIR", "TAUCETI_GITHUB_STATE_URL", "TAUCETI_GITHUB_STATE_TOKEN_FILE", "GH_TOKEN", "GH_CONFIG_DIR", "PATH",
     "TAUCETI_ACTIVITY_DIR", "TAUCETI_GITHUB_SHARED_DIR", "XDG_STATE_HOME",
 }
+# Profile key -> (the variable the worker reads it from, accepted form, its description).
+PROGRESS_SOURCE = {
+    "progress_repo": ("TAUCETI_PROGRESS_REPO", r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", "OWNER/NAME"),
+    "progress_ref": ("TAUCETI_PROGRESS_REF", r"[0-9a-f]{40}", "a full commit id"),
+}
 # The worker copies an agent login into a worker id's home once and keeps that
 # source for the id's lifetime; Fleet's slot ids never change, so a different
 # source named here would never reach an existing slot.
@@ -664,10 +671,19 @@ def definition_env(config, shared_attempts=True):
     env = dict(config.get("worker_env") or {})
     if shared_attempts and SHARED_ATTEMPTS_ENV not in env:
         env[SHARED_ATTEMPTS_ENV] = str(state_dir() / "worker-attempts")
+    for key, (name, form, description) in PROGRESS_SOURCE.items():
+        if config.get(key) is not None:
+            if not (isinstance(config[key], str) and re.fullmatch(form, config[key])):
+                raise FleetError(f"{key} must be {description}")
+            if name in env:
+                raise FleetError(f"{key} sets {name}; remove it from the worker environment")
+            env[name] = config[key]
     env.update(attention.worker_env(config))
     # The worker refuses to load a definition whose env table is larger than this.
     if sum(len(k) + len(v) + 2 for k, v in env.items()) > 16 * 1024:
-        raise FleetError("worker_env and the incident variables Fleet adds to it exceed 16 KB; shorten worker_env")
+        raise FleetError(
+            "worker_env and the progress and incident variables Fleet adds to it exceed 16 KB; shorten worker_env"
+        )
     return env
 
 
@@ -774,9 +790,9 @@ def manifest_signature():
     return str(path), stat.st_ino, stat.st_mtime_ns, stat.st_size
 
 
-# The id, agent and phases of each written definition, and the last plan
-# written, each kept with the manifest signature (and saved configuration) it
-# was built from.
+# The SUMMARY_KEYS of each written definition, and the last plan written,
+# each kept with the manifest signature (and saved configuration) it was built
+# from.
 _manifest = dict(signature=None, workers=[], roles={}, shared_attempts=False)
 _written = dict(key=None, ids=[], shared=False, kinds={}, finishing=[])
 # What a later layout reads back from a written definition: its place, agent, whether
@@ -786,7 +802,7 @@ SUMMARY_KEYS = ("id", "agent", "enabled", *ROUTING_KEYS, *(name for name, *_ in 
 
 
 def written_workers():
-    """id, agent and only of each definition in workers.toml.
+    """The SUMMARY_KEYS of each definition in workers.toml.
 
     Other processes share them through a summary keyed by the manifest's
     signature, which any change to the file (a hand edit included) invalidates;
