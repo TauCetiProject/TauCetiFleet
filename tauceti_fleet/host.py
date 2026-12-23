@@ -205,6 +205,8 @@ def configure(payload):
         "claude_billing",
         "sandbox",
         "pace",
+        "progress_repo",
+        "progress_ref",
         "incidents",
         "hold_declined",
         "slots",
@@ -567,6 +569,11 @@ FLEET_OWNED_ENV = {
     "TAUCETI_BUDGET_DIR", "TAUCETI_GITHUB_STATE_URL", "TAUCETI_GITHUB_STATE_TOKEN_FILE", "GH_TOKEN", "GH_CONFIG_DIR", "PATH",
     "TAUCETI_ACTIVITY_DIR", "TAUCETI_GITHUB_SHARED_DIR", "XDG_STATE_HOME",
 }
+# Profile key -> (the variable the worker reads it from, accepted form, its description).
+PROGRESS_SOURCE = {
+    "progress_repo": ("TAUCETI_PROGRESS_REPO", r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", "OWNER/NAME"),
+    "progress_ref": ("TAUCETI_PROGRESS_REF", r"[0-9a-f]{40}", "a full commit id"),
+}
 # The worker copies an agent login into a worker id's home once and keeps that
 # source for the id's lifetime; Fleet's slot ids never change, so a different
 # source named here would never reach an existing slot.
@@ -754,11 +761,18 @@ def definition_env(config, shared_attempts=True):
     if shared_attempts and SHARED_ATTEMPTS_ENV not in env:
         env[SHARED_ATTEMPTS_ENV] = str(state_dir() / "worker-attempts")
     env.update(claude_credentials.worker_env(config))
+    for key, (name, form, description) in PROGRESS_SOURCE.items():
+        if config.get(key) is not None:
+            if not (isinstance(config[key], str) and re.fullmatch(form, config[key])):
+                raise FleetError(f"{key} must be {description}")
+            if name in env:
+                raise FleetError(f"{key} sets {name}; remove it from the worker environment")
+            env[name] = config[key]
     env.update(attention.worker_env(config))
     # The worker refuses to load a definition whose env table is larger than this.
     if sum(len(k) + len(v) + 2 for k, v in env.items()) > 16 * 1024:
         raise FleetError(
-            "worker_env and the Claude and incident variables Fleet adds to it exceed 16 KB; shorten worker_env"
+            "worker_env and the Claude, progress and incident variables Fleet adds to it exceed 16 KB; shorten worker_env"
         )
     return env
 
@@ -866,9 +880,9 @@ def manifest_signature():
     return str(path), stat.st_ino, stat.st_mtime_ns, stat.st_size
 
 
-# The id, agent and phases of each written definition, and the last plan
-# written, each kept with the manifest signature (and saved configuration) it
-# was built from.
+# The SUMMARY_KEYS of each written definition, and the last plan written,
+# each kept with the manifest signature (and saved configuration) it was built
+# from.
 _manifest = dict(signature=None, workers=[], roles={}, shared_attempts=False)
 _written = dict(key=None, ids=[], shared=False, kinds={}, finishing=[])
 # What a later layout reads back from a written definition: its place, agent, whether
@@ -878,7 +892,7 @@ SUMMARY_KEYS = ("id", "agent", "enabled", *ROUTING_KEYS, *(name for name, *_ in 
 
 
 def written_workers():
-    """id, agent and only of each definition in workers.toml.
+    """The SUMMARY_KEYS of each definition in workers.toml.
 
     Other processes share them through a summary keyed by the manifest's
     signature, which any change to the file (a hand edit included) invalidates;
@@ -1099,6 +1113,16 @@ def configure_slots(payload):
 WORKER_OOM_SCORE_ADJ = 500
 
 
+def worker_path():
+    """The worker manager's PATH: the controller's, with ~/.local/bin first when it is missing.
+
+    User-installed agent CLIs (the native Claude Code installer, uv tools) live in ~/.local/bin, and
+    must win over an older system package of the same name. A PATH that already lists it keeps its order."""
+    path = os.environ.get("PATH", "/usr/bin:/bin")
+    local = str(Path.home() / ".local/bin")
+    return path if local in path.split(os.pathsep) else local + os.pathsep + path
+
+
 def start_workers():
     root = RUNNING_RELEASE
     argv = " ".join(unit_argument(a) for a in [*command(), "run-workers"])
@@ -1111,7 +1135,7 @@ def start_workers():
         + unit_argument("PYTHONPATH=" + root)
         # systemd's default PATH lacks ~/.local/bin, where doctor finds uvx and bubble from the installing shell.
         + "\nEnvironment="
-        + unit_argument("PATH=" + os.environ.get("PATH", "/usr/bin:/bin"))
+        + unit_argument("PATH=" + worker_path())
         + "\nLimitNOFILE=65536\nRestart=on-failure\nRestartSec=10\nTimeoutStopSec=30\nOOMPolicy=continue\nOOMScoreAdjust=100\n"
     )
     run(["systemctl", "--user", "daemon-reload"])
@@ -1322,6 +1346,7 @@ def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None,
     config = host_config()
     if ci and not config["ci_allowed"]:
         raise FleetError("This host was deployed with --no-ci; reconfigure its role first")
+    narrowing = False
     if ci:
         proposed = capacity.settings(config, ci=ci, maximum=maximum, vcpus=vcpus, memory_gib=memory_gib, disk_gib=disk_gib, memory_budget_gib=memory_budget_gib)
         changed = any(proposed.get(k) != config.get(k) for k in ("ci_kinds", "ci_max_jobs", "ci_vcpus", "ci_memory_gib", "ci_disk_gib"))
@@ -1343,16 +1368,44 @@ def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None,
             and capacity.staging_slots(config) > 0 and capacity.jobs(proposed) == capacity.jobs(config)
             and all(proposed.get(k) == config.get(k) for k in ("ci_vcpus", "ci_memory_gib", "ci_disk_gib"))
         )
+        # Adding PR to a staging-only host is the mirror image when no running
+        # guest changes class: the host has a staging reservation (its other
+        # ordinary slots are empty) or every current slot is protected. Reserved
+        # and protected slots keep their shape, labels and CPU weight, and the
+        # other slots start PR-and-staging guests. A leftover staging guest in
+        # such a slot finishes its one job first.
+        widening = (
+            capacity.kinds(config) == ["staging"] and capacity.kinds(proposed) == ["pr", "staging"]
+            and (capacity.staging_slots(config) > 0
+                 or set(range(capacity.jobs(config))) <= set(capacity.protected_slots(config)))
+            and capacity.staging_slots(proposed) == capacity.staging_slots(config)
+            and capacity.jobs(proposed) >= capacity.jobs(config)
+            and all(proposed.get(k) == config.get(k) for k in ("ci_vcpus", "ci_memory_gib", "ci_disk_gib"))
+        )
+        # Infra slots must stay the contiguous tail (capacity.with_infra_slots):
+        # a different count here would leave them below an ordinary slot.
+        if (capacity.jobs(proposed) != capacity.jobs(config) and capacity.infra_slots(config)
+                and capacity.infra_slots(proposed) != list(range(capacity.pr_jobs(proposed), capacity.jobs(proposed)))):
+            raise FleetError("This host has infra slots; change its slot count with infra-slots --pr-slots")
         # Running workers need no drain: write_slices refuses a CI budget that
         # leaves them too little memory, and no CI guest exists to retire.
-        if changed and not (growing or narrowing) and not ci_role_idle(config):
+        if changed and not (growing or narrowing or widening) and not ci_role_idle(config):
             raise FleetError("Drain this host and wait for every CI slot to retire before changing its CI classes or capacity")
+        # Only a live back-out on an enabled, admitting host skips a check, and
+        # only the memory one: a disabled or draining host is being activated
+        # and keeps every readiness check.
+        # A raised CI memory budget is not a reduction, so it keeps the check.
+        narrowing = (changed and narrowing and config["ci_enabled"] and not config.get("draining")
+                     and proposed.get("ci_memory_budget_gib") == config.get("ci_memory_budget_gib"))
         config = proposed
     result = doctor(config)
     for role, requested in (("ci", ci), ("workers", workers)):
         if requested and result["readiness"][role] == "blocked":
             reasons = [c["name"] for c in result["checks"] if role in c["roles"] and c["status"] == "blocked"]
-            raise FleetError(f"Cannot enable {role}: {', '.join(reasons)}. Run doctor for remedies")
+            # Dropping PR only lowers CI load, so a busy host (low available
+            # memory) must not block the live back-out.
+            if not (role == "ci" and narrowing and reasons == ["available-memory-headroom"]):
+                raise FleetError(f"Cannot enable {role}: {', '.join(reasons)}. Run doctor for remedies")
     if ci:
         capacity.authorize(config, github.capacity_policy(config))
         if not (data_dir() / "images/prepared.json").exists():
