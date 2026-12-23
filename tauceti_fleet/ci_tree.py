@@ -269,12 +269,110 @@ def release(instance):
     if not INSTANCE.fullmatch(instance):
         return
     with locked(root() / "collection.lock"):
+        (root() / "stale" / instance).unlink(missing_ok=True)
         for directory in (root() / "leases").glob("*") if (root() / "leases").is_dir() else []:
             (directory / instance).unlink(missing_ok=True)
             try:
                 directory.rmdir()
             except OSError:
                 pass
+
+
+# While the builder runs, a newer entry is on its way, and a PR job starting on the entry its guest
+# holds restores nearly all of main since that entry into its own upper layer: on chungus5, 23 Dec
+# 2026, about 62 GB and 0.9 million files a job against 0.7 GB on a matching entry. About 15 such
+# jobs ran at once while main's new entry was built (twice, after a release changed the key),
+# held the RAID's I/O pressure at 51% (full, avg300) and timed out two PR builds' git checkouts.
+# So at most STALE_JOBS jobs a host start on a stale entry; the job-start hook of any other holds
+# its job until the new entry publishes (then binds it), the build ends, a stale place frees, or
+# HOLD_SECONDS pass, and then goes on as before. Published builds took 20 minutes at the median
+# and 30 at the 90th percentile (chungus5, Dec 2026); a held job started after its build did.
+# host.json `ci_shared_tree_stale_jobs` (a whole number) and `ci_shared_tree_hold_seconds`
+# (0 to 3600; 0 turns holding off) override them.
+STALE_JOBS = 4
+HOLD_SECONDS = 30 * 60
+HOLD_SECONDS_MAX = 3600
+
+
+def stale_policy(config):
+    """(jobs, seconds): how many jobs may run on a stale entry and how long others wait."""
+    jobs = config.get("ci_shared_tree_stale_jobs", STALE_JOBS)
+    if isinstance(jobs, bool) or not isinstance(jobs, int) or jobs < 0:
+        jobs = STALE_JOBS
+    seconds = config.get("ci_shared_tree_hold_seconds", HOLD_SECONDS)
+    # The range check alone also refuses NaN, infinity and integers too large for a float.
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 <= seconds <= HOLD_SECONDS_MAX:
+        seconds = HOLD_SECONDS
+    return jobs, seconds
+
+
+def building():
+    """The identity of the build under way, or None.
+
+    Only a unit systemd positively reports active counts: an inconclusive answer must not hold
+    jobs for a build that may not exist.
+    """
+    state = builder_state()
+    if not state.get("unit") or not state.get("identity"):
+        return None
+    if run(["systemctl", "--user", "is-active", state["unit"]], check=False).returncode != 0:
+        return None
+    return state["identity"]
+
+
+def stale_jobs(exclude=None):
+    """Instances recorded as running a job on a stale entry whose jobs have not ended.
+
+    A guest's supervisor writes native-result.json as its unit's job ends; cleanup, which may
+    come much later, then drops the record.
+    """
+    directory = root() / "stale"
+    found = []
+    for path in directory.iterdir() if directory.is_dir() else []:
+        guest = state_dir() / "vms" / path.name
+        if path.name != exclude and guest.is_dir() and not (guest / "native-result.json").exists():
+            found.append(path.name)
+    return found
+
+
+def take_stale(instance, identity, entry=None, limit=None):
+    """Record a job starting on stale entry `entry` while build `identity` runs.
+
+    Checked with the record's write under the collection lock, which publication, collection
+    and an unchanged build's forget_stale hold: "ended" if the builder record no longer names
+    build `identity`, and, with a limit, "newer" if `entry` is no longer the newest and "full"
+    if `limit` other recorded jobs run; otherwise "taken". Without a limit (a job going on
+    unheld) only "ended" refuses, so an unchanged build's records never come back.
+    """
+    if not INSTANCE.fullmatch(instance):
+        raise FleetError("Invalid CI instance identity")
+    with locked(root() / "collection.lock"):
+        state = builder_state()
+        if not state.get("unit") or state.get("identity") != identity:
+            return "ended"
+        if limit is not None:
+            available = entries()
+            if available and available[0][0] != entry:
+                return "newer"
+            if len(stale_jobs(exclude=instance)) >= limit:
+                return "full"
+        (root() / "stale").mkdir(parents=True, exist_ok=True, mode=0o700)
+        atomic(root() / "stale" / instance, dict(build=identity, entry=entry, at=time.time()))
+        return "taken"
+
+
+def forget_stale(identity):
+    """Drop the stale-entry records of jobs that started while build `identity` ran."""
+    if not identity:
+        return
+    with locked(root() / "collection.lock"):
+        for path in (root() / "stale").iterdir() if (root() / "stale").is_dir() else []:
+            try:
+                recorded = read(path, {}) or {}
+            except FleetError:
+                recorded = {}
+            if isinstance(recorded, dict) and recorded.get("build") == identity:
+                path.unlink(missing_ok=True)
 
 
 def guest_bind(value):
@@ -302,6 +400,18 @@ def collect():
                 keep.add(directory.name)
             else:
                 directory.rmdir()
+        # A stale-entry record whose guest is gone no longer counts, nor one an unchanged build
+        # left if finish() stopped before forgetting it.
+        state = builder_state()
+        unchanged = state.get("identity") if not state.get("unit") and state.get("last_outcome") == "unchanged" else None
+        for path in (root() / "stale").iterdir() if (root() / "stale").is_dir() else []:
+            try:
+                recorded = read(path, {}) or {}
+            except FleetError:
+                recorded = {}
+            if (not (state_dir() / "vms" / path.name).exists()
+                    or (unchanged and isinstance(recorded, dict) and recorded.get("build") == unchanged)):
+                path.unlink(missing_ok=True)
         retired = []
         for entry, _ in available:
             if entry not in keep:
@@ -615,6 +725,10 @@ def finish():
         lines = history.read_text().splitlines(keepends=True)
         history.write_text("".join(lines[len(lines) // 2:]))
     atomic(root() / "builder.json", state)
+    if outcome == "unchanged":
+        # The newest entry still served: jobs that started during this build were not stale.
+        # After builder.json drops the unit, so take_stale can no longer add one of them.
+        forget_stale(state.get("identity"))
     return outcome
 
 
@@ -814,7 +928,7 @@ def status():
         return dict(entries=[dict(id=entry, commit=ready.get("commit"), created_at=ready.get("created_at"),
                                   files=ready.get("files"), bytes=ready.get("bytes"), leases=len(leases(entry)))
                              for entry, ready in entries()],
-                    building=bool(state.get("unit")), last_outcome=state.get("last_outcome"),
+                    building=bool(state.get("unit")), stale_jobs=len(stale_jobs()), last_outcome=state.get("last_outcome"),
                     last_finished_at=state.get("last_finished_at"), last_error=state.get("last_error"),
                     last_result={k: (state.get("last_result") or {}).get(k) for k in (
                         "outcome", "commit", "entry", "seconds", "build_seconds", "files", "bytes")})
