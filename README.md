@@ -840,9 +840,20 @@ schedule, disk or drain pause keeps while it lasts and a restarted controller re
 stale CI runner list holds admission below the memory allowance during a shortfall, cuts are
 from the held count.
 
-Host memory pressure acts on the same allowance, with the available-memory reserve above as its
-floor. The controller reads the "full" line of `/proc/pressure/memory` (the share of time every
-non-idle task stalled on memory) each pass. When its 60-second average is at or above 10% and
+Memory pressure acts on the same allowance, with the available-memory reserve above as its
+floor. Each pass the controller reads two "full" PSI lines (the share of time every non-idle task
+in scope stalled on memory): Fleet's own slice's (`memory.pressure` of `tauceti-fleet.slice`
+under the user manager, which holds the CI and the workers; found from systemd's
+`ControlGroup`, else from the user manager the controller runs under) and the host's
+(`/proc/pressure/memory`, other users' processes included). The slice's reading acts, so
+another user's stall does not cut the workers: on chungus5 on 23 Dec 2026 another user's
+parallel Lake build kept the host at 10 to 12% while the workers slice was at 0.02%, and the
+host reading had cut 35 workers to 4. The host's reading acts instead when it is high (10% or
+more, below) and above the slice's, and either available memory is under one and a half times
+the reserve or the slice's own pressure is outside its low band (3% or more, below): our own CI
+can stall the host more than the slice's "full" line shows, and a host near its reserve is
+short for everyone. Without a reading of the slice the host's reading acts alone. The rules
+below apply to whichever reading acts. When its 60-second average is at or above 10% and
 the 10-second average is too, the allowance is cut at once by avg60 / 40 of itself, rounded up
 (a quarter at 10%, at most half from 20%), and again every 30 seconds while both stay there;
 no pressure cut comes within 30 seconds of the last one, and a restarted controller resumes
@@ -857,10 +868,14 @@ whole footprints of headroom above the reserve. tauchonki ran all 60 workers at 
 for hours on 20 Dec 2026 with no OOM, but under a strict hold it sat at 10 of 60 while avg60
 was 5 to 7%. With both averages
 below 3% available memory alone decides, as above. A full allowance is left alone below 10%.
-Without a reading (no PSI support, an unreadable or malformed file) the rule above applies
-unchanged. The reason names the pressure, for example `host memory pressure high: 40.0 GiB
-available against a 20.0 GiB reserve at 2.0 GiB per worker, memory pressure 20.0% (PSI full
-avg60); 30 of 60 workers allowed`, and the decision records the reading as `memory_psi`. The
+Without either reading (no PSI support, unreadable or malformed files) the rule above applies
+unchanged. The reason names the reading that acted first and the other after it, for example
+`fleet memory pressure high: 40.0 GiB available against a 20.0 GiB reserve at 2.0 GiB per
+worker, fleet memory pressure 20.0% (PSI full avg60, host 4.0%); 30 of 60 workers allowed`, or
+`host memory pressure high: ... host memory pressure 20.0% (PSI full avg60, fleet 5.0%); ...`
+(`fleet slice unreadable` when it had no reading). The decision records the acting reading as
+`memory_psi`, where it came from as `memory_psi_source` (`fleet` or `host`), and both readings
+as `fleet_memory_psi` and `host_memory_psi`. The
 levels come from 20 Dec 2026: avg60 sat at 3 to 9% on tauchonki and chungus4 in normal
 running and at 15 to 34% on chungus5 with all 35 workers admitted on more than 20 GiB
 available; at 22 to 27% on chungus4 the shortfall cut alone took 2 minutes to go from 28 to

@@ -303,7 +303,8 @@ class PressureCut(unittest.TestCase):
         self.assertEqual(step(scaler, 100, 40, psi=psi(10)), 45)
         self.assertEqual(scaler.decision["state"], "reduced")
         self.assertTrue(scaler.decision["reason"].startswith("host memory pressure high: 40.0 GiB available"))
-        self.assertIn("memory pressure 10.0% (PSI full avg60); 45 of 60 workers allowed", scaler.decision["reason"])
+        self.assertIn("host memory pressure 10.0% (PSI full avg60, fleet slice unreadable); 45 of 60 workers allowed",
+                      scaler.decision["reason"])
         self.assertEqual(scaler.decision["memory_psi"], psi(10))
         # Within the interval it holds; after it, still high now, it cuts again.
         self.assertEqual(step(scaler, 125, 40, psi=psi(12)), 45)
@@ -695,6 +696,134 @@ class UnreadablePressure(unittest.TestCase):
             self.assertIsNone(capabilities.host_memory_psi(Path(directory) / "missing"))
 
 
+class FleetSlicePressure(unittest.TestCase):
+    """Fleet's own slice's PSI acts first; the host's only when it is high and either MemAvailable
+    is near the reserve or Fleet's own pressure is above its low band."""
+
+    def test_another_users_stall_alone_does_not_cut(self):
+        # chungus5, 23 Dec 2026: host full avg60 10 to 12%, the fleet slice 0.02%, 54 GiB available.
+        scaler = at_ceiling()
+        for n in range(6):
+            self.assertEqual(step(scaler, 100 + 30 * n, 54, psi=psi(12), fleet_psi=psi(0.02)), 60)
+        self.assertEqual(scaler.decision["state"], "at_ceiling")
+        self.assertEqual(scaler.decision["memory_psi_source"], "fleet")
+        self.assertEqual(scaler.decision["memory_psi"], psi(0.02))
+        self.assertEqual(scaler.decision["fleet_memory_psi"], psi(0.02))
+        self.assertEqual(scaler.decision["host_memory_psi"], psi(12))
+        # A host-only hold band does not hold a reduced allowance either: it grows as without PSI.
+        scaler = at_ceiling()
+        step(scaler, 100, 15.0)  # a shortfall: 57
+        self.assertEqual(step(scaler, 130, 40, psi=psi(6), fleet_psi=psi(1)), 60)
+
+    def test_our_own_stall_cuts(self):
+        scaler = at_ceiling()
+        self.assertEqual(step(scaler, 100, 54, psi=psi(4), fleet_psi=psi(20)), 30)
+        self.assertEqual(scaler.decision["memory_psi_source"], "fleet")
+        self.assertTrue(scaler.decision["reason"].startswith("fleet memory pressure high: 54.0 GiB available"))
+        self.assertIn("fleet memory pressure 20.0% (PSI full avg60, host 4.0%); 30 of 60", scaler.decision["reason"])
+        # Moderate pressure of our own holds, whatever the host says.
+        self.assertEqual(step(scaler, 130, 54, psi=psi(1), fleet_psi=psi(6)), 30)
+        self.assertTrue(scaler.decision["reason"].startswith("fleet memory pressure holding admission"))
+
+    def test_host_stall_with_our_own_moderate_pressure_cuts(self):
+        # Our CI's stall shows in the host's reading more than in the slice's "full" line.
+        scaler = at_ceiling()
+        self.assertEqual(step(scaler, 100, 54, psi=psi(20), fleet_psi=psi(4)), 30)
+        self.assertEqual(scaler.decision["memory_psi_source"], "host")
+        self.assertEqual(scaler.decision["memory_psi"], psi(20))
+        self.assertTrue(scaler.decision["reason"].startswith("host memory pressure high: 54.0 GiB available"))
+        self.assertIn("host memory pressure 20.0% (PSI full avg60, fleet 4.0%); 30 of 60", scaler.decision["reason"])
+        # A recent stall of our own (avg10) counts as above the low band too.
+        scaler = at_ceiling()
+        self.assertEqual(step(scaler, 100, 54, psi=psi(20), fleet_psi=psi(1, avg10=5)), 30)
+
+    def test_host_stall_with_memavailable_near_the_reserve_cuts(self):
+        # BUSY_RESERVE 20 GiB: under 30 GiB is near it.
+        scaler = at_ceiling()
+        self.assertEqual(step(scaler, 100, 29, psi=psi(20), fleet_psi=psi(0.1)), 30)
+        self.assertEqual(scaler.decision["memory_psi_source"], "host")
+        far = at_ceiling()
+        self.assertEqual(step(far, 100, 31, psi=psi(20), fleet_psi=psi(0.1)), 60)
+        self.assertEqual(far.decision["memory_psi_source"], "fleet")
+
+    def test_a_host_reading_in_its_hold_band_never_acts_beside_the_slice(self):
+        scaler = at_ceiling()
+        step(scaler, 100, 40, fleet_psi=psi(20))  # 30
+        # The host at 9% and near the reserve, the slice low: the slice's reading decides.
+        self.assertEqual(admission_source(psi(9), psi(1), 25), "fleet")
+        self.assertEqual(step(scaler, 130, 40, psi=psi(9), fleet_psi=psi(1)), 40)
+
+    def test_an_unreadable_slice_falls_back_to_the_host(self):
+        for fleet in (None, {}):
+            scaler = at_ceiling()
+            self.assertEqual(step(scaler, 100, 54, psi=psi(12), fleet_psi=fleet), 42)
+            self.assertEqual(scaler.decision["memory_psi_source"], "host")
+            self.assertIsNone(scaler.decision["fleet_memory_psi"])
+            self.assertIn("host memory pressure 12.0% (PSI full avg60, fleet slice unreadable)",
+                          scaler.decision["reason"])
+        # Neither reading: the MemAvailable rule alone.
+        scaler = at_ceiling()
+        self.assertEqual(step(scaler, 100, 54, psi=None, fleet_psi=None), 60)
+        self.assertIsNone(scaler.decision["memory_psi_source"])
+
+    def test_the_worse_reading_acts_when_both_are_high(self):
+        self.assertEqual(admission_source(psi(15), psi(25), 54), "fleet")
+        self.assertEqual(admission_source(psi(25), psi(15), 54), "host")
+
+    def test_the_hold_band_setting_still_applies_to_the_acting_reading(self):
+        store_config = dict(worker_psi_hold_growth=2)
+        self.assertEqual(host.worker_psi_hold_growth(store_config), 2)
+        scaler = at_ceiling()
+        self.assertEqual(step(scaler, 100, 40, fleet_psi=psi(20)), 30)
+        self.assertEqual(step(scaler, 130, 40, psi=psi(1), fleet_psi=psi(6), hold_growth=2, ramp=None), 32)
+        self.assertTrue(scaler.decision["reason"].startswith("fleet memory pressure moderate, growing slowly"))
+
+
+def admission_source(host_psi, fleet_psi, available):
+    return host.admission_psi(fleet_psi, host_psi, available=int(available * GIB), reserve=BUSY_RESERVE)[1]
+
+
+class SlicePressureReader(unittest.TestCase):
+    def test_the_slice_reader_and_its_test_hook(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "memory.pressure"
+            path.write_text("some avg10=0.10 avg60=0.20 avg300=0.30 total=1\n"
+                            "full avg10=0.01 avg60=0.02 avg300=0.03 total=1\n")
+            self.assertEqual(capabilities.fleet_memory_psi(path), dict(avg10=0.01, avg60=0.02, avg300=0.03))
+            with patch.dict(os.environ, TAUCETI_FLEET_SLICE_MEMORY_PSI=str(path)):
+                self.assertEqual(capabilities.fleet_memory_psi(), dict(avg10=0.01, avg60=0.02, avg300=0.03))
+            self.assertIsNone(capabilities.fleet_memory_psi(Path(directory) / "missing"))
+
+    def test_the_slice_is_found_from_systemd_or_the_user_manager(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manager = "user.slice/user-1003.slice/user@1003.service"
+            slice_dir = root / manager / "tauceti.slice" / "tauceti-fleet.slice"
+            slice_dir.mkdir(parents=True)
+            (slice_dir / "memory.pressure").write_text("full avg10=1.00 avg60=2.00 avg300=3.00 total=1\n")
+            proc = root / "cgroup"
+            proc.write_text(f"0::/{manager}/app.slice/tauceti-fleet.service\n")
+            shown = Mock(returncode=0, stdout=f"/{manager}/tauceti.slice/tauceti-fleet.slice\n")
+            with patch.object(capabilities, "CGROUP_ROOT", root):
+                with patch.object(capabilities, "run", return_value=shown):
+                    self.assertEqual(capabilities.fleet_slice_cgroup(proc), slice_dir)
+                # systemctl names nothing (the slice not loaded) or fails: the user manager's path.
+                for failed in (Mock(returncode=0, stdout="\n"), Mock(returncode=1, stdout=""),
+                               Mock(side_effect=capabilities.FleetError("systemctl timed out"))):
+                    runner = failed if isinstance(failed.side_effect, Exception) else Mock(return_value=failed)
+                    with patch.object(capabilities, "run", runner):
+                        self.assertEqual(capabilities.fleet_slice_cgroup(proc), slice_dir)
+                with patch.object(capabilities, "run", return_value=Mock(returncode=0, stdout="")):
+                    with patch.dict(os.environ, {"TAUCETI_FLEET_SLICE_MEMORY_PSI": ""}):
+                        with patch.object(capabilities, "fleet_slice_cgroup", return_value=slice_dir):
+                            self.assertEqual(capabilities.fleet_memory_psi(),
+                                             dict(avg10=1.0, avg60=2.0, avg300=3.0))
+                    # No such directory, or a process outside any user manager: no slice.
+                    proc.write_text("0::/system.slice/cron.service\n")
+                    self.assertIsNone(capabilities.fleet_slice_cgroup(proc))
+                    self.assertIsNone(capabilities.fleet_slice_cgroup(root / "missing"))
+
+
 class HeadroomMargin(unittest.TestCase):
     def test_the_controller_paces_recovery_itself(self):
         memory = dict(pinned=0, working_set=0, swap=0, maximum=100 * GIB)
@@ -722,7 +851,7 @@ class DaemonAdmission(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
-    def run_passes(self, passes, caps=None, psi_reader=None, workers=6):
+    def run_passes(self, passes, caps=None, psi_reader=None, workers=6, fleet_reader=None, statuses=None):
         """One controller pass per (MemAvailable GiB, worker pinned GiB[, PSI full avg10, avg60]) entry,
         5 s apart; without the PSI pair the host's PSI file is unreadable."""
         clock = [1_000_000.0]
@@ -737,6 +866,8 @@ class DaemonAdmission(unittest.TestCase):
             if name == "admission.json" and value["reason"] != "controller stopped":
                 published.append((len(value["workers"]), value["reason"]))
             elif name == "status.json":
+                if statuses is not None:
+                    statuses.append(value)
                 clock[0] += 5
                 if len(published) == len(passes):
                     handlers[signal.SIGTERM]()
@@ -762,6 +893,7 @@ class DaemonAdmission(unittest.TestCase):
                 worker_statuses=lambda: [dict(id=w, state="running", alive=True, heartbeat_at=clock[0]) for w in ids],
                 worker_memory=memory,
                 host_memory_psi=psi_reader or psi,
+                fleet_memory_psi=fleet_reader or (lambda: None),
                 refresh_worker_memory=Mock(),
                 refresh_repair_memory=Mock(return_value={}),
                 worker_headroom=Mock(return_value=20 * GIB),
@@ -821,7 +953,7 @@ class DaemonAdmission(unittest.TestCase):
         counts = [count for count, _ in published]
         self.assertEqual(counts[:8], [6, 3, 3, 3, 3, 3, 3, 1])
         self.assertTrue(published[1][1].startswith("host memory pressure high: 40.0 GiB available"))
-        self.assertIn("20.0% (PSI full avg60); 3 of 6 workers allowed", published[1][1])
+        self.assertIn("20.0% (PSI full avg60, fleet slice unreadable); 3 of 6 workers allowed", published[1][1])
         self.assertEqual(set(counts[8:20]), {1})
         self.assertTrue(published[19][1].startswith("host memory pressure holding admission"))
         self.assertEqual(counts[20:], [2, 2, 2, 2, 2, 2, 3])
@@ -848,6 +980,26 @@ class DaemonAdmission(unittest.TestCase):
         self.assertEqual(unreadable, plain)
         self.assertEqual(missing, plain)
         self.assertEqual([count for count, _ in plain], [6, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5])
+
+    def test_the_slice_reading_decides_and_status_records_both(self):
+        store.update_host(workers_enabled=True, max_workers=6, ci_enabled=False)
+        own = [0.1]
+        statuses = []
+        published = self.run_passes(
+            [(40, 12, 12, 12), (40, 12, 12, 12), (40, 12, 30, 20)],
+            fleet_reader=lambda: dict(avg10=own[0], avg60=own[0], avg300=own[0]), statuses=statuses)
+        # Another user's 12% leaves all six; 20% on the host with ample memory and the slice low too.
+        self.assertEqual([count for count, _ in published], [6, 6, 6])
+        decision = statuses[0]["worker_admission"]
+        self.assertEqual(decision["memory_psi_source"], "fleet")
+        self.assertEqual(decision["host_memory_psi"]["avg60"], 12.0)
+        self.assertEqual(decision["fleet_memory_psi"]["avg60"], 0.1)
+        own[0] = 5.0
+        published = self.run_passes([(40, 12, 1, 1), (40, 12, 30, 20)],
+                                    fleet_reader=lambda: dict(avg10=own[0], avg60=own[0], avg300=own[0]))
+        self.assertEqual(published[1][0], 3)
+        self.assertTrue(published[1][1].startswith("host memory pressure high: 40.0 GiB available"))
+        self.assertIn("host memory pressure 20.0% (PSI full avg60, fleet 5.0%); 3 of 6", published[1][1])
 
     def test_the_host_setting_lets_admission_creep_under_moderate_pressure(self):
         store.update_host(workers_enabled=True, max_workers=6, ci_enabled=False, worker_psi_hold_growth=1)

@@ -146,17 +146,15 @@ def memory_pressure(memory, caps, *, recovering=False, reserve=None, headroom_ma
         reasons.append("worker working set near hard memory limit")
     # Reclaim PSI includes throttling against MemoryHigh and is not evidence of
     # host exhaustion. Let the kernel reclaim cache without pausing API work.
-    # The controller's allowance reads the host's own "full" PSI (host_memory_psi) instead.
+    # The controller's allowance reads "full" PSI instead: Fleet's own slice first, the host's
+    # second (fleet_memory_psi, host_memory_psi; host.admission_psi).
     return reasons
 
 
-def host_memory_psi(path=None):
-    """The host's memory pressure: the "full" line's avg10, avg60 and avg300 (percent of wall time
-    every non-idle task stalled on memory), or None when it cannot be read or parsed.
-
-    TAUCETI_FLEET_MEMORY_PSI names another file to read (the test suite points it at none).
-    """
-    path = path or os.environ.get("TAUCETI_FLEET_MEMORY_PSI") or "/proc/pressure/memory"
+def read_memory_psi(path):
+    """The "full" line of a memory.pressure file (/proc/pressure/memory or a cgroup's): its avg10,
+    avg60 and avg300 (percent of wall time every non-idle task in scope stalled on memory), or None
+    when it cannot be read or parsed."""
     try:
         for line in Path(path).read_text().splitlines():
             name, *fields = line.split()
@@ -171,6 +169,69 @@ def host_memory_psi(path=None):
                 return None
     except (OSError, ValueError, KeyError):
         return None
+    return None
+
+
+def host_memory_psi(path=None):
+    """The host's memory pressure (read_memory_psi of /proc/pressure/memory), or None.
+
+    It counts every process on the host, other users' included.
+    TAUCETI_FLEET_MEMORY_PSI names another file to read (the test suite points it at none).
+    """
+    return read_memory_psi(path or os.environ.get("TAUCETI_FLEET_MEMORY_PSI") or "/proc/pressure/memory")
+
+
+# The user slice holding everything Fleet runs: its CI (tauceti-fleet-ci.slice, with the CI
+# guests and native runners) and its workers (tauceti-fleet-workers.slice).
+FLEET_SLICE = "tauceti-fleet.slice"
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+
+
+def fleet_slice_cgroup(proc_cgroup="/proc/self/cgroup"):
+    """The cgroup directory of FLEET_SLICE under this user's manager, or None.
+
+    systemd's ControlGroup names it while the slice is active. Without it (systemctl failing or
+    the slice not loaded), the path follows from the user manager this process runs under,
+    user@UID.service/tauceti.slice/tauceti-fleet.slice, if that directory exists.
+    """
+    try:
+        result = run(["systemctl", "--user", "show", FLEET_SLICE, "-p", "ControlGroup", "--value"], check=False,
+                     timeout=5)
+        group = result.stdout.strip() if result.returncode == 0 else ""
+    except FleetError:
+        group = ""
+    if group.startswith("/") and group.rstrip("/").endswith("/" + FLEET_SLICE):
+        return CGROUP_ROOT / group.strip("/")
+    try:
+        for line in Path(proc_cgroup).read_text().splitlines():
+            hierarchy, _, path = line.partition("::")
+            if hierarchy != "0" or not path.startswith("/"):
+                continue
+            parts = path.strip("/").split("/")
+            managers = [n for n, part in enumerate(parts) if part.startswith("user@") and part.endswith(".service")]
+            if managers:
+                directory = CGROUP_ROOT.joinpath(*parts[:managers[0] + 1], "tauceti.slice", FLEET_SLICE)
+                if directory.is_dir():
+                    return directory
+    except OSError:
+        pass
+    return None
+
+
+def fleet_memory_psi(path=None):
+    """The memory pressure of Fleet's own slice (read_memory_psi of FLEET_SLICE's memory.pressure),
+    or None when the slice cannot be found or its file read. Unlike host_memory_psi it leaves out
+    other users' processes and other slices of this user.
+
+    TAUCETI_FLEET_SLICE_MEMORY_PSI names another file to read (the test suite points it at none).
+    """
+    path = path or os.environ.get("TAUCETI_FLEET_SLICE_MEMORY_PSI")
+    if not path:
+        cgroup = fleet_slice_cgroup()
+        if cgroup is None:
+            return None
+        path = cgroup / "memory.pressure"
+    return read_memory_psi(path)
     return None
 
 
