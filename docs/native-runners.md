@@ -350,7 +350,8 @@ Otherwise the supervisor's child binds the new entry as soon as it publishes, or
 on with its entry as before when the build ends without one, when a stale place frees, or after
 30 minutes. The guest waits for the final answer until `bind_by_monotonic` and 30 seconds more;
 nothing binds after it. Every request also carries the guest's own `deadline_monotonic`, and
-nothing binds within 2 seconds of that either. Later requests in a job are never held. Published builds took 20
+nothing binds within 2 seconds of that either; the supervisor passes it to the refresh child,
+and a request without one is answered without binding or holding. Later requests in a job are never held. Published builds took 20
 minutes at the median and 30 at the 90th percentile on chungus5 in December 2026, and a held
 job started after its build did. Jobs that started on the old entry after main moved but before
 the build did are not counted: the probe starts the build within about 5 minutes of a landing.

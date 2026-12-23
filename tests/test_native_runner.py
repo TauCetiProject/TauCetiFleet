@@ -375,7 +375,13 @@ class NativeRunner(unittest.TestCase):
                          b'{"kind":"shared_tree_refresh","request":"../x"}\n')
         requests = []
         lines, _ = native.hook_lines(self.root, 0, requests)
-        self.assertEqual((lines, requests), ([started], ["0123456789abcdef"]))
+        self.assertEqual((lines, requests), ([started], [("0123456789abcdef", None)]))
+        # The guest's own deadline travels with its request to the refresh child.
+        path.write_bytes(started + b'{"kind":"shared_tree_refresh","request":"0123456789abcdef","deadline_monotonic":12.5}\n'
+                         b'{"kind":"shared_tree_refresh","request":"0123456789abcdee","deadline_monotonic":true}\n')
+        requests = []
+        native.hook_lines(self.root, 0, requests)
+        self.assertEqual(requests, [("0123456789abcdef", 12.5), ("0123456789abcdee", None)])
         path.write_bytes(started + b'{"kind":"shared_tree_refresh","request":"0123456789abcdef"}\n' * 9)
         requests = []
         native.hook_lines(self.root, 0, requests)
@@ -403,6 +409,7 @@ class NativeRunner(unittest.TestCase):
         # Only the first, the job-start hook's, may be held for an entry being built.
         self.assertEqual([c.kwargs["hold"] for c in refresh.call_args_list],
                          [True] + [False] * (native.SHARED_TREE_REFRESHES - 1))
+        self.assertEqual({c.kwargs["guest_deadline"] for c in refresh.call_args_list}, {None})
 
     def test_started_hook_asks_for_the_newest_shared_tree_only_when_bound(self):
         link = self.root / "control"

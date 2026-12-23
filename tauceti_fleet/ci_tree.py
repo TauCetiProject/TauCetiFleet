@@ -400,9 +400,17 @@ def collect():
                 keep.add(directory.name)
             else:
                 directory.rmdir()
-        # A stale-entry record whose guest is gone no longer counts.
+        # A stale-entry record whose guest is gone no longer counts, nor one an unchanged build
+        # left if finish() stopped before forgetting it.
+        state = builder_state()
+        unchanged = state.get("identity") if not state.get("unit") and state.get("last_outcome") == "unchanged" else None
         for path in (root() / "stale").iterdir() if (root() / "stale").is_dir() else []:
-            if not (state_dir() / "vms" / path.name).exists():
+            try:
+                recorded = read(path, {}) or {}
+            except FleetError:
+                recorded = {}
+            if (not (state_dir() / "vms" / path.name).exists()
+                    or (unchanged and isinstance(recorded, dict) and recorded.get("build") == unchanged)):
                 path.unlink(missing_ok=True)
         retired = []
         for entry, _ in available:
