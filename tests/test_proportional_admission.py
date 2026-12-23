@@ -815,7 +815,8 @@ class SlicePressureReader(unittest.TestCase):
     def test_the_slice_is_found_from_the_user_manager_or_systemd(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            manager = "user.slice/user-1003.slice/user@1003.service"
+            uid = os.getuid()
+            manager = f"user.slice/user-{uid}.slice/user@{uid}.service"
             slice_dir = root / manager / "tauceti.slice" / "tauceti-fleet.slice"
             slice_dir.mkdir(parents=True)
             (slice_dir / "memory.pressure").write_text("full avg10=1.00 avg60=2.00 avg300=3.00 total=1\n")
@@ -830,6 +831,18 @@ class SlicePressureReader(unittest.TestCase):
                 with patch.dict(os.environ, {"TAUCETI_FLEET_SLICE_MEMORY_PSI": ""}):
                     with patch.object(capabilities, "fleet_slice_cgroup", return_value=slice_dir):
                         self.assertEqual(capabilities.fleet_memory_psi(), dict(avg10=1.0, avg60=2.0, avg300=3.0))
+                # Another user's manager is never this controller's slice.
+                other = f"user.slice/user-{uid + 1}.slice/user@{uid + 1}.service"
+                (root / other / "tauceti.slice" / "tauceti-fleet.slice").mkdir(parents=True)
+                (root / other / "tauceti.slice" / "tauceti-fleet.slice" / "memory.pressure").write_text("")
+                proc.write_text(f"0::/{other}/app.slice/x.service\n")
+                with patch.object(capabilities, "run", Mock(return_value=Mock(returncode=1, stdout=""))):
+                    self.assertIsNone(capabilities.fleet_slice_cgroup(proc))
+                # An inaccessible path is no slice, not an error.
+                proc.write_text(f"0::/{manager}/app.slice/tauceti-fleet.service\n")
+                with (patch.object(capabilities, "run", Mock(return_value=Mock(returncode=1, stdout=""))),
+                      patch.object(Path, "is_file", side_effect=PermissionError("denied"))):
+                    self.assertIsNone(capabilities.fleet_slice_cgroup(proc))
                 # A process outside any user manager: systemd's ControlGroup, if its file exists.
                 proc.write_text("0::/system.slice/cron.service\n")
                 with patch.object(capabilities, "run", shown):

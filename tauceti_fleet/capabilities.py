@@ -202,13 +202,21 @@ def fleet_slice_cgroup(proc_cgroup="/proc/self/cgroup"):
             if hierarchy != "0" or not path.startswith("/"):
                 continue
             parts = path.strip("/").split("/")
-            managers = [n for n, part in enumerate(parts) if part.startswith("user@") and part.endswith(".service")]
+            # Only this user's own manager: a process can sit in another user's inherited cgroup.
+            managers = [n for n, part in enumerate(parts) if part == f"user@{os.getuid()}.service"]
             if managers:
                 candidates.append(CGROUP_ROOT.joinpath(*parts[:managers[0] + 1], "tauceti.slice", FLEET_SLICE))
     except OSError:
         pass
+    def readable(candidate):
+        # An inaccessible cgroup path is no slice, not an error that stops admission.
+        try:
+            return (candidate / "memory.pressure").is_file()
+        except OSError:
+            return False
+
     for candidate in candidates:
-        if (candidate / "memory.pressure").is_file():
+        if readable(candidate):
             return candidate
     try:
         result = run(["systemctl", "--user", "show", FLEET_SLICE, "-p", "ControlGroup", "--value"], check=False,
@@ -218,7 +226,7 @@ def fleet_slice_cgroup(proc_cgroup="/proc/self/cgroup"):
         group = ""
     if group.startswith("/") and group.rstrip("/").endswith("/" + FLEET_SLICE):
         candidate = CGROUP_ROOT / group.strip("/")
-        if (candidate / "memory.pressure").is_file():
+        if readable(candidate):
             return candidate
     return None
 
