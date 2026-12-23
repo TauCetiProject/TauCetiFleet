@@ -15,6 +15,9 @@ LINK = Path("/fleet-link")
 WORK = Path("/opt/actions-runner/_work")
 SHARED_TREE = Path("/opt/tauceti-shared-tree")
 SHARED_TREE_WAIT = 30
+# The longest the host may hold a job's start for a shared-tree entry being built
+# (ci_tree.HOLD_SECONDS_MAX); a hold answer asking for more is cut to this.
+SHARED_TREE_HOLD_MAX = 3600
 # Must admit a from-source build of the whole library, not just a cache-backed PR
 # build: the nightly verification packs every output into a workspace-local Lake
 # cache as well. A 56 GiB budget stopped that build at 97% of its jobs while
@@ -68,7 +71,9 @@ def refresh_shared_tree(wait=SHARED_TREE_WAIT):
     """Ask the host to bind the newest shared-tree entry, if newer than the guest's, and wait.
 
     The guest's entry was leased when it was staged, perhaps long before this job; this runs
-    before any step reads the tree. Without an answer the job keeps the entry it has.
+    before any step reads the tree. Without an answer the job keeps the entry it has. While the
+    builder makes a newer entry, the host may answer `hold`: the job then waits for the final
+    answer until the host's `bind_by`, after which the host never binds, and `wait` more seconds.
     """
     if not SHARED_TREE.is_dir():
         return None
@@ -77,18 +82,29 @@ def refresh_shared_tree(wait=SHARED_TREE_WAIT):
         stream.write(json.dumps(dict(kind="shared_tree_refresh", request=request, at=time.time())) + '\n')
         stream.flush()
     deadline = time.monotonic() + wait
+    held = False
     while time.monotonic() < deadline:
         try:
             answer = json.loads((LINK / f"shared-tree-lease-{request}.json").read_text())
         except (OSError, ValueError):
             answer = None
-        if isinstance(answer, dict) and answer.get("request") == request:
+        if isinstance(answer, dict) and answer.get("request") == request and answer.get("hold"):
+            if not held:
+                held = True
+                bind_by = answer.get("bind_by")
+                remaining = bind_by - time.time() if isinstance(bind_by, (int, float)) else 0
+                remaining = max(0, min(remaining, SHARED_TREE_HOLD_MAX))
+                deadline = max(deadline, time.monotonic() + remaining + wait)
+                print(f"Shared CI tree: a newer entry is being built; holding this job up to {remaining / 60:.0f} minutes "
+                      f"for it ({answer.get('stale_jobs')} jobs already run on an older entry, limit {answer.get('limit')})",
+                      flush=True)
+        elif isinstance(answer, dict) and answer.get("request") == request:
             if answer.get("refreshed"):
                 print(f"Shared CI tree: now entry {answer.get('entry')} (was {answer.get('previous')})")
             else:
                 print(f"Shared CI tree: kept entry {answer.get('entry')} ({answer.get('reason')})")
             return answer
-        time.sleep(.2)
+        time.sleep(1 if held else .2)
     print("Shared CI tree: no answer from the host; keeping the guest's entry")
     return None
 

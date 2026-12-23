@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -399,6 +400,9 @@ class NativeRunner(unittest.TestCase):
         # Bounded: a guest cannot make the supervisor lease and bind without end.
         self.assertEqual([c.args for c in refresh.call_args_list],
                          [(self.root, 4242, "%016x" % n) for n in range(native.SHARED_TREE_REFRESHES)])
+        # Only the first, the job-start hook's, may be held for an entry being built.
+        self.assertEqual([c.kwargs["hold"] for c in refresh.call_args_list],
+                         [True] + [False] * (native.SHARED_TREE_REFRESHES - 1))
 
     def test_started_hook_asks_for_the_newest_shared_tree_only_when_bound(self):
         link = self.root / "control"
@@ -417,6 +421,50 @@ class NativeRunner(unittest.TestCase):
                 native_inside.hook("ci_started")
         kinds = [json.loads(line)["kind"] for line in (link / "events.jsonl").read_text().splitlines()]
         self.assertEqual(kinds, ["ci_started", "ci_started", "shared_tree_refresh"])
+
+    def test_a_held_shared_tree_request_waits_for_the_final_answer(self):
+        link = self.root / "control"
+        tree = self.root / "tree"
+        tree.mkdir()
+        (link / "events.jsonl").touch()
+        polls = []
+
+        def host_answers(_seconds):
+            request = json.loads((link / "events.jsonl").read_text().splitlines()[-1])["request"]
+            polls.append(request)
+            # The hold outlasts the guest's own 0.3 s wait; the final answer comes later.
+            if len(polls) == 1:
+                store.atomic(link / f"shared-tree-lease-{request}.json",
+                             dict(request=request, hold=True, bind_by=time.time() + 5, stale_jobs=4, limit=4))
+            elif len(polls) == 3:
+                while time.monotonic() < started + 0.5:
+                    pass
+                store.atomic(link / f"shared-tree-lease-{request}.json",
+                             dict(request=request, refreshed=True, entry="new", previous="old"))
+        started = time.monotonic()
+        with patch.object(native_inside, "LINK", link), patch.object(native_inside, "SHARED_TREE", tree), \
+                patch.object(native_inside.time, "sleep", side_effect=host_answers):
+            answer = native_inside.refresh_shared_tree(wait=0.3)
+        self.assertEqual((answer["refreshed"], answer["entry"]), (True, "new"))
+
+    def test_a_held_request_is_bounded_by_the_hosts_bind_by(self):
+        link = self.root / "control"
+        tree = self.root / "tree"
+        tree.mkdir()
+        (link / "events.jsonl").touch()
+
+        def host_answers(_seconds):
+            request = json.loads((link / "events.jsonl").read_text().splitlines()[-1])["request"]
+            store.atomic(link / f"shared-tree-lease-{request}.json",
+                         dict(request=request, hold=True, bind_by=time.time() + 0.2))
+            pause = time.monotonic() + 0.05
+            while time.monotonic() < pause:
+                pass
+        started = time.monotonic()
+        with patch.object(native_inside, "LINK", link), patch.object(native_inside, "SHARED_TREE", tree), \
+                patch.object(native_inside.time, "sleep", side_effect=host_answers):
+            self.assertIsNone(native_inside.refresh_shared_tree(wait=0.3))
+        self.assertLess(time.monotonic() - started, 5)
 
     def test_shared_tree_request_without_an_answer_keeps_the_entry(self):
         link = self.root / "control"

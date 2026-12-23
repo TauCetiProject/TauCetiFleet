@@ -332,7 +332,26 @@ still visible and attaches the clone in the guest's mount namespace. `native.jso
 records the new entry, and the first as `shared_tree_at_start`. The first entry stays
 leased, since its bind remains beneath the new one. A guest command,
 `tauceti_native_inside.py shared-tree-refresh`, asks the same question later in a job; at
-most four requests per unit are answered. Native cleanup releases every lease the guest
+most four requests per unit are answered.
+
+While the builder runs, a newer entry is on its way, and a PR job starting on its guest's
+entry restores nearly all of main since that entry into its own upper layer: on chungus5 on
+23 Dec 2026 about 62 GB and 0.9 million files a job against 0.7 GB on a matching entry. About
+15 such jobs ran at once while main's new entry was built, held the RAID's I/O pressure at 51%
+and timed out two PR builds' git checkouts. So at most 4 jobs a host start on a stale entry
+while a build runs (`stale/<instance>` in the pool records them until cleanup; an `unchanged`
+build forgets its own). The job-start request of any other job is held: the answer says `hold`
+with a `bind_by` time and the hook prints why and for how long. The supervisor's child then
+binds the new entry as soon as it publishes, or lets the job go on with its entry as before when
+the build ends without one, when a stale place frees, or after 30 minutes. The guest waits for
+the final answer until `bind_by` and 30 seconds more; nothing binds after `bind_by`. Later
+requests in a job are never held. Published builds took 20 minutes at the median and 30 at the
+90th percentile on chungus5 in December 2026, and a held job started after its build did.
+`ci_shared_tree_stale_jobs` (a whole number) and `ci_shared_tree_hold_seconds` (0 to 3600, 0
+for no hold) in `host.json` override the 4 and the 30 minutes; `status.json` reports
+`ci_shared_tree.stale_jobs`.
+
+Native cleanup releases every lease the guest
 holds only once the unit, and so every process that could hold a mount, has stopped. Collection keeps every leased entry and the newest two. It retires the rest by
 renaming them out of `entries/` under the lock, and removes them in a background unit.
 The guest's disk scan excludes the bind.
