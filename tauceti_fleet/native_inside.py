@@ -79,10 +79,12 @@ def refresh_shared_tree(wait=SHARED_TREE_WAIT):
     if not SHARED_TREE.is_dir():
         return None
     request = secrets.token_hex(8)
-    with (LINK / "events.jsonl").open("a") as stream:
-        stream.write(json.dumps(dict(kind="shared_tree_refresh", request=request, at=time.time())) + '\n')
-        stream.flush()
     deadline = time.monotonic() + wait
+    # The host never binds after deadline_monotonic: host and guest share CLOCK_MONOTONIC.
+    with (LINK / "events.jsonl").open("a") as stream:
+        stream.write(json.dumps(dict(kind="shared_tree_refresh", request=request, at=time.time(),
+                                     deadline_monotonic=deadline)) + '\n')
+        stream.flush()
     held = False
     while time.monotonic() < deadline:
         try:
@@ -97,9 +99,12 @@ def refresh_shared_tree(wait=SHARED_TREE_WAIT):
                 remaining = bind_by - time.monotonic() if isinstance(bind_by, (int, float)) else 0
                 remaining = max(0, min(remaining, SHARED_TREE_HOLD_MAX))
                 deadline = max(deadline, time.monotonic() + remaining + wait)
-                # The host binds after a hold only once this exists, so a guest that had stopped
-                # waiting is never bound under a running job.
-                (LINK / f"shared-tree-hold-{request}.ack").touch()
+                # The host binds after a hold only once it reads this, so a guest that had stopped
+                # waiting is never bound under a running job. events.jsonl is the one control-link
+                # file the runner user may write.
+                with (LINK / "events.jsonl").open("a") as stream:
+                    stream.write(json.dumps(dict(kind="shared_tree_hold_ack", request=request, at=time.time())) + '\n')
+                    stream.flush()
                 print(f"Shared CI tree: a newer entry is being built; holding this job up to {remaining / 60:.0f} minutes "
                       f"for it ({answer.get('stale_jobs')} jobs already run on an older entry, limit {answer.get('limit')})",
                       flush=True)

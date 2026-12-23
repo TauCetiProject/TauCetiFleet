@@ -338,21 +338,22 @@ def stale_jobs(exclude=None):
 def take_stale(instance, identity, entry=None, limit=None):
     """Record a job starting on stale entry `entry` while build `identity` runs.
 
-    With a limit, checked with the record's write under the collection lock, which publication
-    and collection hold: "newer" if `entry` is no longer the newest, "ended" if the builder
-    record no longer names build `identity`, "full" if `limit` other recorded jobs run, and
-    otherwise "taken". Without one, the record is written whatever the state ("taken").
+    Checked with the record's write under the collection lock, which publication, collection
+    and an unchanged build's forget_stale hold: "ended" if the builder record no longer names
+    build `identity`, and, with a limit, "newer" if `entry` is no longer the newest and "full"
+    if `limit` other recorded jobs run; otherwise "taken". Without a limit (a job going on
+    unheld) only "ended" refuses, so an unchanged build's records never come back.
     """
     if not INSTANCE.fullmatch(instance):
         raise FleetError("Invalid CI instance identity")
     with locked(root() / "collection.lock"):
+        state = builder_state()
+        if not state.get("unit") or state.get("identity") != identity:
+            return "ended"
         if limit is not None:
             available = entries()
             if available and available[0][0] != entry:
                 return "newer"
-            state = builder_state()
-            if not state.get("unit") or state.get("identity") != identity:
-                return "ended"
             if len(stale_jobs(exclude=instance)) >= limit:
                 return "full"
         (root() / "stale").mkdir(parents=True, exist_ok=True, mode=0o700)

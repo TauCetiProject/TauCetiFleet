@@ -446,8 +446,14 @@ class NativeRunner(unittest.TestCase):
                 patch.object(native_inside.time, "sleep", side_effect=host_answers):
             answer = native_inside.refresh_shared_tree(wait=0.3)
         self.assertEqual((answer["refreshed"], answer["entry"]), (True, "new"))
-        # The host binds after a hold only once the guest has acknowledged it.
-        self.assertTrue((link / f"shared-tree-hold-{polls[0]}.ack").is_file())
+        # The host binds after a hold only once the guest has acknowledged it, in events.jsonl:
+        # the runner user may write no other file in the control link.
+        records = [json.loads(line) for line in (link / "events.jsonl").read_text().splitlines()]
+        self.assertEqual([r["kind"] for r in records], ["shared_tree_refresh", "shared_tree_hold_ack"])
+        self.assertEqual(records[1]["request"], polls[0])
+        self.assertIsInstance(records[0]["deadline_monotonic"], float)
+        self.assertEqual(sorted(p.name for p in link.iterdir()),
+                         sorted(["events.jsonl", f"shared-tree-lease-{polls[0]}.json"]))
 
     def test_a_held_request_is_bounded_by_the_hosts_bind_by(self):
         link = self.root / "control"

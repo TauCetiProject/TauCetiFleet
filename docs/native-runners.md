@@ -343,13 +343,14 @@ while systemd reports the builder's unit active. `stale/<instance>` in the pool 
 until its supervisor records the job's end (an `unchanged` build forgets its own). The
 job-start request of any other job is held, if its 20 seconds have not passed: the answer says
 `hold` with a `bind_by_monotonic` time (host and guest share one kernel's monotonic clock), and
-the hook prints why and for how long and acknowledges it with
-`shared-tree-hold-<request>.ack`. Without that acknowledgement within 5 seconds (a guest that
+the hook prints why and for how long and acknowledges it with a `shared_tree_hold_ack` record
+in `events.jsonl`, the one control-link file its runner user may write. Without that acknowledgement within 5 seconds (a guest that
 had stopped waiting, or a hook from before holds) the job goes on unheld and nothing is bound.
 Otherwise the supervisor's child binds the new entry as soon as it publishes, or lets the job go
 on with its entry as before when the build ends without one, when a stale place frees, or after
 30 minutes. The guest waits for the final answer until `bind_by_monotonic` and 30 seconds more;
-nothing binds after it. Later requests in a job are never held. Published builds took 20
+nothing binds after it. Every request also carries the guest's own `deadline_monotonic`, and
+nothing binds within 2 seconds of that either. Later requests in a job are never held. Published builds took 20
 minutes at the median and 30 at the 90th percentile on chungus5 in December 2026, and a held
 job started after its build did. Jobs that started on the old entry after main moved but before
 the build did are not counted: the probe starts the build within about 5 minutes of a landing.
