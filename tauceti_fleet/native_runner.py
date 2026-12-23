@@ -2,6 +2,7 @@
 
 import ctypes
 import json
+import math
 import os
 import re
 import secrets
@@ -397,11 +398,23 @@ def shared_json(path, default=None):
         return default
 
 
+def parse_deadline(value):
+    """A request's deadline_monotonic as a finite float, or None for anything else."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        value = float(value)
+    except OverflowError:
+        return None
+    return value if math.isfinite(value) else None
+
+
 def hook_lines(directory, offset=0, requests=None):
     """Only consume complete, bounded records; hooks are replayable after a restart.
 
-    A guest's shared-tree refresh requests are collected into `requests` when given, and are
-    never part of the job's hook history.
+    A guest's shared-tree refresh requests are collected into `requests` when given, as
+    (request, the guest's deadline_monotonic or None), and are never part of the job's hook
+    history.
     """
     path = Path(directory) / "control/events.jsonl"
     if not path.exists():
@@ -425,7 +438,7 @@ def hook_lines(directory, offset=0, requests=None):
             if (requests is not None and isinstance(notice, dict) and notice.get("kind") == SHARED_TREE_REQUEST
                     and isinstance(notice.get("request"), str) and re.fullmatch(r"[0-9a-f]{16,64}", notice["request"])
                     and len(requests) < SHARED_TREE_REFRESHES):
-                requests.append(notice["request"])
+                requests.append((notice["request"], parse_deadline(notice.get("deadline_monotonic"))))
             if not isinstance(notice, dict) or notice.get("kind") not in ("ci_started", "ci_completed"):
                 continue
             lines.append(line)
@@ -438,20 +451,127 @@ SHARED_TREE_REQUEST = "shared_tree_refresh"
 # The answer to each refresh request, in the guest's control link (`{}` is the request).
 SHARED_TREE_ANSWER = "shared-tree-lease-{}.json"
 # A refresh never binds later than this after the supervisor sees the request: the guest waits
-# 30 seconds (native_inside.SHARED_TREE_WAIT) and then goes on with the entry it has.
+# 30 seconds (native_inside.SHARED_TREE_WAIT) and then goes on with the entry it has. A request
+# carrying the guest's own monotonic deadline also never binds within SHARED_TREE_MARGIN of it.
+# Every refresh deadline is on CLOCK_MONOTONIC, which host and guest share (one kernel, no time
+# namespace), so a wall-clock step cannot move one.
 SHARED_TREE_REFRESH_SECONDS = 20
+SHARED_TREE_MARGIN = 2
 # A guest asks when its job starts; more than this many requests in one unit are ignored.
 SHARED_TREE_REFRESHES = 4
 
 
-def start_refresh(directory, pid, request):
-    """Answer one refresh request in a child, so the collection lock never holds the supervisor."""
-    deadline = time.time() + SHARED_TREE_REFRESH_SECONDS
+# A held job-start refresh (hold_for_entry) looks for the new entry this often.
+SHARED_TREE_HOLD_POLL = 5
+# The guest acknowledges a hold with a `shared_tree_hold_ack` record in events.jsonl (the one
+# control-link file its runner user may write), and the host binds after a hold only once it
+# has: a guest that stopped waiting before the hold answer came, or whose hook predates holds,
+# never acknowledges, and its job goes on unheld.
+SHARED_TREE_HOLD_ACK = "shared_tree_hold_ack"
+SHARED_TREE_ACK_SECONDS = 5
+# How much of events.jsonl a refresh child reads looking for its request's records.
+GUEST_EVENTS_BYTES = 1024**2
+
+
+def start_refresh(directory, pid, request, hold=False, guest_deadline=None):
+    """Answer one refresh request in a child, so the collection lock never holds the supervisor.
+
+    `hold`: the unit's first request, which the job-start hook makes; only it may be held.
+    `guest_deadline`: the request's own deadline_monotonic, as the supervisor parsed it.
+    """
+    deadline = time.monotonic() + SHARED_TREE_REFRESH_SECONDS
     return subprocess.Popen([sys.executable, "-m", "tauceti_fleet.native_runner", "refresh", str(directory), str(pid),
-                             request, repr(deadline)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                             request, repr(deadline), "none" if guest_deadline is None else repr(float(guest_deadline)),
+                             *(["hold"] if hold else [])],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def refresh_shared_tree(directory, pid, request, deadline=None):
+def guest_event(directory, kind, request):
+    """The guest's first events.jsonl record of `kind` for `request`, or None; never follows links."""
+    try:
+        fd = os.open(Path(directory) / "control/events.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            return None
+        content = stream.read(GUEST_EVENTS_BYTES)
+    for line in content.splitlines():
+        try:
+            notice = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(notice, dict) and notice.get("kind") == kind and notice.get("request") == request:
+            return notice
+    return None
+
+
+def acknowledged(directory, request):
+    return guest_event(directory, SHARED_TREE_HOLD_ACK, request) is not None
+
+
+def hold_for_entry(directory, request, current, deadline):
+    """At job start on the newest entry while the builder runs, wait a bounded time for its entry.
+
+    The job would restore nearly all of main since its entry into its own upper layer
+    (ci_tree.STALE_JOBS), so beyond the host's limit of such jobs it waits for the new entry.
+    The hold answer, written only before the request's own `deadline`, gives `bind_by_monotonic`
+    (one CLOCK_MONOTONIC for host and guest, which share a kernel and no time namespace); the
+    guest's hook acknowledges it and waits until then and its own 30 seconds after. Returns
+    (entry, monotonic bind deadline) to bind, or (None, reason) to go on with its entry as
+    before: no build, a stale place free, the build ended without a new entry, holding off,
+    late or unacknowledged, or the hold ran out. Each way on except "build-ended" records the
+    job as running on a stale entry.
+    """
+    instance = directory.name
+    identity = ci_tree.building()
+    if identity is None:
+        return None, None
+    try:
+        limit, seconds = ci_tree.stale_policy(host_config())
+    except (FleetError, OSError, ValueError):
+        limit, seconds = ci_tree.STALE_JOBS, ci_tree.HOLD_SECONDS
+    bind_by = None
+    while True:
+        if bind_by is not None and time.monotonic() >= bind_by:
+            ci_tree.take_stale(instance, identity, current.get("entry"))
+            return None, "hold-expired"
+        leased = ci_tree.refresh(instance, current)
+        if leased is not None:
+            if bind_by is None:
+                return leased, deadline
+            return leased, bind_by
+        if bind_by is not None and ci_tree.building() is None:
+            # Publication renames the entry in before the builder's unit ends: look once more.
+            leased = ci_tree.refresh(instance, current)
+            return (leased, bind_by) if leased is not None else (None, "build-ended")
+        taken = ci_tree.take_stale(instance, identity, current.get("entry"), limit)
+        if taken == "newer":
+            continue
+        if taken == "taken":
+            return None, "stale-place"
+        if taken == "ended":
+            return None, "build-ended"
+        if bind_by is None:
+            reason = "not-held" if seconds <= 0 else "late" if time.monotonic() >= deadline else None
+            if reason is None:
+                bind_by = time.monotonic() + seconds
+                atomic(directory / "control" / SHARED_TREE_ANSWER.format(request),
+                       dict(request=request, at=time.time(), refreshed=False, hold=True, bind_by_monotonic=bind_by,
+                            entry=current.get("entry"), build=identity,
+                            stale_jobs=len(ci_tree.stale_jobs(exclude=instance)), limit=limit), mode=0o644)
+                until = time.monotonic() + SHARED_TREE_ACK_SECONDS
+                while not acknowledged(directory, request) and time.monotonic() < until:
+                    time.sleep(.2)
+                if not acknowledged(directory, request):
+                    reason = "hold-unacknowledged"
+            if reason is not None:
+                ci_tree.take_stale(instance, identity, current.get("entry"))
+                return None, reason
+        time.sleep(max(0, min(SHARED_TREE_HOLD_POLL, bind_by - time.monotonic())))
+
+
+def refresh_shared_tree(directory, pid, request, deadline=None, hold=False, guest_deadline=None):
     """Bind the newest shared-tree entry over a running guest's lease, if a newer one exists.
 
     A guest's lease is taken when it is staged, and its job may start long after: an entry
@@ -459,36 +579,56 @@ def refresh_shared_tree(directory, pid, request, deadline=None):
     entry's commit into its own upper layer. The guest asks when its job starts, before any step
     reads the tree. The new entry is leased under the collection lock before it is bound, and
     the older lease stays until cleanup, since the older bind stays beneath the new one.
+    Nothing binds without the request's own `guest_deadline` (CLOCK_MONOTONIC) or within
+    SHARED_TREE_MARGIN of it: without one the host cannot know the guest is still waiting.
     """
     directory = Path(directory)
-    deadline = deadline if deadline is not None else time.time() + SHARED_TREE_REFRESH_SECONDS
+    deadline = deadline if deadline is not None else time.monotonic() + SHARED_TREE_REFRESH_SECONDS
     answer = dict(request=request, at=time.time(), refreshed=False)
     try:
+        guest_deadline = parse_deadline(guest_deadline)
+        if guest_deadline is not None:
+            deadline = min(deadline, guest_deadline - SHARED_TREE_MARGIN)
         native = read(directory / "native.json", {})
         current = native.get("shared_tree")
         if ci_tree.guest_bind(current) is None:
             answer["reason"] = "not-leased"
+        elif guest_deadline is None:
+            answer.update(reason="no-deadline", entry=current.get("entry"), commit=current.get("commit"))
         else:
             leased = ci_tree.refresh(directory.name, current)
+            held = None
+            if leased is None and hold:
+                leased, held = hold_for_entry(directory, request, current, deadline)
+                if leased is not None:
+                    deadline, held = held, None
             if leased is None:
-                answer.update(reason="newest", entry=current.get("entry"), commit=current.get("commit"))
-            elif time.time() >= deadline:
+                answer.update(reason=held or "newest", entry=current.get("entry"), commit=current.get("commit"))
+            elif time.monotonic() >= deadline:
                 # The guest may already be reading its entry; the extra lease ends at cleanup.
                 answer.update(reason="late", entry=current.get("entry"), commit=current.get("commit"))
             else:
                 run([sys.executable, "-m", "tauceti_fleet.native_runner", "inject", str(pid), leased["path"],
-                     repr(deadline)], timeout=max(1, deadline - time.time()) + 5)
-                native.setdefault("shared_tree_at_start", current)
-                native.update(shared_tree=leased, shared_tree_refreshed_at=time.time())
-                atomic(directory / "native.json", native)
+                     repr(deadline)], timeout=max(1, deadline - time.monotonic()) + 5)
+                # The mount has changed: say so whatever happens to the record below.
                 answer.update(refreshed=True, entry=leased["entry"], commit=leased.get("commit"),
                               previous=current.get("entry"))
-    except (FleetError, OSError, ValueError) as error:
-        answer["reason"] = "error: " + str(error)[:200]
-    try:
-        atomic(directory / "control" / SHARED_TREE_ANSWER.format(request), answer, mode=0o644)
-    except OSError:
-        pass
+                native.setdefault("shared_tree_at_start", current)
+                native.update(shared_tree=leased, shared_tree_refreshed_at=time.time())
+                try:
+                    atomic(directory / "native.json", native)
+                except OSError as error:
+                    answer["record_error"] = f"{type(error).__name__}: {error}"[:200]
+    except Exception as error:  # noqa: BLE001 - any failure must still answer, or a held guest waits on
+        answer["reason"] = "error: " + f"{type(error).__name__}: {error}"[:200]
+    # A held guest waits for this answer until its hold ends: retry a failed write briefly.
+    for attempt in range(5):
+        try:
+            atomic(directory / "control" / SHARED_TREE_ANSWER.format(request), answer, mode=0o644)
+            break
+        except OSError:
+            if attempt < 4:
+                time.sleep(1)
     return answer
 
 
@@ -533,7 +673,7 @@ def inject(pid, source, deadline=None):
     check(libc.syscall(442, tree, b"", 0x1000, ctypes.byref(attributes), ctypes.c_size_t(ctypes.sizeof(attributes))),
           "mount_setattr")
     check(libc.setns(mount, CLONE_NEWNS), "setns mount")
-    if deadline is not None and time.time() >= deadline:
+    if deadline is not None and time.monotonic() >= deadline:
         raise FleetError("Shared-tree refresh is too late; the guest keeps its entry")
     # move_mount(tree, "", AT_FDCWD, GUEST_PATH, MOVE_MOUNT_F_EMPTY_PATH): over the guest's bind.
     check(libc.syscall(429, tree, b"", -100, ci_tree.GUEST_PATH.encode(), 4), "move_mount")
@@ -844,15 +984,17 @@ def serve(directory, *, offline=False):
                         # Telemetry cannot kill useful work or block other slots.
                         lines, requests = [], []
                     history.extend(lines)
-                    for request in requests:
+                    for request, guest_deadline in requests:
                         if refreshes < SHARED_TREE_REFRESHES:
                             refreshes += 1
-                            waiting.append(request)
+                            waiting.append((request, guest_deadline, refreshes == 1))
                     if refreshing is not None and refreshing.poll() is not None:
                         refreshing = None
                     if refreshing is None and waiting and child.poll() is None:
                         try:
-                            refreshing = start_refresh(directory, child.pid, waiting.pop(0))
+                            request, guest_deadline, first = waiting.pop(0)
+                            refreshing = start_refresh(directory, child.pid, request, hold=first,
+                                                       guest_deadline=guest_deadline)
                         except OSError:
                             pass
                     for client in list(clients):
@@ -936,7 +1078,9 @@ def main():
         inject(int(sys.argv[2]), sys.argv[3], float(sys.argv[4]))
         return 0
     if sys.argv[1:2] == ["refresh"]:
-        refresh_shared_tree(sys.argv[2], int(sys.argv[3]), sys.argv[4], float(sys.argv[5]))
+        refresh_shared_tree(sys.argv[2], int(sys.argv[3]), sys.argv[4], float(sys.argv[5]),
+                            guest_deadline=None if sys.argv[6] == "none" else float(sys.argv[6]),
+                            hold=sys.argv[7:8] == ["hold"])
         return 0
     action, directory = sys.argv[1:]
     if action == "payload":

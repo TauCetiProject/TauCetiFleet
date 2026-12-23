@@ -410,6 +410,107 @@ class SlotGroups(unittest.TestCase):
         self.assertEqual(numbers(policy["workers"]), [1, 2, 3])
         self.assertEqual(policy["roadmap_focus"]["workers"], policy["workers"])
 
+    def test_progress_settings_reach_only_their_group_and_the_source_reaches_every_worker(self):
+        reports = dict(count=1, agent="codex", roles=["progress"], progress_strategy="threshold",
+                       progress_max_open=3, progress_skip=["Sandbox", "Drafts", "Sandbox"])
+        source = dict(progress_repo="operator/TauCetiProgress", progress_ref="0123456789abcdef" * 2 + "01234567")
+        store.atomic(store.config_dir() / "profiles.json", {
+            "reports": dict(github_account="operator", claude_billing="subscription",
+                            slots=[dict(count=2, agent="auto"), reports], **source),
+            "plain": dict(github_account="operator", claude_billing="subscription"),
+        })
+        store.update_host(worker_env={"A": "1"})
+        with patch.object(remote, "run", return_value=subprocess.CompletedProcess([], 1, stdout="")):
+            host.configure(dict(remote.profile("reports"), profile="reports", ci_allowed=False))
+            plain = remote.profile("plain")
+        _, workers = self.definitions()
+        own = {n: {k: v for k, v in w.items() if k.startswith("progress_")} for n, w in workers.items()}
+        self.assertEqual(own, {1: {}, 2: {}, 3: dict(progress_strategy="threshold", progress_max_open=3,
+                                                      progress_skip=["Drafts", "Sandbox"])})
+        for worker in workers.values():
+            self.assertEqual(worker["env"], {"A": "1", "TAUCETI_PROGRESS_REPO": source["progress_repo"],
+                                             "TAUCETI_PROGRESS_REF": source["progress_ref"],
+                                             host.SHARED_ATTEMPTS_ENV: str(store.state_dir() / "worker-attempts")})
+        store.update_host(workers_enabled=True)
+        path = store.config_dir() / "workers.toml"
+        before = path.read_text().split("\n\n")
+        edited = "1:codex:progress:progress_strategy=threshold:progress_max_open=3:progress_skip=Drafts"
+        result = host.rpc(dict(action="slots", groups=[slot_groups.parse("2:auto"), slot_groups.parse(edited)]))
+        self.assertEqual(result["slots"][1]["progress_skip"], ["Drafts"])
+        _, workers = self.definitions()
+        after = path.read_text().split("\n\n")
+        self.assertEqual([n for n, (old, new) in enumerate(zip(before, after, strict=True)) if old != new], [3])
+        self.assertEqual(workers[3]["progress_skip"], ["Drafts"])
+        with self.assertRaisesRegex(store.FleetError, "Drain"):
+            host.configure(dict(progress_ref="f" * 40))
+        store.update_host(workers_enabled=False)
+        # A profile without the two keys sends them empty, which returns the host to the worker's pin.
+        host.configure(dict(plain, slots=None))
+        _, workers = self.definitions()
+        self.assertFalse([k for w in workers.values() for k in w if k.startswith("progress_")])
+        shared = {"A": "1", host.SHARED_ATTEMPTS_ENV: str(store.state_dir() / "worker-attempts")}
+        self.assertEqual([w["env"] for w in workers.values()], [shared] * len(workers))
+
+    def test_rejected_progress_settings(self):
+        def group(**settings):
+            return dict(slots=[dict(count=1, **settings)])
+
+        rejected = [
+            group(roles=["review"], progress_strategy="threshold"), group(roles=["review", "fix"], progress_skip=["PDE"]),
+            group(roles=["roadmap"], progress_max_open=1), group(progress_strategy="due"), group(progress_strategy=["threshold"]),
+            group(progress_max_open=0), group(progress_max_open=True), group(progress_max_open="3"),
+            group(progress_skip="PDE"), group(progress_skip=["a/b"]), group(progress_skip=[3]), group(progress_poll=60),
+            dict(progress_repo="TauCetiProgress"), dict(progress_repo=["a/b"]), dict(progress_ref="main"),
+            dict(progress_ref="0123abc"),
+        ]
+        for shape in rejected:
+            with self.assertRaises(store.FleetError, msg=shape):
+                host.configure(shape)
+        self.assertFalse({"slots", "progress_repo", "progress_ref"} & set(store.host_config()))
+        # The worker environment and the profile key cannot both name the variable, set in either order.
+        host.set_worker_policy(dict(worker_env={"TAUCETI_PROGRESS_REF": "e" * 40}))
+        with self.assertRaisesRegex(store.FleetError, "worker environment"):
+            host.configure(dict(progress_ref="f" * 40))
+        host.set_worker_policy(dict(worker_env={"TAUCETI_PROGRESS_REF": None}))
+        host.configure(dict(progress_ref="f" * 40))
+        with self.assertRaisesRegex(store.FleetError, "worker environment"):
+            host.set_worker_policy(dict(worker_env={"TAUCETI_PROGRESS_REF": "e" * 40}))
+        self.assertNotIn("TAUCETI_PROGRESS_REF", store.host_config().get("worker_env") or {})
+        host.configure(dict(progress_ref=None))
+        host.configure(group(progress_strategy="threshold", roles=[]))
+        self.assertEqual(store.host_config()["slots"], [dict(count=1, progress_strategy="threshold")])
+        for text in ("1:codex:progress:review", "1:codex:progress:progress_poll=60", "1:codex:progress:progress_skip=A:progress_skip=B"):
+            with self.assertRaises(store.FleetError, msg=text):
+                slot_groups.parse(text)
+        self.assertEqual(slot_groups.parse("1::progress_strategy=threshold:progress_max_open=x"),
+                         dict(count=1, progress_strategy="threshold", progress_max_open="x"))
+
+    def test_a_progress_source_that_takes_the_worker_environment_over_its_limit_is_refused(self):
+        # The worker refuses a definition whose env table, each name and value plus two, is over 16 KiB.
+        # Fleet adds the shared attempt directory and the progress source to worker_env.
+        def size(env):
+            return sum(len(k) + len(v) + 2 for k, v in env.items())
+
+        ref = "0123456789abcdef" * 2 + "01234567"
+        added = size({host.SHARED_ATTEMPTS_ENV: str(store.state_dir() / "worker-attempts"), "TAUCETI_PROGRESS_REF": ref})
+        env = {f"E{n}": "x" * 4000 for n in range(4)}
+        # One byte over with the ref, and within the limit without it.
+        env["F"] = "x" * (16 * 1024 + 1 - size(env) - added - size({"F": ""}))
+        host.set_worker_policy(dict(worker_env=env))
+        _, workers = self.definitions()
+        self.assertEqual(size(workers[1]["env"]), 16 * 1024 + 1 - size({"TAUCETI_PROGRESS_REF": ref}))
+        with self.assertRaisesRegex(store.FleetError, "exceed 16 KB"):
+            host.configure(dict(progress_ref=ref))
+        self.assertNotIn("progress_ref", store.host_config())
+        host.set_worker_policy(dict(worker_env={"F": env["F"][1:]}))
+        host.configure(dict(progress_ref=ref))
+        _, workers = self.definitions()
+        self.assertEqual(size(workers[1]["env"]), 16 * 1024)
+        # With the ref saved, the worker_env change that crosses the limit is the one refused.
+        with self.assertRaisesRegex(store.FleetError, "exceed 16 KB"):
+            host.set_worker_policy(dict(worker_env={"F": env["F"]}))
+        self.assertEqual(store.host_config()["worker_env"]["F"], env["F"][1:])
+
     def test_a_reassigned_worker_waits_for_its_new_definition_before_admission(self):
         store.update_host(workers_enabled=True, max_workers=2)
         prefix = "fleet-" + store.host_config()["machine_id"][:8] + "-"
@@ -700,6 +801,42 @@ print(loads.call_count)
         roles = {wid.rsplit("-", 1)[1]: role for wid, role in host.written_roles().items()}
         self.assertEqual(roles["256"], ("auto", ["progress"]))
 
+    def test_progress_settings_survive_the_shared_layout_in_another_process_and_in_this_one(self):
+        store.update_host(workers_enabled=True, max_workers=8)
+        settings = ":progress_strategy=threshold:progress_max_open=3:progress_skip=Drafts,Sandbox"
+        host.rpc(dict(action="slots", groups=[slot_groups.parse("1:auto"), slot_groups.parse("2:codex:progress" + settings)]))
+        self.definitions()
+        # The group shrinks: worker 3 is outside every group and keeps its definition, disabled while it rests.
+        host.rpc(dict(action="slots", groups=[slot_groups.parse("1:auto"), slot_groups.parse("1:codex:progress" + settings)]))
+        _, workers = self.definitions()
+        progress = dict(progress_strategy="threshold", progress_max_open=3, progress_skip=["Drafts", "Sandbox"])
+        self.assertEqual({n: {k: w[k] for k in progress if k in w} for n, w in workers.items()},
+                         {1: {}, 2: progress, 3: progress})
+        path = store.config_dir() / "workers.toml"
+        text, signature = path.read_text(), host.manifest_signature()
+        summary = store.read(store.state_dir() / "worker-summary.json")
+        self.assertEqual(summary["workers"][2], dict(id=workers[3]["id"], agent="codex", only=["progress"], enabled=False,
+                                                      **progress))
+        writer = """
+import tomllib
+from unittest.mock import patch
+from tauceti_fleet import host, store
+with patch("tomllib.loads", side_effect=tomllib.loads) as loads:
+    plan, _ = host.worker_plan(store.host_config())
+    host.worker_config(store.host_config())
+print(loads.call_count, [group for _, _, group in plan])
+"""
+        result = subprocess.run([sys.executable, "-c", writer], cwd=Path(__file__).parents[1],
+                                capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout.split(None, 1), ["0", "[0, 1, None]\n"])
+        self.assertEqual((path.read_text(), host.manifest_signature()), (text, signature))
+        host._written.update(key=None)
+        with patch("tomllib.loads", side_effect=tomllib.loads) as loads:
+            ids = host.worker_config(store.host_config())
+        self.assertEqual(loads.call_count, 0)
+        self.assertEqual(len(ids), 2)
+        self.assertEqual((path.read_text(), host.manifest_signature()), (text, signature))
+
     def test_forgejo_routing_takes_the_last_admissions_and_keeps_their_group(self):
         host.configure(dict(slots=MIXED))
         store.update_host(forgejo_workers=2)
@@ -709,6 +846,20 @@ print(loads.call_count)
         for n in routed:
             self.assertEqual((workers[n]["github"], workers[n]["new_pr_forge"]), (False, "forgejo"))
         self.assertEqual({n: self.shape(workers)[n] for n in routed}, {5: ("auto", ""), 8: ("claude", "review")})
+
+    def test_a_routed_progress_slot_keeps_its_progress_settings_and_source(self):
+        source = dict(progress_repo="operator/TauCetiProgress", progress_ref="0123456789abcdef" * 2 + "01234567")
+        reports = dict(count=2, agent="codex", roles=["progress"], progress_strategy="threshold", progress_skip=["Drafts"])
+        host.configure(dict(slots=[dict(count=2, agent="auto"), reports], **source))
+        store.update_host(max_workers=4, forgejo_workers=4)
+        _, workers = self.definitions()
+        env = {"TAUCETI_PROGRESS_REPO": source["progress_repo"], "TAUCETI_PROGRESS_REF": source["progress_ref"],
+               host.SHARED_ATTEMPTS_ENV: str(store.state_dir() / "worker-attempts")}
+        for n, worker in workers.items():
+            self.assertEqual((worker["github"], worker["forgejo"], worker["new_pr_forge"], worker["env"]),
+                             (False, True, "forgejo", env))
+            own = {k: worker[k] for k in ("progress_strategy", "progress_skip") if k in worker}
+            self.assertEqual(own, dict(progress_strategy="threshold", progress_skip=["Drafts"]) if n > 2 else {})
 
     def test_forgejo_routing_counts_back_from_the_last_worker_the_ceiling_admits(self):
         def routed():

@@ -206,6 +206,8 @@ Claude or Codex subscriptions; each applies to every worker slot:
 | `agent` | `claude`, `codex`, or `auto` (the worker chooses per round); `codex` and `auto` require `subscription`, and `auto` excludes `author_model` and `author_effort` | `claude` |
 | `sandbox` | `host` or `bubble`. The worker runs only review rounds in Bubble and refuses work rounds there, so a `bubble` profile authors nothing. Bubble containers run under the Incus daemon, outside the worker slice, so its memory ceiling and CPU weight do not apply to them and host headroom at admission is their only bound; `doctor` warns | `host` |
 | `pace` | Subscription pacing curve as `time%:budget%` points | the worker's curve |
+| `progress_repo` | The TauCetiProgress repository progress rounds run, as `OWNER/NAME`; added to each worker's `env` as `TAUCETI_PROGRESS_REPO` | the worker's pin |
+| `progress_ref` | The revision of it, as a full commit id; written as `TAUCETI_PROGRESS_REF` | the worker's pin |
 
 A subscription profile carries no model credential. Sign in to `claude` or
 `codex` as the host account before enabling workers; each worker copies that
@@ -880,9 +882,23 @@ schedule, disk or drain pause keeps while it lasts and a restarted controller re
 stale CI runner list holds admission below the memory allowance during a shortfall, cuts are
 from the held count.
 
-Host memory pressure acts on the same allowance, with the available-memory reserve above as its
-floor. The controller reads the "full" line of `/proc/pressure/memory` (the share of time every
-non-idle task stalled on memory) each pass. When its 60-second average is at or above 10% and
+Memory pressure acts on the same allowance, with the available-memory reserve above as its
+floor. Each pass the controller reads two "full" PSI lines (the share of time every non-idle task
+in scope stalled on memory): Fleet's own slice's (`memory.pressure` of `tauceti-fleet.slice`
+under the user manager, which holds the CI and the workers; found from systemd's
+`ControlGroup`, else from the user manager the controller runs under) and the host's
+(`/proc/pressure/memory`, other users' processes included). The slice's reading acts, so
+another user's stall does not cut the workers: on chungus5 on 23 Dec 2026 another user's
+parallel Lake build kept the host at 10 to 12% while the workers slice was at 0.02%, and the
+host reading had cut 35 workers to 4. The host's reading acts instead when it is high (10% or
+more, below) and would act more strongly than the slice's (a confirmed cut before a hold, then
+the higher 60-second average), and either available memory is under one and a half times the
+reserve or the slice's own pressure is outside its low band (3% or more, below): our own CI can
+stall the host more than the slice's "full" line shows, and a host near its reserve is short for
+everyone. Once the host's reading acts, available memory must clear one and three quarters of
+the reserve before the slice's reading takes over again, so memory at the edge does not
+alternate cuts with growth; a restarted controller keeps which reading acted last. Without a reading of the slice the host's reading acts alone. The rules
+below apply to whichever reading acts. When its 60-second average is at or above 10% and
 the 10-second average is too, the allowance is cut at once by avg60 / 40 of itself, rounded up
 (a quarter at 10%, at most half from 20%), and again every 30 seconds while both stay there;
 no pressure cut comes within 30 seconds of the last one, and a restarted controller resumes
@@ -897,10 +913,14 @@ whole footprints of headroom above the reserve. tauchonki ran all 60 workers at 
 for hours on 20 Dec 2026 with no OOM, but under a strict hold it sat at 10 of 60 while avg60
 was 5 to 7%. With both averages
 below 3% available memory alone decides, as above. A full allowance is left alone below 10%.
-Without a reading (no PSI support, an unreadable or malformed file) the rule above applies
-unchanged. The reason names the pressure, for example `host memory pressure high: 40.0 GiB
-available against a 20.0 GiB reserve at 2.0 GiB per worker, memory pressure 20.0% (PSI full
-avg60); 30 of 60 workers allowed`, and the decision records the reading as `memory_psi`. The
+Without either reading (no PSI support, unreadable or malformed files) the rule above applies
+unchanged. The reason names the reading that acted first and the other after it, for example
+`fleet memory pressure high: 40.0 GiB available against a 20.0 GiB reserve at 2.0 GiB per
+worker, fleet memory pressure 20.0% (PSI full avg60, host 4.0%); 30 of 60 workers allowed`, or
+`host memory pressure high: ... host memory pressure 20.0% (PSI full avg60, fleet 5.0%); ...`
+(`fleet slice unreadable` when it had no reading). The decision records the acting reading as
+`memory_psi`, where it came from as `memory_psi_source` (`fleet` or `host`), and both readings
+as `fleet_memory_psi` and `host_memory_psi`. The
 levels come from 20 Dec 2026: avg60 sat at 3 to 9% on tauchonki and chungus4 in normal
 running and at 15 to 34% on chungus5 with all 35 workers admitted on more than 20 GiB
 available; at 22 to 27% on chungus4 the shortfall cut alone took 2 minutes to go from 28 to
@@ -1390,6 +1410,24 @@ keys of its workers' definitions and holds every group to the profile's other
 keys: API billing admits only `claude` groups, and an `auto` group excludes
 `author_model` and `author_effort`. `doctor` checks the agent CLI of every group.
 
+A group whose phases include `progress` can also carry the worker's progress
+report settings, which Fleet writes under the same names on that group's
+workers:
+
+```json
+{"count": 1, "agent": "codex", "roles": ["progress"],
+ "progress_strategy": "threshold", "progress_max_open": 3, "progress_skip": ["Sandbox"]}
+```
+
+`progress_strategy` takes `threshold`, `progress_max_open` a positive integer,
+and `progress_skip` a list of roadmap directory names; the worker's reference
+describes each. They need a TauCetiWorker release that reads these keys (an
+older one refuses the whole `workers.toml`) and, for `threshold`, a
+`progress_ref` whose `plan` has the strategy. `progress_repo` and `progress_ref`
+are profile keys and apply to every worker on the host. The longest wait
+between two `threshold` plans is the worker's `TAUCETI_PROGRESS_POLL`, set
+with `workers --env`.
+
 The same list can be read and replaced on a running host, without a drain:
 
 ```sh
@@ -1398,16 +1436,19 @@ tauceti-fleet slots big-server --group 4:auto --group 4:claude:review --group 1:
 tauceti-fleet slots big-server --clear    # every slot alike again
 ```
 
-Each `--group` is `COUNT:AGENT[:ROLE,ROLE...]`; an empty agent, as in
-`2::review`, keeps the profile's. The groups given replace the saved list.
+Each `--group` is `COUNT:AGENT[:ROLE,ROLE...][:KEY=VALUE...]`; an empty agent,
+as in `2::review`, keeps the profile's. A further setting follows as
+`KEY=VALUE`, a list joined by commas:
+`1:codex:progress:progress_strategy=threshold:progress_skip=Sandbox,Drafts`.
+The groups given replace the saved list.
 Repeating `add` applies the profile's `slots` the same way when the profile has
 the key, and leaves the host's groups alone when it does not.
 
 Worker ids stay positional (`fleet-<machine>-<n>`). An edit keeps every worker
 in a group that still describes it and rewrites only the definitions that
 change group: going from the profile above to the command above rewrites two of
-the nine. The worker manager restarts a worker whose `agent` or `only` changed
-once its round in flight finishes. Fleet admits a
+the nine. The worker manager restarts a worker whose `agent`, `only` or
+progress setting changed once its round in flight finishes. Fleet admits a
 worker whose agent or phases were rewritten, including by `--clear`, only once
 its live status shows the new ones, so one that has not started yet waits for
 its first pass after it does.
@@ -1974,7 +2015,9 @@ Set an environment variable for every worker with `tauceti-fleet workers HOST --
 and remove one with `--unset-env NAME`; both repeat. The host stores them as `worker_env` and
 writes them into each generated worker definition's `env` table, so they survive the controller
 regenerating `workers.toml` on start. Hand edits to that table do not. Workers pick up the change
-between rounds. Names the worker or Fleet sets (`TAUCETI_FLEET_*`, the worker slice, state and
+between rounds. The worker refuses to load a definition whose `env` table is over 16 KiB (each name
+and value plus two), so Fleet refuses a `--env`, `progress_repo` or `progress_ref` change that would
+take `worker_env` and the variables Fleet adds to it past that. Names the worker or Fleet sets (`TAUCETI_FLEET_*`, the worker slice, state and
 runtime directories, OOM score, grant ledger `TAUCETI_BUDGET_DIR`, GitHub state service,
 `GH_TOKEN`, `GH_CONFIG_DIR`, `PATH`), the stores Fleet reads (`TAUCETI_ACTIVITY_DIR`,
 `TAUCETI_GITHUB_SHARED_DIR`, `XDG_STATE_HOME`) and the login locations `CLAUDE_CONFIG_DIR`,

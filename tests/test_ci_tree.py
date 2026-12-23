@@ -502,7 +502,7 @@ class Pool(unittest.TestCase):
         newer = self.entry("20261125T020000Z")
         calls = []
         with patch.object(native_runner, "run", side_effect=lambda args, **kw: calls.append([str(a) for a in args])):
-            answer = native_runner.refresh_shared_tree(directory, 4242, "ab" * 8)
+            answer = native_runner.refresh_shared_tree(directory, 4242, "ab" * 8, guest_deadline=time.monotonic() + 3600)
         self.assertEqual([c[:6] for c in calls], [[sys.executable, "-m", "tauceti_fleet.native_runner", "inject", "4242",
                                                     str(ci_tree.root() / "entries" / newer)]])
         self.assertEqual((answer["refreshed"], answer["entry"], answer["previous"]), (True, newer, first["entry"]))
@@ -514,7 +514,7 @@ class Pool(unittest.TestCase):
         self.assertEqual(ci_tree.leases(first["entry"]), [INSTANCE])
         # Asked again with nothing newer: nothing to bind.
         with patch.object(native_runner, "run") as again:
-            answer = native_runner.refresh_shared_tree(directory, 4242, "cd" * 8)
+            answer = native_runner.refresh_shared_tree(directory, 4242, "cd" * 8, guest_deadline=time.monotonic() + 3600)
             again.assert_not_called()
         self.assertEqual((answer["refreshed"], answer["reason"], answer["entry"]), (False, "newest", newer))
 
@@ -522,7 +522,7 @@ class Pool(unittest.TestCase):
         self.entry("20261125T010000Z")
         directory = self.guest(None)
         with patch.object(native_runner, "run") as runner:
-            self.assertEqual(native_runner.refresh_shared_tree(directory, 1, "ab" * 8)["reason"], "not-leased")
+            self.assertEqual(native_runner.refresh_shared_tree(directory, 1, "ab" * 8, guest_deadline=time.monotonic() + 3600)["reason"], "not-leased")
             runner.assert_not_called()
         (directory / "native.json").unlink()
         shutil.rmtree(directory)
@@ -530,7 +530,7 @@ class Pool(unittest.TestCase):
         directory = self.guest(first)
         self.entry("20261125T020000Z")
         with patch.object(native_runner, "run", side_effect=FleetError("python3 exited 1")):
-            answer = native_runner.refresh_shared_tree(directory, 1, "ab" * 8)
+            answer = native_runner.refresh_shared_tree(directory, 1, "ab" * 8, guest_deadline=time.monotonic() + 3600)
         self.assertFalse(answer["refreshed"])
         self.assertIn("python3 exited 1", answer["reason"])
         # The guest still uses its first entry, so the record keeps it.
@@ -542,10 +542,303 @@ class Pool(unittest.TestCase):
         directory = self.guest(first)
         self.entry("20261125T020000Z")
         with patch.object(native_runner, "run") as runner:
-            answer = native_runner.refresh_shared_tree(directory, 1, "ab" * 8, deadline=time.time() - 1)
+            answer = native_runner.refresh_shared_tree(directory, 1, "ab" * 8, deadline=time.monotonic() - 1, guest_deadline=time.monotonic() + 3600)
             runner.assert_not_called()
         self.assertEqual((answer["refreshed"], answer["reason"]), (False, "late"))
         self.assertEqual(store.read(directory / "native.json")["shared_tree"], first)
+
+    def test_stale_policy_defaults_and_overrides(self):
+        self.assertEqual(ci_tree.stale_policy({}), (ci_tree.STALE_JOBS, ci_tree.HOLD_SECONDS))
+        self.assertEqual(ci_tree.stale_policy(dict(ci_shared_tree_stale_jobs=0, ci_shared_tree_hold_seconds=0)), (0, 0))
+        self.assertEqual(ci_tree.stale_policy(dict(ci_shared_tree_stale_jobs=7, ci_shared_tree_hold_seconds=600.5)),
+                         (7, 600.5))
+        for bad in (-1, True, "4", 2.5, None):
+            self.assertEqual(ci_tree.stale_policy(dict(ci_shared_tree_stale_jobs=bad))[0], ci_tree.STALE_JOBS, bad)
+        for bad in (-1, 3601, True, "60", float("nan"), float("inf"), 10**400):
+            self.assertEqual(ci_tree.stale_policy(dict(ci_shared_tree_hold_seconds=bad))[1], ci_tree.HOLD_SECONDS, bad)
+
+    def test_building_needs_a_recorded_unit_systemd_reports_active(self):
+        self.assertIsNone(ci_tree.building())
+        store.atomic(ci_tree.root() / "builder.json", dict(unit="u.service", identity="build-a"))
+        with patch.object(ci_tree, "run", return_value=subprocess.CompletedProcess([], 0, "active\n", "")):
+            self.assertEqual(ci_tree.building(), "build-a")
+        # Stopped, or an inconclusive answer: no build to hold jobs for.
+        for code in (3, 1):
+            with patch.object(ci_tree, "run", return_value=subprocess.CompletedProcess([], code, "", "")):
+                self.assertIsNone(ci_tree.building(), code)
+
+    def test_stale_places_count_running_jobs_and_are_released(self):
+        entry = self.entry("20261125T010000Z")
+        store.atomic(ci_tree.root() / "builder.json", dict(unit="u.service", identity="build-a"))
+        for name in (INSTANCE, OTHER):
+            self.instance(name)
+        self.assertEqual(ci_tree.take_stale(INSTANCE, "build-a", entry, 1), "taken")
+        # Taking again is idempotent for the same guest; another guest finds the place full.
+        self.assertEqual(ci_tree.take_stale(INSTANCE, "build-a", entry, 1), "taken")
+        self.assertEqual(ci_tree.take_stale(OTHER, "build-a", entry, 1), "full")
+        self.assertEqual(ci_tree.take_stale(OTHER, "build-b", entry, 1), "ended")
+        self.assertEqual(ci_tree.stale_jobs(), [INSTANCE])
+        self.assertEqual(ci_tree.status()["stale_jobs"], 1)
+        # Without a limit (a job going on unheld) only the build's end refuses the record.
+        self.assertEqual(ci_tree.take_stale(OTHER, "build-a", entry), "taken")
+        self.assertEqual(ci_tree.take_stale(OTHER, "build-b", entry), "ended")
+        ci_tree.release(OTHER)
+        self.assertEqual(ci_tree.stale_jobs(), [INSTANCE])
+        # A newer entry: the job should take it, not a stale place.
+        self.entry("20261125T020000Z")
+        self.assertEqual(ci_tree.take_stale(OTHER, "build-a", entry, 5), "newer")
+        # A job whose supervisor recorded its end no longer counts, before cleanup releases it.
+        (store.state_dir() / "vms" / INSTANCE / "native-result.json").write_text("{}")
+        self.assertEqual(ci_tree.stale_jobs(), [])
+        # A guest whose directory is gone does not count either, and collection drops its record.
+        shutil.rmtree(store.state_dir() / "vms" / INSTANCE)
+        self.assertTrue((ci_tree.root() / "stale" / INSTANCE).exists())
+        ci_tree.collect()
+        self.assertFalse((ci_tree.root() / "stale" / INSTANCE).exists())
+        with self.assertRaises(FleetError):
+            ci_tree.take_stale("../x", "build-a", entry, 1)
+
+    def test_an_unchanged_build_forgets_its_stale_records_and_takes_no_more(self):
+        entry = self.entry("20261125T010000Z")
+        for name in (INSTANCE, OTHER):
+            self.instance(name)
+        store.atomic(ci_tree.root() / "builder.json", dict(unit="u.service", identity="build-b"))
+        ci_tree.take_stale(OTHER, "build-b", entry)
+        directory = ci_tree.root() / "staging" / "build-a"
+        directory.mkdir()
+        store.atomic(directory / "build-result.json", dict(outcome="unchanged", commit=COMMIT))
+        store.atomic(ci_tree.root() / "builder.json", dict(unit="u.service", identity="build-a", directory=str(directory)))
+        ci_tree.take_stale(INSTANCE, "build-a", entry)
+        with patch.object(ci_tree, "unit_active", return_value=False):
+            self.assertEqual(ci_tree.finish(), "unchanged")
+        self.assertEqual(ci_tree.stale_jobs(), [OTHER])
+        # A reservation for the finished build that comes late is refused, not recorded, even
+        # the unconditional one of a job going on unheld.
+        self.assertEqual(ci_tree.take_stale(INSTANCE, "build-a", entry, 5), "ended")
+        self.assertEqual(ci_tree.take_stale(INSTANCE, "build-a", entry), "ended")
+        self.assertEqual(ci_tree.stale_jobs(), [OTHER])
+
+    def held_guest(self, acknowledge=True):
+        self.entry("20261125T010000Z")
+        first = ci_tree.lease(INSTANCE)
+        directory = self.guest(first)
+        store.atomic(ci_tree.root() / "builder.json", dict(unit="u.service", identity="build-a"))
+        # Another guest already runs a job on the stale entry: with limit 1, this one must hold.
+        self.instance(OTHER)
+        ci_tree.take_stale(OTHER, "build-a", first["entry"])
+        store.update_host(ci_shared_tree_stale_jobs=1, ci_shared_tree_hold_seconds=600)
+        if acknowledge:
+            # The guest's hook acknowledges a hold as soon as it reads it, in events.jsonl.
+            self.guest_writes(directory, dict(kind="shared_tree_hold_ack", request="ab" * 8))
+        return first, directory
+
+    def guest_writes(self, directory, record):
+        with (directory / "control/events.jsonl").open("a") as stream:
+            stream.write(json.dumps(record) + "\n")
+
+    def answer_file(self, directory, request):
+        return store.read(directory / f"control/shared-tree-lease-{request}.json")
+
+    def clock(self, on_sleep=None):
+        """A monotonic clock that the patched sleep advances, so bounds are tested without waiting."""
+        now = [1000.0]
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            now[0] += seconds
+            if on_sleep:
+                on_sleep(len(sleeps))
+        patches = (patch.object(native_runner.time, "sleep", side_effect=sleep),
+                   patch.object(native_runner.time, "monotonic", side_effect=lambda: now[0]))
+        for item in patches:
+            item.start()
+            self.addCleanup(item.stop)
+        return sleeps
+
+    def test_job_start_without_a_build_never_holds(self):
+        first, directory = self.held_guest()
+        sleeps = self.clock()
+        with patch.object(ci_tree, "building", return_value=None):
+            answer = native_runner.refresh_shared_tree(directory, 1, "ab" * 8, hold=True, guest_deadline=time.monotonic() + 3600)
+        self.assertEqual((answer["refreshed"], answer["reason"], sleeps), (False, "newest", []))
+        self.assertEqual(ci_tree.stale_jobs(), [OTHER])
+
+    def test_job_start_takes_a_free_stale_place_without_holding(self):
+        first, directory = self.held_guest()
+        store.update_host(ci_shared_tree_stale_jobs=2)
+        sleeps = self.clock()
+        with patch.object(ci_tree, "building", return_value="build-a"):
+            answer = native_runner.refresh_shared_tree(directory, 1, "ab" * 8, hold=True, guest_deadline=time.monotonic() + 3600)
+        self.assertEqual((answer["refreshed"], answer["reason"], sleeps), (False, "stale-place", []))
+        self.assertEqual(sorted(ci_tree.stale_jobs()), sorted([INSTANCE, OTHER]))
+
+    def test_a_later_request_is_never_held(self):
+        first, directory = self.held_guest()
+        sleeps = self.clock()
+        with patch.object(ci_tree, "building", return_value="build-a"):
+            answer = native_runner.refresh_shared_tree(directory, 1, "ab" * 8, guest_deadline=time.monotonic() + 3600)
+        self.assertEqual((answer["reason"], sleeps), ("newest", []))
+
+    def test_a_held_job_binds_the_entry_once_it_publishes(self):
+        first, directory = self.held_guest()
+        seen = []
+
+        def publish(count):
+            seen.append(self.answer_file(directory, "ab" * 8))
+            if count == 2:
+                self.newer = self.entry("20261125T020000Z")
+        self.clock(publish)
+        calls = []
+        with patch.object(ci_tree, "building", return_value="build-a"), \
+                patch.object(native_runner, "run", side_effect=lambda args, **kw: calls.append((args, kw))):
+            answer = native_runner.refresh_shared_tree(directory, 4242, "ab" * 8, hold=True, guest_deadline=time.monotonic() + 3600)
+        self.assertTrue(seen[0]["hold"])
+        self.assertEqual((seen[0]["stale_jobs"], seen[0]["limit"], seen[0]["build"]), (1, 1, "build-a"))
+        self.assertEqual(seen[0]["bind_by_monotonic"], 1600)
+        self.assertEqual((answer["refreshed"], answer["entry"]), (True, self.newer))
+        self.assertFalse(answer.get("hold"))
+        # Bound by the hold's monotonic end, not 20 s after the request.
+        self.assertEqual(float(calls[0][0][-1]), 1600)
+        self.assertEqual(ci_tree.stale_jobs(), [OTHER])
+
+    def test_an_entry_published_while_taking_a_place_is_bound_not_skipped(self):
+        first, directory = self.held_guest()
+        store.update_host(ci_shared_tree_stale_jobs=5)
+        take = ci_tree.take_stale
+
+        def publish_first(*args, **kwargs):
+            if not (ci_tree.root() / "published").exists():
+                (ci_tree.root() / "published").touch()
+                self.newer = self.entry("20261125T020000Z")
+            return take(*args, **kwargs)
+        self.clock()
+        calls = []
+        with patch.object(ci_tree, "building", return_value="build-a"), \
+                patch.object(ci_tree, "take_stale", side_effect=publish_first), \
+                patch.object(native_runner, "run", side_effect=lambda args, **kw: calls.append(args)):
+            answer = native_runner.refresh_shared_tree(directory, 4242, "ab" * 8, hold=True, guest_deadline=time.monotonic() + 3600)
+        self.assertEqual((answer["refreshed"], answer["entry"]), (True, self.newer))
+        self.assertEqual(ci_tree.stale_jobs(), [OTHER])
+
+    def test_a_held_job_goes_on_when_the_build_ends_without_an_entry(self):
+        first, directory = self.held_guest()
+        builds = iter(["build-a", None])
+        self.clock()
+        with patch.object(ci_tree, "building", side_effect=lambda: next(builds)), \
+                patch.object(native_runner, "run") as runner:
+            answer = native_runner.refresh_shared_tree(directory, 1, "ab" * 8, hold=True, guest_deadline=time.monotonic() + 3600)
+            runner.assert_not_called()
+        self.assertEqual((answer["refreshed"], answer["reason"], answer["entry"]), (False, "build-ended", first["entry"]))
+        self.assertEqual(ci_tree.stale_jobs(), [OTHER])
+
+    def test_a_held_job_takes_a_place_another_job_frees(self):
+        first, directory = self.held_guest()
+        self.clock(lambda count: ci_tree.release(OTHER) if count == 2 else None)
+        with patch.object(ci_tree, "building", return_value="build-a"):
+            answer = native_runner.refresh_shared_tree(directory, 1, "ab" * 8, hold=True, guest_deadline=time.monotonic() + 3600)
+        self.assertEqual(answer["reason"], "stale-place")
+        self.assertEqual(ci_tree.stale_jobs(), [INSTANCE])
+
+    def test_a_hold_is_bounded_and_then_goes_on_as_before(self):
+        first, directory = self.held_guest()
+        sleeps = self.clock()
+        with patch.object(ci_tree, "building", return_value="build-a"), patch.object(native_runner, "run") as runner:
+            answer = native_runner.refresh_shared_tree(directory, 1, "ab" * 8, hold=True, guest_deadline=time.monotonic() + 3600)
+            runner.assert_not_called()
+        self.assertEqual(answer["reason"], "hold-expired")
+        self.assertAlmostEqual(sum(sleeps), 600, delta=1)
+        self.assertLessEqual(max(sleeps), native_runner.SHARED_TREE_HOLD_POLL)
+        # It runs on the stale entry now, so it counts against the limit.
+        self.assertEqual(sorted(ci_tree.stale_jobs()), sorted([INSTANCE, OTHER]))
+
+    def test_an_unacknowledged_hold_never_binds(self):
+        # The guest stopped waiting before the hold came, or its hook predates holds.
+        first, directory = self.held_guest(acknowledge=False)
+        sleeps = self.clock(lambda count: self.entry("20261125T020000Z") if count == 3 else None)
+        with patch.object(ci_tree, "building", return_value="build-a"), patch.object(native_runner, "run") as runner:
+            answer = native_runner.refresh_shared_tree(directory, 1, "ab" * 8, hold=True, guest_deadline=time.monotonic() + 3600)
+            runner.assert_not_called()
+        self.assertEqual((answer["refreshed"], answer["reason"]), (False, "hold-unacknowledged"))
+        self.assertAlmostEqual(sum(sleeps), native_runner.SHARED_TREE_ACK_SECONDS, delta=0.5)
+        self.assertEqual(sorted(ci_tree.stale_jobs()), sorted([INSTANCE, OTHER]))
+
+    def test_a_late_request_is_not_held(self):
+        first, directory = self.held_guest()
+        sleeps = self.clock()
+        with patch.object(ci_tree, "building", return_value="build-a"):
+            answer = native_runner.refresh_shared_tree(directory, 1, "ab" * 8, deadline=time.monotonic() - 1, hold=True, guest_deadline=time.monotonic() + 3600)
+        self.assertEqual((answer["reason"], sleeps), ("late", []))
+        self.assertFalse(self.answer_file(directory, "ab" * 8).get("hold"))
+        self.assertIn(INSTANCE, ci_tree.stale_jobs())
+
+    def test_the_guests_own_deadline_bounds_the_host(self):
+        # A request the supervisor dispatched late: its 20 s are left, but the guest's wait is not.
+        self.entry("20261125T010000Z")
+        first = ci_tree.lease(INSTANCE)
+        directory = self.guest(first)
+        self.entry("20261125T020000Z")
+        with patch.object(native_runner, "run") as runner:
+            answer = native_runner.refresh_shared_tree(directory, 1, "ab" * 8, guest_deadline=time.monotonic() + 1)
+            runner.assert_not_called()
+        self.assertEqual((answer["refreshed"], answer["reason"]), (False, "late"))
+        # Without the guest's deadline (a request the supervisor could not parse one from, or a
+        # hook from before deadlines) the host cannot know the guest still waits: no bind, no hold.
+        with patch.object(native_runner, "run") as runner, patch.object(ci_tree, "building") as building:
+            answer = native_runner.refresh_shared_tree(directory, 1, "cd" * 8, hold=True)
+            runner.assert_not_called()
+            building.assert_not_called()
+        self.assertEqual((answer["refreshed"], answer["reason"]), (False, "no-deadline"))
+        answer = native_runner.refresh_shared_tree(directory, 1, "ef" * 8, guest_deadline=float("nan"))
+        self.assertEqual((answer["refreshed"], answer["reason"]), (False, "no-deadline"))
+
+    def test_a_bind_is_reported_even_if_its_record_fails(self):
+        self.entry("20261125T010000Z")
+        first = ci_tree.lease(INSTANCE)
+        directory = self.guest(first)
+        newer = self.entry("20261125T020000Z")
+        written = native_runner.atomic
+
+        def fail_native(path, *args, **kwargs):
+            if Path(path).name == "native.json":
+                raise OSError("disk full")
+            return written(path, *args, **kwargs)
+        with patch.object(native_runner, "run"), patch.object(native_runner, "atomic", side_effect=fail_native):
+            answer = native_runner.refresh_shared_tree(directory, 1, "ab" * 8, guest_deadline=time.monotonic() + 3600)
+        self.assertEqual((answer["refreshed"], answer["entry"]), (True, newer))
+        self.assertIn("disk full", answer["record_error"])
+        self.assertTrue(self.answer_file(directory, "ab" * 8)["refreshed"])
+
+    def test_collection_forgets_an_unchanged_builds_records_finish_left(self):
+        entry = self.entry("20261125T010000Z")
+        for name in (INSTANCE, OTHER):
+            self.instance(name)
+        store.atomic(ci_tree.root() / "builder.json", dict(unit="u.service", identity="build-a"))
+        ci_tree.take_stale(INSTANCE, "build-a", entry)
+        store.atomic(ci_tree.root() / "builder.json", dict(unit="u.service", identity="build-b"))
+        ci_tree.take_stale(OTHER, "build-b", entry)
+        # finish() recorded the outcome and stopped before forgetting build-a's records.
+        store.atomic(ci_tree.root() / "builder.json", dict(unit=None, identity="build-a", last_outcome="unchanged"))
+        ci_tree.collect()
+        self.assertEqual(ci_tree.stale_jobs(), [OTHER])
+
+    def test_any_failure_still_answers_the_guest(self):
+        first, directory = self.held_guest()
+        with patch.object(ci_tree, "building", side_effect=TypeError("unexpected")):
+            answer = native_runner.refresh_shared_tree(directory, 1, "ab" * 8, hold=True, guest_deadline=time.monotonic() + 3600)
+        self.assertEqual(self.answer_file(directory, "ab" * 8)["reason"], answer["reason"])
+        self.assertIn("TypeError", answer["reason"])
+        self.assertFalse(answer["refreshed"])
+
+    def test_hold_seconds_zero_turns_holding_off(self):
+        first, directory = self.held_guest()
+        store.update_host(ci_shared_tree_hold_seconds=0)
+        sleeps = self.clock()
+        with patch.object(ci_tree, "building", return_value="build-a"):
+            answer = native_runner.refresh_shared_tree(directory, 1, "ab" * 8, hold=True, guest_deadline=time.monotonic() + 3600)
+        self.assertEqual((answer["reason"], sleeps), ("not-held", []))
+        self.assertFalse(self.answer_file(directory, "ab" * 8).get("hold"))
+        self.assertIn(INSTANCE, ci_tree.stale_jobs())
 
     def test_inject_refuses_anything_but_a_pool_entry(self):
         with self.assertRaises(FleetError):
