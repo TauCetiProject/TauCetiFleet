@@ -36,8 +36,8 @@ from . import (
     vm,
     worker_view,
 )
-from .capabilities import (GIB, clean_file_bytes, doctor, host_memory_psi, memory_pressure, resources, task_observation,
-                           worker_data_root, worker_memory)
+from .capabilities import (GIB, clean_file_bytes, doctor, fleet_memory_psi, host_memory_psi, memory_pressure, resources,
+                           task_observation, worker_data_root, worker_memory)
 from .process import executable, run
 from .report import snapshot
 from .store import (
@@ -2093,8 +2093,24 @@ FOOTPRINT_MIN_ROUNDS = 4
 # the normal level, so PSI alone moves the allowance only for the pressure that has been costing
 # rounds; a host whose PSI never falls below PSI_GROW keeps what it has instead of growing.
 # An unreadable or unparsable PSI file leaves the MemAvailable rule alone.
+# Which reading acts (admission_psi): the "full" PSI of Fleet's own slice (tauceti-fleet.slice,
+# its CI and workers) first, so another user's stall does not cut our workers. On chungus5,
+# 23 Dec 2026 14:51 to 14:56 AEDT, host full avg60 was 10 to 12% and another user's parallel
+# Lake build (uid 1010) was 15% while all of user@1003 was 0.07% and the workers slice 0.02%,
+# with 54 GiB available against a 20 GiB reserve; the host reading cut 35 workers to 4 and rounds
+# fell from 16 to 2 a half hour. The host's reading still acts when it is high and either
+# MemAvailable is within PSI_NEAR_RESERVE of the reserve or Fleet's own reading is above its low
+# band: on 20 and 21 Dec our CI and workers were the main stall source (since boot CI 145.5k s,
+# workers 61.2k s), and a host near its reserve is short for everyone. Without a reading of the
+# slice, the host's reading acts as before.
 PSI_CUT = 10.0
 PSI_GROW = 3.0
+# "Near the reserve": MemAvailable under the reserve plus this share of it (30 GiB for 20 GiB);
+# once the host's reading acts, it keeps acting until MemAvailable clears a further
+# PSI_NEAR_RESERVE_EXIT of the reserve (35 GiB), so availability at the edge does not alternate
+# a host cut with growth on the slice's reading.
+PSI_NEAR_RESERVE = 0.5
+PSI_NEAR_RESERVE_EXIT = 0.25
 PSI_CUT_DIVISOR = 40.0
 PSI_CUT_SHARE_MAX = 0.5
 # However a memory-limited allowance grows (headroom recovering, the one-step catch-up under
@@ -2123,6 +2139,32 @@ def psi_level(psi):
     if psi["avg60"] < PSI_GROW and psi["avg10"] < PSI_GROW:
         return "low"
     return "hold"
+
+
+def psi_severity(psi):
+    """How strongly a reading acts: 2 for a confirmed cut (avg60 and avg10 at or above PSI_CUT),
+    1 for a hold (high but easing, or the hold band), 0 for the low band or no reading."""
+    level = psi_level(psi)
+    if level == "high" and psi["avg10"] >= PSI_CUT:
+        return 2
+    return 1 if level in ("high", "hold") else 0
+
+
+def admission_psi(fleet, host, *, available, reserve, host_acted=False):
+    """The PSI reading that acts on the worker allowance and where it is from: ("fleet", Fleet's own
+    slice), ("host", the host's when high, acting more strongly than the slice's, and either
+    MemAvailable is near the reserve or Fleet's own pressure is above its low band) or ("host", the
+    host's when the slice has no reading); (None, None) without either. See PSI_CUT.
+
+    `host_acted` (the host's reading acted on the last step) widens "near the reserve" by
+    PSI_NEAR_RESERVE_EXIT, so MemAvailable hovering at the edge does not alternate cuts and growth."""
+    if not fleet:
+        return (host, "host") if host else (None, None)
+    near = reserve * (1 + PSI_NEAR_RESERVE + (PSI_NEAR_RESERVE_EXIT if host_acted else 0))
+    if (psi_level(host) == "high" and (available < near or psi_level(fleet) != "low")
+            and (psi_severity(host), host["avg60"]) > (psi_severity(fleet), fleet["avg60"])):
+        return host, "host"
+    return fleet, "fleet"
 
 
 # Decision states that mean the allowance is limited by memory. "ramping" is the name a controller
@@ -2187,6 +2229,10 @@ class Scaler:
         self.psi_cut_at = None
         self.psi = None
         self.pressed = False
+        # Where self.psi is from (admission_psi), and both readings it was chosen from.
+        self.psi_source = None
+        self.fleet_psi = None
+        self.host_psi = None
         # Recent growth of the memory-limited allowance, [time, workers] pairs (WORKER_RAMP_WORKERS),
         # and whether a stale runner list's held count stopped growth on the last step.
         self.grown = []
@@ -2204,6 +2250,9 @@ class Scaler:
             self.limited = decision.get("state") in MEMORY_LIMITED_STATES or (
                 decision.get("state") == "paused" and bool(previous.get("memory_pressure"))
             )
+        # Which reading acted last survives a restart too (admission_psi's host_acted).
+        source = decision.get("memory_psi_source")
+        self.psi_source = source if source in ("fleet", "host") else None
         # The pacing of pressure cuts outlives the memory limit: a full allowance can be cut again.
         psi_cut = decision.get("psi_cut_at")
         self.psi_cut_at = psi_cut if type(psi_cut) in (int, float) else None
@@ -2243,6 +2292,9 @@ class Scaler:
             short_since=self.short_since if self.limited else None,
             psi_cut_at=self.psi_cut_at,
             memory_psi=self.psi,
+            memory_psi_source=self.psi_source,
+            fleet_memory_psi=self.fleet_psi,
+            host_memory_psi=self.host_psi,
             ramp_grown=[list(item) for item in self.grown],
         )
         return published, reason
@@ -2275,8 +2327,10 @@ class Scaler:
         return max(0, base - max(1, -int(-round(base * share, 6) // 1)))
 
     def step(self, *, now, enabled, ci_busy, available, reserve, idle, maximum, pause_reason=None, memory_pause=False,
-             footprint=WORKER_FOOTPRINT, psi=None, held=None, hold_growth=0, ramp=None):
-        """`ramp` is (workers, seconds): growth of at most that many workers in any that many seconds
+             footprint=WORKER_FOOTPRINT, psi=None, fleet_psi=None, held=None, hold_growth=0, ramp=None):
+        """`psi` is the host's PSI reading (host_memory_psi), `fleet_psi` Fleet's own slice's
+        (fleet_memory_psi); admission_psi picks the one that acts.
+        `ramp` is (workers, seconds): growth of at most that many workers in any that many seconds
         (WORKER_RAMP_WORKERS); None, or 0 workers, leaves growth to RAMP_STEPS and RAMP_INTERVAL alone."""
         footprint = max(1, int(footprint))
         ramp_workers, ramp_seconds = ramp if ramp and ramp[0] > 0 else (None, None)
@@ -2290,7 +2344,11 @@ class Scaler:
                   else max(0, ramp_workers - sum(count for _, count in self.grown)))
         self.short = False
         self.held_back = False
-        self.psi = dict(psi) if psi else None
+        self.host_psi = dict(psi) if psi else None
+        self.fleet_psi = dict(fleet_psi) if fleet_psi else None
+        reading, self.psi_source = admission_psi(self.fleet_psi, self.host_psi, available=available, reserve=reserve,
+                                                 host_acted=self.psi_source == "host")
+        self.psi = dict(reading) if reading else None
         level = psi_level(self.psi)
         # High but no longer high now (avg10 under PSI_CUT): the last cut is working; treat as hold.
         self.pressed = level == "high" and self.psi["avg10"] >= PSI_CUT
@@ -2315,7 +2373,11 @@ class Scaler:
         detail = (f"{available / GIB:.1f} GiB available against a {reserve / GIB:.1f} GiB reserve"
                   f" at {footprint / GIB:.1f} GiB per worker")
         if level:
-            detail += f", memory pressure {self.psi['avg60']:.1f}% (PSI full avg60)"
+            # The acting reading first, then the other one, or that the slice had none.
+            other = (("host", self.host_psi) if self.psi_source == "fleet" else ("fleet", self.fleet_psi))
+            other = (f", {other[0]} {other[1]['avg60']:.1f}%" if other[1]
+                     else ", fleet slice unreadable" if other[0] == "fleet" else "")
+            detail += f", {self.psi_source} memory pressure {self.psi['avg60']:.1f}% (PSI full avg60{other})"
         if available < reserve:
             self.short = True
             self.clear_since = None
@@ -2368,13 +2430,13 @@ class Scaler:
                 self.limited = True
                 self.target = target
                 return self._result(target, "reduced" if target else "paused",
-                                    f"host memory pressure high: {detail}; {target} of {maximum} workers allowed")
+                                    f"{self.psi_source} memory pressure high: {detail}; {target} of {maximum} workers allowed")
         if self.limited and level == "hold" and not creep and min(self.target, maximum) >= increment:
             # Moderate pressure: no growth, except back to one step (below) so it never holds at 0.
             self.target = min(self.target, maximum)
             if self.target < maximum:
                 return self._result(self.target, "reduced",
-                                    f"host memory pressure holding admission: {detail};"
+                                    f"{self.psi_source} memory pressure holding admission: {detail};"
                                     f" {self.target} of {maximum} workers allowed")
         if self.limited:
             base = min(self.target, maximum)
@@ -2419,7 +2481,7 @@ class Scaler:
                 room = min(pace, room, cap - self.target)
                 lead = "host memory headroom recovering" if room > 0 else "host memory headroom near reserve"
                 if room > 0 and pace == hold_growth and creep:
-                    lead = "host memory pressure moderate, growing slowly"
+                    lead = f"{self.psi_source} memory pressure moderate, growing slowly"
                 due = last_change + RAMP_INTERVAL if last_change is not None else now
                 if room > 0 and budget is not None:
                     # The budget at the next increase: the first time from `due` on when growth
@@ -2460,7 +2522,7 @@ class Scaler:
 # the check off.
 WORKER_DISK_FLOOR_GIB = 20
 def worker_psi_hold_growth(config):
-    """Workers an interval the allowance may grow by while host memory pressure is in the hold band
+    """Workers an interval the allowance may grow by while memory pressure is in the hold band
     (PSI_CUT): host.json `worker_psi_hold_growth`, 0 (hold) unless set to a whole number."""
     value = config.get("worker_psi_hold_growth", 0)
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -3222,6 +3284,7 @@ def daemon():
                     pressure = [*hard, *(item for item in pressure if item not in hard)]
                 memory_paused = bool(hard)
                 psi = host_memory_psi()
+                own_psi = fleet_memory_psi()
                 pause_reason = (
                     "; ".join(hard) if hard else ("worker admission lease expired" if lease_expired else outside or disk)
                 )
@@ -3237,6 +3300,7 @@ def daemon():
                     memory_pause=bool(hard),
                     footprint=worker_footprint(memory, statuses, now=time.time()),
                     psi=psi,
+                    fleet_psi=own_psi,
                     # A pressure cut is from what a stale runner list lets be published.
                     held=grace.limit(maximum),
                     hold_growth=worker_psi_hold_growth(config),
