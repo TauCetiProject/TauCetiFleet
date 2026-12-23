@@ -769,6 +769,24 @@ class FleetSlicePressure(unittest.TestCase):
     def test_the_worse_reading_acts_when_both_are_high(self):
         self.assertEqual(admission_source(psi(15), psi(25), 54), "fleet")
         self.assertEqual(admission_source(psi(25), psi(15), 54), "host")
+        # A host reading that is easing (avg10 under 10%) never masks a confirmed cut of our own.
+        self.assertEqual(admission_source(psi(20, avg10=5), psi(12, avg10=15), 54), "fleet")
+        scaler = at_ceiling()
+        self.assertEqual(step(scaler, 100, 54, psi=psi(20, avg10=5), fleet_psi=psi(12, avg10=15)), 42)
+        self.assertEqual(scaler.decision["memory_psi_source"], "fleet")
+
+    def test_memavailable_at_the_edge_of_the_reserve_does_not_alternate_cuts_and_growth(self):
+        # BUSY_RESERVE 20 GiB: the host's 20% starts acting under 30 GiB and keeps acting to 35.
+        scaler = at_ceiling()
+        limits = [step(scaler, 100 + 30 * n, available, psi=psi(20), fleet_psi=psi(0.1), ramp=(4, 180))
+                  for n, available in enumerate([29.9, 30.1, 29.9, 30.1, 34.9])]
+        self.assertEqual(limits, [30, 15, 7, 3, 1])
+        self.assertEqual(scaler.decision["memory_psi_source"], "host")
+        # A restart keeps that; clear of 35 GiB, the slice's low reading decides again.
+        restarted = host.Scaler(dict(worker_admission=scaler.decision, active_worker_limit=1))
+        self.assertEqual(step(restarted, 300, 34.9, psi=psi(20), fleet_psi=psi(0.1), ramp=(4, 180)), 0)
+        self.assertEqual(step(restarted, 400, 35.1, psi=psi(20), fleet_psi=psi(0.1), ramp=(4, 180)), 4)
+        self.assertEqual(restarted.decision["memory_psi_source"], "fleet")
 
     def test_the_hold_band_setting_still_applies_to_the_acting_reading(self):
         store_config = dict(worker_psi_hold_growth=2)
@@ -794,7 +812,7 @@ class SlicePressureReader(unittest.TestCase):
                 self.assertEqual(capabilities.fleet_memory_psi(), dict(avg10=0.01, avg60=0.02, avg300=0.03))
             self.assertIsNone(capabilities.fleet_memory_psi(Path(directory) / "missing"))
 
-    def test_the_slice_is_found_from_systemd_or_the_user_manager(self):
+    def test_the_slice_is_found_from_the_user_manager_or_systemd(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             manager = "user.slice/user-1003.slice/user@1003.service"
@@ -803,25 +821,30 @@ class SlicePressureReader(unittest.TestCase):
             (slice_dir / "memory.pressure").write_text("full avg10=1.00 avg60=2.00 avg300=3.00 total=1\n")
             proc = root / "cgroup"
             proc.write_text(f"0::/{manager}/app.slice/tauceti-fleet.service\n")
-            shown = Mock(returncode=0, stdout=f"/{manager}/tauceti.slice/tauceti-fleet.slice\n")
+            shown = Mock(return_value=Mock(returncode=0, stdout=f"/{manager}/tauceti.slice/tauceti-fleet.slice\n"))
             with patch.object(capabilities, "CGROUP_ROOT", root):
-                with patch.object(capabilities, "run", return_value=shown):
+                # The user manager's path needs no systemctl.
+                with patch.object(capabilities, "run", shown):
                     self.assertEqual(capabilities.fleet_slice_cgroup(proc), slice_dir)
-                # systemctl names nothing (the slice not loaded) or fails: the user manager's path.
-                for failed in (Mock(returncode=0, stdout="\n"), Mock(returncode=1, stdout=""),
+                shown.assert_not_called()
+                with patch.dict(os.environ, {"TAUCETI_FLEET_SLICE_MEMORY_PSI": ""}):
+                    with patch.object(capabilities, "fleet_slice_cgroup", return_value=slice_dir):
+                        self.assertEqual(capabilities.fleet_memory_psi(), dict(avg10=1.0, avg60=2.0, avg300=3.0))
+                # A process outside any user manager: systemd's ControlGroup, if its file exists.
+                proc.write_text("0::/system.slice/cron.service\n")
+                with patch.object(capabilities, "run", shown):
+                    self.assertEqual(capabilities.fleet_slice_cgroup(proc), slice_dir)
+                    self.assertEqual(capabilities.fleet_slice_cgroup(root / "missing"), slice_dir)
+                for failed in (Mock(return_value=Mock(returncode=0, stdout="\n")),
+                               Mock(return_value=Mock(returncode=1, stdout="")),
+                               Mock(return_value=Mock(returncode=0, stdout="/elsewhere/other.slice\n")),
                                Mock(side_effect=capabilities.FleetError("systemctl timed out"))):
-                    runner = failed if isinstance(failed.side_effect, Exception) else Mock(return_value=failed)
-                    with patch.object(capabilities, "run", runner):
-                        self.assertEqual(capabilities.fleet_slice_cgroup(proc), slice_dir)
-                with patch.object(capabilities, "run", return_value=Mock(returncode=0, stdout="")):
-                    with patch.dict(os.environ, {"TAUCETI_FLEET_SLICE_MEMORY_PSI": ""}):
-                        with patch.object(capabilities, "fleet_slice_cgroup", return_value=slice_dir):
-                            self.assertEqual(capabilities.fleet_memory_psi(),
-                                             dict(avg10=1.0, avg60=2.0, avg300=3.0))
-                    # No such directory, or a process outside any user manager: no slice.
-                    proc.write_text("0::/system.slice/cron.service\n")
+                    with patch.object(capabilities, "run", failed):
+                        self.assertIsNone(capabilities.fleet_slice_cgroup(proc))
+                # A named directory without its pressure file is no slice either.
+                (slice_dir / "memory.pressure").unlink()
+                with patch.object(capabilities, "run", shown):
                     self.assertIsNone(capabilities.fleet_slice_cgroup(proc))
-                    self.assertIsNone(capabilities.fleet_slice_cgroup(root / "missing"))
 
 
 class HeadroomMargin(unittest.TestCase):

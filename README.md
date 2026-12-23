@@ -849,10 +849,13 @@ under the user manager, which holds the CI and the workers; found from systemd's
 another user's stall does not cut the workers: on chungus5 on 23 Dec 2026 another user's
 parallel Lake build kept the host at 10 to 12% while the workers slice was at 0.02%, and the
 host reading had cut 35 workers to 4. The host's reading acts instead when it is high (10% or
-more, below) and above the slice's, and either available memory is under one and a half times
-the reserve or the slice's own pressure is outside its low band (3% or more, below): our own CI
-can stall the host more than the slice's "full" line shows, and a host near its reserve is
-short for everyone. Without a reading of the slice the host's reading acts alone. The rules
+more, below) and would act more strongly than the slice's (a confirmed cut before a hold, then
+the higher 60-second average), and either available memory is under one and a half times the
+reserve or the slice's own pressure is outside its low band (3% or more, below): our own CI can
+stall the host more than the slice's "full" line shows, and a host near its reserve is short for
+everyone. Once the host's reading acts, available memory must clear one and three quarters of
+the reserve before the slice's reading takes over again, so memory at the edge does not
+alternate cuts with growth; a restarted controller keeps which reading acted last. Without a reading of the slice the host's reading acts alone. The rules
 below apply to whichever reading acts. When its 60-second average is at or above 10% and
 the 10-second average is too, the allowance is cut at once by avg60 / 40 of itself, rounded up
 (a quarter at 10%, at most half from 20%), and again every 30 seconds while both stay there;

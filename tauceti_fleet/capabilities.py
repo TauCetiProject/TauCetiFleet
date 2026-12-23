@@ -188,20 +188,14 @@ CGROUP_ROOT = Path("/sys/fs/cgroup")
 
 
 def fleet_slice_cgroup(proc_cgroup="/proc/self/cgroup"):
-    """The cgroup directory of FLEET_SLICE under this user's manager, or None.
+    """The cgroup directory of FLEET_SLICE under this user's manager whose memory.pressure exists,
+    or None.
 
-    systemd's ControlGroup names it while the slice is active. Without it (systemctl failing or
-    the slice not loaded), the path follows from the user manager this process runs under,
-    user@UID.service/tauceti.slice/tauceti-fleet.slice, if that directory exists.
+    First the path that follows from the user manager this process runs under,
+    user@UID.service/tauceti.slice/tauceti-fleet.slice, which costs no subprocess; then the one
+    systemd's ControlGroup names while the slice is active.
     """
-    try:
-        result = run(["systemctl", "--user", "show", FLEET_SLICE, "-p", "ControlGroup", "--value"], check=False,
-                     timeout=5)
-        group = result.stdout.strip() if result.returncode == 0 else ""
-    except FleetError:
-        group = ""
-    if group.startswith("/") and group.rstrip("/").endswith("/" + FLEET_SLICE):
-        return CGROUP_ROOT / group.strip("/")
+    candidates = []
     try:
         for line in Path(proc_cgroup).read_text().splitlines():
             hierarchy, _, path = line.partition("::")
@@ -210,11 +204,22 @@ def fleet_slice_cgroup(proc_cgroup="/proc/self/cgroup"):
             parts = path.strip("/").split("/")
             managers = [n for n, part in enumerate(parts) if part.startswith("user@") and part.endswith(".service")]
             if managers:
-                directory = CGROUP_ROOT.joinpath(*parts[:managers[0] + 1], "tauceti.slice", FLEET_SLICE)
-                if directory.is_dir():
-                    return directory
+                candidates.append(CGROUP_ROOT.joinpath(*parts[:managers[0] + 1], "tauceti.slice", FLEET_SLICE))
     except OSError:
         pass
+    for candidate in candidates:
+        if (candidate / "memory.pressure").is_file():
+            return candidate
+    try:
+        result = run(["systemctl", "--user", "show", FLEET_SLICE, "-p", "ControlGroup", "--value"], check=False,
+                     timeout=5)
+        group = result.stdout.strip() if result.returncode == 0 else ""
+    except FleetError:
+        group = ""
+    if group.startswith("/") and group.rstrip("/").endswith("/" + FLEET_SLICE):
+        candidate = CGROUP_ROOT / group.strip("/")
+        if (candidate / "memory.pressure").is_file():
+            return candidate
     return None
 
 
@@ -232,7 +237,6 @@ def fleet_memory_psi(path=None):
             return None
         path = cgroup / "memory.pressure"
     return read_memory_psi(path)
-    return None
 
 
 def resources():

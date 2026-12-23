@@ -2013,8 +2013,12 @@ FOOTPRINT_MIN_ROUNDS = 4
 # slice, the host's reading acts as before.
 PSI_CUT = 10.0
 PSI_GROW = 3.0
-# "Near the reserve": MemAvailable under the reserve plus this share of it (30 GiB for 20 GiB).
+# "Near the reserve": MemAvailable under the reserve plus this share of it (30 GiB for 20 GiB);
+# once the host's reading acts, it keeps acting until MemAvailable clears a further
+# PSI_NEAR_RESERVE_EXIT of the reserve (35 GiB), so availability at the edge does not alternate
+# a host cut with growth on the slice's reading.
 PSI_NEAR_RESERVE = 0.5
+PSI_NEAR_RESERVE_EXIT = 0.25
 PSI_CUT_DIVISOR = 40.0
 PSI_CUT_SHARE_MAX = 0.5
 # However a memory-limited allowance grows (headroom recovering, the one-step catch-up under
@@ -2045,15 +2049,28 @@ def psi_level(psi):
     return "hold"
 
 
-def admission_psi(fleet, host, *, available, reserve):
+def psi_severity(psi):
+    """How strongly a reading acts: 2 for a confirmed cut (avg60 and avg10 at or above PSI_CUT),
+    1 for a hold (high but easing, or the hold band), 0 for the low band or no reading."""
+    level = psi_level(psi)
+    if level == "high" and psi["avg10"] >= PSI_CUT:
+        return 2
+    return 1 if level in ("high", "hold") else 0
+
+
+def admission_psi(fleet, host, *, available, reserve, host_acted=False):
     """The PSI reading that acts on the worker allowance and where it is from: ("fleet", Fleet's own
-    slice), ("host", the host's when high and either MemAvailable is near the reserve or Fleet's
-    own pressure is above its low band) or ("host", the host's when the slice has no reading);
-    (None, None) without either. See PSI_CUT."""
+    slice), ("host", the host's when high, acting more strongly than the slice's, and either
+    MemAvailable is near the reserve or Fleet's own pressure is above its low band) or ("host", the
+    host's when the slice has no reading); (None, None) without either. See PSI_CUT.
+
+    `host_acted` (the host's reading acted on the last step) widens "near the reserve" by
+    PSI_NEAR_RESERVE_EXIT, so MemAvailable hovering at the edge does not alternate cuts and growth."""
     if not fleet:
         return (host, "host") if host else (None, None)
-    if (psi_level(host) == "high" and host["avg60"] > fleet["avg60"]
-            and (available < reserve * (1 + PSI_NEAR_RESERVE) or psi_level(fleet) != "low")):
+    near = reserve * (1 + PSI_NEAR_RESERVE + (PSI_NEAR_RESERVE_EXIT if host_acted else 0))
+    if (psi_level(host) == "high" and (available < near or psi_level(fleet) != "low")
+            and (psi_severity(host), host["avg60"]) > (psi_severity(fleet), fleet["avg60"])):
         return host, "host"
     return fleet, "fleet"
 
@@ -2141,6 +2158,9 @@ class Scaler:
             self.limited = decision.get("state") in MEMORY_LIMITED_STATES or (
                 decision.get("state") == "paused" and bool(previous.get("memory_pressure"))
             )
+        # Which reading acted last survives a restart too (admission_psi's host_acted).
+        source = decision.get("memory_psi_source")
+        self.psi_source = source if source in ("fleet", "host") else None
         # The pacing of pressure cuts outlives the memory limit: a full allowance can be cut again.
         psi_cut = decision.get("psi_cut_at")
         self.psi_cut_at = psi_cut if type(psi_cut) in (int, float) else None
@@ -2234,7 +2254,8 @@ class Scaler:
         self.held_back = False
         self.host_psi = dict(psi) if psi else None
         self.fleet_psi = dict(fleet_psi) if fleet_psi else None
-        reading, self.psi_source = admission_psi(self.fleet_psi, self.host_psi, available=available, reserve=reserve)
+        reading, self.psi_source = admission_psi(self.fleet_psi, self.host_psi, available=available, reserve=reserve,
+                                                 host_acted=self.psi_source == "host")
         self.psi = dict(reading) if reading else None
         level = psi_level(self.psi)
         # High but no longer high now (avg10 under PSI_CUT): the last cut is working; treat as hold.
