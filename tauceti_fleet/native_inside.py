@@ -72,8 +72,9 @@ def refresh_shared_tree(wait=SHARED_TREE_WAIT):
 
     The guest's entry was leased when it was staged, perhaps long before this job; this runs
     before any step reads the tree. Without an answer the job keeps the entry it has. While the
-    builder makes a newer entry, the host may answer `hold`: the job then waits for the final
-    answer until the host's `bind_by`, after which the host never binds, and `wait` more seconds.
+    builder makes a newer entry, the host may answer `hold`: the job acknowledges it and waits for
+    the final answer until the host's `bind_by_monotonic`, after which the host never binds, and
+    `wait` more seconds.
     """
     if not SHARED_TREE.is_dir():
         return None
@@ -91,10 +92,14 @@ def refresh_shared_tree(wait=SHARED_TREE_WAIT):
         if isinstance(answer, dict) and answer.get("request") == request and answer.get("hold"):
             if not held:
                 held = True
-                bind_by = answer.get("bind_by")
-                remaining = bind_by - time.time() if isinstance(bind_by, (int, float)) else 0
+                # Host and guest share CLOCK_MONOTONIC: one kernel, no time namespace.
+                bind_by = answer.get("bind_by_monotonic")
+                remaining = bind_by - time.monotonic() if isinstance(bind_by, (int, float)) else 0
                 remaining = max(0, min(remaining, SHARED_TREE_HOLD_MAX))
                 deadline = max(deadline, time.monotonic() + remaining + wait)
+                # The host binds after a hold only once this exists, so a guest that had stopped
+                # waiting is never bound under a running job.
+                (LINK / f"shared-tree-hold-{request}.ack").touch()
                 print(f"Shared CI tree: a newer entry is being built; holding this job up to {remaining / 60:.0f} minutes "
                       f"for it ({answer.get('stale_jobs')} jobs already run on an older entry, limit {answer.get('limit')})",
                       flush=True)

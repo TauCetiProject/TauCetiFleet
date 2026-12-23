@@ -435,7 +435,7 @@ class NativeRunner(unittest.TestCase):
             # The hold outlasts the guest's own 0.3 s wait; the final answer comes later.
             if len(polls) == 1:
                 store.atomic(link / f"shared-tree-lease-{request}.json",
-                             dict(request=request, hold=True, bind_by=time.time() + 5, stale_jobs=4, limit=4))
+                             dict(request=request, hold=True, bind_by_monotonic=time.monotonic() + 5, stale_jobs=4, limit=4))
             elif len(polls) == 3:
                 while time.monotonic() < started + 0.5:
                     pass
@@ -446,6 +446,8 @@ class NativeRunner(unittest.TestCase):
                 patch.object(native_inside.time, "sleep", side_effect=host_answers):
             answer = native_inside.refresh_shared_tree(wait=0.3)
         self.assertEqual((answer["refreshed"], answer["entry"]), (True, "new"))
+        # The host binds after a hold only once the guest has acknowledged it.
+        self.assertTrue((link / f"shared-tree-hold-{polls[0]}.ack").is_file())
 
     def test_a_held_request_is_bounded_by_the_hosts_bind_by(self):
         link = self.root / "control"
@@ -456,7 +458,7 @@ class NativeRunner(unittest.TestCase):
         def host_answers(_seconds):
             request = json.loads((link / "events.jsonl").read_text().splitlines()[-1])["request"]
             store.atomic(link / f"shared-tree-lease-{request}.json",
-                         dict(request=request, hold=True, bind_by=time.time() + 0.2))
+                         dict(request=request, hold=True, bind_by_monotonic=time.monotonic() + 0.2))
             pause = time.monotonic() + 0.05
             while time.monotonic() < pause:
                 pass

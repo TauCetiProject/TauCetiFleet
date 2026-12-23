@@ -307,33 +307,57 @@ def stale_policy(config):
 
 
 def building():
-    """The identity of the build under way, or None."""
+    """The identity of the build under way, or None.
+
+    Only a unit systemd positively reports active counts: an inconclusive answer must not hold
+    jobs for a build that may not exist.
+    """
     state = builder_state()
-    if not state.get("unit") or not state.get("identity") or not unit_active(state["unit"]):
+    if not state.get("unit") or not state.get("identity"):
+        return None
+    if run(["systemctl", "--user", "is-active", state["unit"]], check=False).returncode != 0:
         return None
     return state["identity"]
 
 
 def stale_jobs(exclude=None):
-    """Instances recorded as running a job on a stale entry whose guests still exist."""
+    """Instances recorded as running a job on a stale entry whose jobs have not ended.
+
+    A guest's supervisor writes native-result.json as its unit's job ends; cleanup, which may
+    come much later, then drops the record.
+    """
     directory = root() / "stale"
-    return [path.name for path in directory.iterdir() if path.name != exclude
-            and (state_dir() / "vms" / path.name).exists()] if directory.is_dir() else []
+    found = []
+    for path in directory.iterdir() if directory.is_dir() else []:
+        guest = state_dir() / "vms" / path.name
+        if path.name != exclude and guest.is_dir() and not (guest / "native-result.json").exists():
+            found.append(path.name)
+    return found
 
 
-def take_stale(instance, identity, limit=None):
-    """Record a job starting on a stale entry while build `identity` runs.
+def take_stale(instance, identity, entry=None, limit=None):
+    """Record a job starting on stale entry `entry` while build `identity` runs.
 
-    With a limit, only while fewer than that many other recorded jobs run; True when recorded.
+    With a limit, checked with the record's write under the collection lock, which publication
+    and collection hold: "newer" if `entry` is no longer the newest, "ended" if the builder
+    record no longer names build `identity`, "full" if `limit` other recorded jobs run, and
+    otherwise "taken". Without one, the record is written whatever the state ("taken").
     """
     if not INSTANCE.fullmatch(instance):
         raise FleetError("Invalid CI instance identity")
     with locked(root() / "collection.lock"):
-        if limit is not None and len(stale_jobs(exclude=instance)) >= limit:
-            return False
+        if limit is not None:
+            available = entries()
+            if available and available[0][0] != entry:
+                return "newer"
+            state = builder_state()
+            if not state.get("unit") or state.get("identity") != identity:
+                return "ended"
+            if len(stale_jobs(exclude=instance)) >= limit:
+                return "full"
         (root() / "stale").mkdir(parents=True, exist_ok=True, mode=0o700)
-        atomic(root() / "stale" / instance, dict(build=identity, at=time.time()))
-        return True
+        atomic(root() / "stale" / instance, dict(build=identity, entry=entry, at=time.time()))
+        return "taken"
 
 
 def forget_stale(identity):
@@ -685,9 +709,6 @@ def finish():
         os.rename(directory, root() / "trash" / ("staging-" + directory.name))
     if instance.parent == instances_root() and instance.exists():
         remove_async(instance)
-    if outcome == "unchanged":
-        # The newest entry still served: jobs that started during this build were not stale.
-        forget_stale(state.get("identity"))
     with (root() / "builds.jsonl").open("a") as stream:
         stream.write(json.dumps(dict(at=time.time(), unit=unit, **result), sort_keys=True) + "\n")
     history = root() / "builds.jsonl"
@@ -695,6 +716,10 @@ def finish():
         lines = history.read_text().splitlines(keepends=True)
         history.write_text("".join(lines[len(lines) // 2:]))
     atomic(root() / "builder.json", state)
+    if outcome == "unchanged":
+        # The newest entry still served: jobs that started during this build were not stale.
+        # After builder.json drops the unit, so take_stale can no longer add one of them.
+        forget_stale(state.get("identity"))
     return outcome
 
 

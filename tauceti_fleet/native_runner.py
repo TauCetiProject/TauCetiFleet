@@ -446,6 +446,11 @@ SHARED_TREE_REFRESHES = 4
 
 # A held job-start refresh (hold_for_entry) looks for the new entry this often.
 SHARED_TREE_HOLD_POLL = 5
+# The guest acknowledges a hold at `shared-tree-hold-{request}.ack` in its control link, and the
+# host binds after a hold only once it has: a guest that stopped waiting before the hold answer
+# came, or whose hook predates holds, never acknowledges, and its job goes on unheld.
+SHARED_TREE_HOLD_ACK = "shared-tree-hold-{}.ack"
+SHARED_TREE_ACK_SECONDS = 5
 
 
 def start_refresh(directory, pid, request, hold=False):
@@ -459,14 +464,25 @@ def start_refresh(directory, pid, request, hold=False):
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def hold_for_entry(directory, request, current):
+def acknowledged(directory, request):
+    try:
+        return stat.S_ISREG(os.lstat(directory / "control" / SHARED_TREE_HOLD_ACK.format(request)).st_mode)
+    except OSError:
+        return False
+
+
+def hold_for_entry(directory, request, current, deadline):
     """At job start on the newest entry while the builder runs, wait a bounded time for its entry.
 
     The job would restore nearly all of main since its entry into its own upper layer
-    (ci_tree.STALE_JOBS), so beyond the host's limit of such jobs it waits for the new entry. The
-    guest's hook waits on while the answer says `hold`, until `bind_by` and its own 30 seconds
-    after. Returns (entry, bind_by) to bind before bind_by, or (None, reason) to go on as before:
-    no build, a stale place free, the build ended without a new entry, or the hold ran out.
+    (ci_tree.STALE_JOBS), so beyond the host's limit of such jobs it waits for the new entry.
+    The hold answer, written only before the request's own `deadline`, gives `bind_by_monotonic`
+    (one CLOCK_MONOTONIC for host and guest, which share a kernel and no time namespace); the
+    guest's hook acknowledges it and waits until then and its own 30 seconds after. Returns
+    (entry, wall-clock bind deadline) to bind, or (None, reason) to go on with its entry as
+    before: no build, a stale place free, the build ended without a new entry, holding off,
+    late or unacknowledged, or the hold ran out. Each way on except "build-ended" records the
+    job as running on a stale entry.
     """
     instance = directory.name
     identity = ci_tree.building()
@@ -476,29 +492,44 @@ def hold_for_entry(directory, request, current):
         limit, seconds = ci_tree.stale_policy(host_config())
     except (FleetError, OSError, ValueError):
         limit, seconds = ci_tree.STALE_JOBS, ci_tree.HOLD_SECONDS
-    if ci_tree.take_stale(instance, identity, limit):
-        return None, "stale-place"
-    bind_by = time.time() + seconds
-    if seconds > 0:
-        atomic(directory / "control" / SHARED_TREE_ANSWER.format(request),
-               dict(request=request, at=time.time(), refreshed=False, hold=True, bind_by=bind_by,
-                    entry=current.get("entry"), build=identity, stale_jobs=len(ci_tree.stale_jobs(exclude=instance)),
-                    limit=limit), mode=0o644)
-    while time.time() < bind_by:
-        time.sleep(max(0, min(SHARED_TREE_HOLD_POLL, bind_by - time.time())))
+    bind_by = None
+    while True:
+        if bind_by is not None and time.monotonic() >= bind_by:
+            ci_tree.take_stale(instance, identity, current.get("entry"))
+            return None, "hold-expired"
         leased = ci_tree.refresh(instance, current)
         if leased is not None:
-            return leased, bind_by
-        if ci_tree.building() is None:
+            if bind_by is None:
+                return leased, deadline
+            return leased, time.time() + (bind_by - time.monotonic())
+        if bind_by is not None and ci_tree.building() is None:
             # Publication renames the entry in before the builder's unit ends: look once more.
             leased = ci_tree.refresh(instance, current)
-            if leased is not None:
-                return leased, bind_by
-            return None, "build-ended"
-        if ci_tree.take_stale(instance, identity, limit):
+            return (leased, time.time() + (bind_by - time.monotonic())) if leased is not None else (None, "build-ended")
+        taken = ci_tree.take_stale(instance, identity, current.get("entry"), limit)
+        if taken == "newer":
+            continue
+        if taken == "taken":
             return None, "stale-place"
-    ci_tree.take_stale(instance, identity)
-    return None, "hold-expired"
+        if taken == "ended":
+            return None, "build-ended"
+        if bind_by is None:
+            reason = "not-held" if seconds <= 0 else "late" if time.time() >= deadline else None
+            if reason is None:
+                bind_by = time.monotonic() + seconds
+                atomic(directory / "control" / SHARED_TREE_ANSWER.format(request),
+                       dict(request=request, at=time.time(), refreshed=False, hold=True, bind_by_monotonic=bind_by,
+                            entry=current.get("entry"), build=identity,
+                            stale_jobs=len(ci_tree.stale_jobs(exclude=instance)), limit=limit), mode=0o644)
+                until = time.monotonic() + SHARED_TREE_ACK_SECONDS
+                while not acknowledged(directory, request) and time.monotonic() < until:
+                    time.sleep(.2)
+                if not acknowledged(directory, request):
+                    reason = "hold-unacknowledged"
+            if reason is not None:
+                ci_tree.take_stale(instance, identity, current.get("entry"))
+                return None, reason
+        time.sleep(max(0, min(SHARED_TREE_HOLD_POLL, bind_by - time.monotonic())))
 
 
 def refresh_shared_tree(directory, pid, request, deadline=None, hold=False):
@@ -522,7 +553,7 @@ def refresh_shared_tree(directory, pid, request, deadline=None, hold=False):
             leased = ci_tree.refresh(directory.name, current)
             held = None
             if leased is None and hold:
-                leased, held = hold_for_entry(directory, request, current)
+                leased, held = hold_for_entry(directory, request, current, deadline)
                 if leased is not None:
                     deadline, held = held, None
             if leased is None:
