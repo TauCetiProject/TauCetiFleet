@@ -382,6 +382,12 @@ class NativeRunner(unittest.TestCase):
         requests = []
         native.hook_lines(self.root, 0, requests)
         self.assertEqual(requests, [("0123456789abcdef", 12.5), ("0123456789abcdee", None)])
+        # Non-finite or unconvertible deadlines count as missing; none may stop the supervisor.
+        path.write_bytes(started + b''.join(b'{"kind":"shared_tree_refresh","request":"%016x","deadline_monotonic":%s}\n'
+                                            % (n, value) for n, value in enumerate((b"NaN", b"Infinity", b"1" + b"0" * 400, b"7"))))
+        requests = []
+        native.hook_lines(self.root, 0, requests)
+        self.assertEqual([deadline for _, deadline in requests], [None, None, None, 7.0])
         path.write_bytes(started + b'{"kind":"shared_tree_refresh","request":"0123456789abcdef"}\n' * 9)
         requests = []
         native.hook_lines(self.root, 0, requests)

@@ -2,6 +2,7 @@
 
 import ctypes
 import json
+import math
 import os
 import re
 import secrets
@@ -397,6 +398,17 @@ def shared_json(path, default=None):
         return default
 
 
+def parse_deadline(value):
+    """A request's deadline_monotonic as a finite float, or None for anything else."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        value = float(value)
+    except OverflowError:
+        return None
+    return value if math.isfinite(value) else None
+
+
 def hook_lines(directory, offset=0, requests=None):
     """Only consume complete, bounded records; hooks are replayable after a restart.
 
@@ -426,10 +438,7 @@ def hook_lines(directory, offset=0, requests=None):
             if (requests is not None and isinstance(notice, dict) and notice.get("kind") == SHARED_TREE_REQUEST
                     and isinstance(notice.get("request"), str) and re.fullmatch(r"[0-9a-f]{16,64}", notice["request"])
                     and len(requests) < SHARED_TREE_REFRESHES):
-                guest_deadline = notice.get("deadline_monotonic")
-                if isinstance(guest_deadline, bool) or not isinstance(guest_deadline, (int, float)):
-                    guest_deadline = None
-                requests.append((notice["request"], guest_deadline))
+                requests.append((notice["request"], parse_deadline(notice.get("deadline_monotonic"))))
             if not isinstance(notice, dict) or notice.get("kind") not in ("ci_started", "ci_completed"):
                 continue
             lines.append(line)
@@ -577,7 +586,8 @@ def refresh_shared_tree(directory, pid, request, deadline=None, hold=False, gues
     deadline = deadline if deadline is not None else time.monotonic() + SHARED_TREE_REFRESH_SECONDS
     answer = dict(request=request, at=time.time(), refreshed=False)
     try:
-        if isinstance(guest_deadline, (int, float)) and not isinstance(guest_deadline, bool):
+        guest_deadline = parse_deadline(guest_deadline)
+        if guest_deadline is not None:
             deadline = min(deadline, guest_deadline - SHARED_TREE_MARGIN)
         native = read(directory / "native.json", {})
         current = native.get("shared_tree")

@@ -789,6 +789,8 @@ class Pool(unittest.TestCase):
             runner.assert_not_called()
             building.assert_not_called()
         self.assertEqual((answer["refreshed"], answer["reason"]), (False, "no-deadline"))
+        answer = native_runner.refresh_shared_tree(directory, 1, "ef" * 8, guest_deadline=float("nan"))
+        self.assertEqual((answer["refreshed"], answer["reason"]), (False, "no-deadline"))
 
     def test_a_bind_is_reported_even_if_its_record_fails(self):
         self.entry("20261125T010000Z")
