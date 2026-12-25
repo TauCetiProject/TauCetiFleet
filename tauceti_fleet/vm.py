@@ -369,6 +369,12 @@ def start(config):
             if not start_memory_ok(config):
                 # Defer without consuming the startup interval; the slot retries in 5s.
                 return {}
+            if not native:
+                fitted = pr_guest_fit(config, boot_reservation)
+                if fitted is None:
+                    # Also deferred without consuming the startup interval.
+                    return {}
+                config = fitted
 
             def reserve(*, starting=False):
                 # Heavy guests keep their existing ten-second settling time.
@@ -486,6 +492,80 @@ def start_memory_ok(config=None):
         print("CI guest starts resumed: memory available", flush=True)
     _start_memory_deferred = deferred
     return not deferred
+
+
+# A PR guest's QEMU keeps the RAM its build touches until the job ends: free-page
+# reporting returns only pages the guest frees, not its page cache (ref-380). A
+# 112 GiB PR guest that touched 42 to 64 GB on tauchonki kept MemAvailable under the
+# workers' 20 GiB admission reserve for its whole job, so 0 of 60 workers ran for
+# hours, and back-to-back guests repeated it (TauCetiWorker ref-568, ref-569, 26 Dec
+# 2026). So on a host that also runs workers, a VM guest that takes only PR jobs
+# gets at most the RAM that would leave the workers' reserve if it touched all of
+# it, with vCPUs cut in proportion so each Lean process keeps the full shape's
+# share (the nightly build failed with 96 CPUs exposed at a 54 GiB cap). Below
+# PR_MIN_MEMORY_GIB the start waits PR_MEMORY_DEFER_SECONDS for memory to return
+# (a retiring guest, finishing rounds), then starts at that minimum anyway: PR CI
+# throughput is short too, and its job could not go to a busy host's runner instead.
+# host.json `ci_pr_min_memory_gib` (0 turns this off) and
+# `ci_pr_memory_defer_seconds` override the defaults.
+PR_MIN_MEMORY_GIB = 32
+PR_MEMORY_DEFER_SECONDS = 300
+_pr_fit_deferred_since = {}
+
+
+def pr_fit_settings(config):
+    """(minimum GiB, defer seconds) for fitting PR guests beside workers, each its default unless valid."""
+    def setting(name, default):
+        value = config.get(name, default)
+        return default if isinstance(value, bool) or not isinstance(value, int) or value < 0 else value
+    return setting("ci_pr_min_memory_gib", PR_MIN_MEMORY_GIB), setting("ci_pr_memory_defer_seconds", PR_MEMORY_DEFER_SECONDS)
+
+
+def pr_guest_fit(config, reserved=0, *, caps=None):
+    """The configuration to start a guest with, or None to defer the start.
+
+    A PR-only VM guest on a host with workers gets a smaller `_ci_shape` when its full
+    shape could push MemAvailable below the workers' admission reserve (see
+    PR_MIN_MEMORY_GIB). `reserved` is RAM already promised to booting guests.
+    """
+    if config.get("ci_kinds") != ["pr"] or not config.get("workers_enabled") or not config.get("max_workers"):
+        return config
+    minimum, defer = pr_fit_settings(config)
+    slot = config.get("ci_slot", 0)
+    if not minimum:
+        _pr_fit_deferred_since.pop(slot, None)
+        return config
+    from .capabilities import GIB, resources
+    from .capacity import guest_shape
+    from .host import worker_headroom
+
+    caps = caps or resources()
+    if not caps.get("memory_total"):
+        return config  # Unmeasurable memory does not change CI.
+    full = guest_shape(config, caps)
+    spare = int((caps["memory_available"] - reserved - worker_headroom(caps, ci_busy=True)) // GIB)
+    if spare >= full["memory_gib"]:
+        _pr_fit_deferred_since.pop(slot, None)
+        return config
+    minimum = min(minimum, full["memory_gib"])
+    memory = spare
+    if spare < minimum:
+        now = time.monotonic()
+        since = _pr_fit_deferred_since.setdefault(slot, now)
+        if now - since < defer:
+            if since == now:
+                print(f"PR guest start deferred: {max(0, spare)} GiB fits beside the workers' reserve, "
+                      f"{minimum} GiB is the least a PR guest gets; starting at that after {defer}s", flush=True)
+            return None
+        memory = minimum
+    _pr_fit_deferred_since.pop(slot, None)
+    vcpus = max(1, min(full["vcpus"], full["vcpus"] * memory // full["memory_gib"]))
+    shape = dict(vcpus=vcpus, memory_gib=memory)
+    event("ci_pr_guest_fitted", slot=slot, memory_gib=memory, vcpus=vcpus, full_memory_gib=full["memory_gib"],
+          spare_gib=spare)
+    print(f"PR guest sized {vcpus} vCPUs, {memory} GiB (full shape {full['vcpus']} vCPUs, {full['memory_gib']} GiB) "
+          "to keep the workers' memory reserve", flush=True)
+    return dict(config, _ci_shape=shape)
 
 
 def slot_file(config, name):

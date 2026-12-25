@@ -680,6 +680,15 @@ admission), compared with 83% (about 19 GiB) for ordinary CI, so a staging build
 slows at the ceiling instead of having its VM OOM-killed there. Already-running
 compilers can still grow together past it. The reserved staging guest can boot with
 14 GiB of free RAM instead of 20 GiB, retaining room for guest preparation.
+
+A PR guest keeps the RAM its build touches until its job ends, so on a host that
+also runs workers a VM guest taking only PR jobs boots with at most the RAM that
+would still leave the workers' admission reserve (`worker_headroom` with CI busy)
+if it touched all of it, and with its vCPUs cut in the same proportion. When less
+than `ci_pr_min_memory_gib` (default 32; 0 turns this off) would fit, the start
+waits up to `ci_pr_memory_defer_seconds` (default 300) for memory to return, then
+boots at that minimum. Both are `host.json` keys; the `ci_pr_guest_fitted` event
+records each smaller guest.
 Staging guests receive CPUWeight=10000 versus
 1000 for infra guests and 100 for PR guests; this is scheduling precedence, not a physical CPU reservation.
 
