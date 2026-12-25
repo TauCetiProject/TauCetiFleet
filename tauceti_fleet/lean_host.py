@@ -554,8 +554,9 @@ def legacy_compilers(known):
             if name == "lean":
                 with (p / "cmdline").open("rb") as stream:
                     args = stream.read(2048).split(b"\0")
-                # The language server and its per-file workers are not compilers.
-                if b"--server" not in args and b"--worker" not in args:
+                # The language server and its per-file workers are not compilers, and an
+                # unreaped zombie (empty command line) holds no memory.
+                if any(args) and b"--server" not in args and b"--worker" not in args:
                     counts["running"] += 1
                 continue
             if not name.startswith("python"):
