@@ -223,49 +223,78 @@ class PublisherRelief(unittest.TestCase):
         # ref-568: below the workers' two-file margin with nothing running, no worker can
         # start and nothing frees RAM, so holding relief for workers would stall both sides.
         self.guest("pr", ["pr"])
+        # A second guest without statistics (booting, or old) does not keep the hold.
+        self.guest("nightly", ["nightly"])
         self.status(relief=True)
         self.start()
-        running = dict(workers=0, guest=0)
+        running = dict(workers=0, pr=0, nightly=None)
         self.publisher.worker_compilers_running = lambda: running["workers"]
 
         def ask():
-            sample = dict(lean_statistics.empty(), observed=96 + running["guest"], waited=96,
-                          waiting_now=96, running_now=running["guest"])
             self.request += 1
             self.status(relief=True)
-            self.clients["pr"].sendall(f"{self.request}:96\nS".encode() + json.dumps(sample).encode() + b"\n")
+            for name, client in self.clients.items():
+                message = f"{self.request}:96\n".encode() if name == "pr" else b"0:0\n"
+                if running[name] is not None:
+                    sample = dict(lean_statistics.empty(), observed=96 + running[name], waited=96,
+                                  waiting_now=96 if name == "pr" else 0, running_now=running[name])
+                    message += b"S" + json.dumps(sample).encode() + b"\n"
+                client.sendall(message)
             self.step()
             return self.frames()["pr"]
 
         self.starve(dict(pr=96))
-        self.clock += lean_host.IDLE_SETTLE_SECONDS
         self.worker_wait = lean_pressure.MAX_WAIT_SECONDS / 2
-        ask()  # The publisher sees the guest's statistics from this step on.
         pr = ask()
         self.assertTrue(pr["permit"])
         self.assertEqual(pr["memory_margin"], "one_file")
         self.assertFalse(self.report()["held_for_workers"])
-        # Just after a permit its compilers may not show as running yet: the hold stays.
-        self.assertEqual(ask()["memory_margin"], "two_file")
+        # The margin stays one-file for the window, as compilers admitted in it start running:
+        # each re-checks the margin after its broker grant.
+        running["pr"] = 4
+        for _ in range(lean_host.IDLE_RELIEF_SECONDS - 2):
+            self.assertEqual(ask()["memory_margin"], "one_file")
         # Something runs, so RAM will be freed: workers compete on equal terms again.
-        self.clock += lean_host.IDLE_SETTLE_SECONDS
-        for key in running:
-            running[key] = 1
-            ask()  # Delivers the guest's new statistics.
+        self.clock += 2
+        self.assertEqual(ask()["memory_margin"], "two_file")
+        self.assertTrue(self.report()["held_for_workers"])
+        # A worker compiler or another guest's compiler running keeps the hold too. Guest
+        # statistics reach the publisher one step after they are sent.
+        running.update(pr=0, workers=1)
+        for _ in range(2):
             self.assertEqual(ask()["memory_margin"], "two_file")
-            self.assertTrue(self.report()["held_for_workers"])
-            running[key] = 0
+        running["nightly"] = 1
+        ask()
+        running["workers"] = 0
+        for _ in range(2):
+            self.assertEqual(ask()["memory_margin"], "two_file")
+        running["nightly"] = 0
         ask()
         self.assertEqual(ask()["memory_margin"], "one_file")
         # Enough RAM for a worker compiler to start: the hold applies, nothing running or not.
+        self.clock += lean_host.IDLE_RELIEF_SECONDS
         self.available = 25 * GIB
         self.assertGreater(self.available, ci_priority.headroom(TOTAL))
         self.assertEqual(ask()["memory_margin"], "two_file")
         self.assertTrue(self.report()["held_for_workers"])
-        # Unknown running workers (no collector) count as running.
+        # Unknown worker compilers (no collector) count as running.
         self.available = BETWEEN * GIB
         running["workers"] = None
         self.assertEqual(ask()["memory_margin"], "two_file")
+
+    def test_worker_compilers_running_reads_the_collector_and_legacy_scan(self):
+        with patch.object(lean_pressure, "cpu_sample", side_effect=self.cpu_sample):
+            publisher = lean_host.Publisher(collect=False)
+        self.addCleanup(publisher.close)
+        self.assertIsNone(publisher.worker_compilers_running())
+        publisher.statistics = object()
+        publisher.last_workers = dict(publisher.last_workers, running_now=0)
+        publisher.legacy = {}
+        self.assertEqual(publisher.worker_compilers_running(), 0)
+        publisher.last_workers = dict(publisher.last_workers, running_now=2)
+        publisher.legacy = dict(running=1)
+        self.assertEqual(publisher.worker_compilers_running(), 3)
+        publisher.statistics = None
 
     def test_worker_oldest_wait_reads_the_collector_and_legacy_scan(self):
         with patch.object(lean_pressure, "cpu_sample", side_effect=self.cpu_sample):

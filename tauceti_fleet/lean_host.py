@@ -39,14 +39,14 @@ RELIEF_ENGAGE_SECONDS = 120
 RELIEF_GAP_SECONDS = 60
 # While a worker compiler has waited this long, ordinary CI uses the two-file margin, so
 # worker and CI compilers compete on equal terms again, as without relief, and CI no
-# longer takes every freed GiB first while a round's build waits. The hold lapses while
-# RAM is below the workers' (two-file) margin and no compiler runs on the host or in any
-# guest: then no worker can start and nothing will free RAM, so holding the margin would
-# only stall both sides until lean_pressure.MAX_WAIT_SECONDS (ref-568).
+# longer takes every freed GiB first while a round's build waits.
 RELIEF_WORKER_WAIT_SECONDS = 180
-# Guests report statistics once a second, so a compiler admitted within this window may
-# not show as running yet. The hold stays until it lapses.
-IDLE_SETTLE_SECONDS = 3
+# The hold lapses for this long whenever RAM is below the workers' (two-file) margin and no
+# compiler runs on the host or in any guest: then no worker can start and nothing will free
+# RAM, so holding would stall both sides until lean_pressure.MAX_WAIT_SECONDS (ref-568).
+# The margin stays one-file for the whole window, because guest compilers poll for it every
+# few seconds and re-check it after their broker grants a start.
+IDLE_RELIEF_SECONDS = 10
 # Compiler starts admitted within this window count against the RAM they will
 # allocate, since a just-started compiler has not allocated yet.
 RAMP_SECONDS = 0.25
@@ -230,10 +230,11 @@ class Publisher:
         worker_wait = self.worker_oldest_wait()
         # Unknown worker waits (no collector) also suspend relief.
         workers_waiting_long = worker_wait is None or worker_wait >= RELIEF_WORKER_WAIT_SECONDS
-        if (workers_waiting_long and worker_wait is not None and available < ci_priority.headroom(total)
-                and time.monotonic() - getattr(self, "permitted_at", -math.inf) >= IDLE_SETTLE_SECONDS
-                and self.compilers_idle(paths)):
-            workers_waiting_long = False
+        if workers_waiting_long and worker_wait is not None and available < ci_priority.headroom(total):
+            if self.compilers_idle():
+                self.idle_relief_until = time.monotonic() + IDLE_RELIEF_SECONDS
+            if time.monotonic() < getattr(self, "idle_relief_until", -math.inf):
+                workers_waiting_long = False
         relieved = 0
         starved = 0
         for path in list(self.remote_statistics):
@@ -317,7 +318,6 @@ class Publisher:
                     self.granted[path] = permit
                     self.granted_at[path] = now
                     self.recent.extend([now] * starts)
-                    self.permitted_at = now
             except OSError:
                 # A slow or hostile guest cannot stall the other guests. Close
                 # after a partial frame too; the receiver discards that frame.
@@ -466,18 +466,20 @@ class Publisher:
         values = [self.last_workers.get("running_now", 0), getattr(self, "legacy", {}).get("running", 0)]
         return sum(v for v in values if type(v) is int and v > 0)
 
-    def compilers_idle(self, paths):
-        """Whether fresh telemetry shows no compiler running on the host or in any guest.
+    def compilers_idle(self):
+        """Whether no worker compiler runs and no connected guest's fresh statistics report one running.
 
-        Unknown counts as running: no worker collector, or a guest without fresh statistics.
+        Unknown worker counts (no collector) count as running. A guest without fresh statistics
+        (still booting, stopped, or an old guest) counts as idle: it would only make the
+        hold last until the wait limit, and relief keeps the one-file margin either way.
         """
         if self.worker_compilers_running() != 0:
             return False
-        for path in paths:
+        for path in self.clients:
             sample = self.remote_statistics.get(str(path))
             at = self.remote_statistics_times.get(str(path))
-            if not (isinstance(sample, dict) and type(at) in (int, float) and 0 <= time.time() - at <= TELEMETRY_SECONDS
-                    and sample.get("running_now", 1) == 0):
+            if (isinstance(sample, dict) and type(at) in (int, float) and 0 <= time.time() - at <= TELEMETRY_SECONDS
+                    and sample.get("running_now", 0) > 0):
                 return False
         return True
 
@@ -552,7 +554,8 @@ def legacy_compilers(known):
             if name == "lean":
                 with (p / "cmdline").open("rb") as stream:
                     args = stream.read(2048).split(b"\0")
-                if b"--server" not in args:
+                # The language server and its per-file workers are not compilers.
+                if b"--server" not in args and b"--worker" not in args:
                     counts["running"] += 1
                 continue
             if not name.startswith("python"):
