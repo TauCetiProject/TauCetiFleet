@@ -680,6 +680,31 @@ admission), compared with 83% (about 19 GiB) for ordinary CI, so a staging build
 slows at the ceiling instead of having its VM OOM-killed there. Already-running
 compilers can still grow together past it. The reserved staging guest can boot with
 14 GiB of free RAM instead of 20 GiB, retaining room for guest preparation.
+
+A PR guest keeps the RAM its build touches until its job ends, so on a host that
+also runs workers a shared slot's VM guest that takes PR jobs boots with at most the
+RAM that would, if it and the host's other live VM guests touched all of theirs (plus
+2 GiB for its QEMU), still leave the workers' admission reserve (`worker_headroom`
+with CI busy) and one worker's 2 GiB footprint above it, so a host at zero workers can
+still admit one, and CI's two-file compiler margin under the CI slice's memory
+ceilings. Its vCPUs are cut in the same proportion, and the fit is checked again with
+fresh measurements just before QEMU starts, shrinking the guest if memory went
+meanwhile. When less than `ci_pr_min_memory_gib` (default 32, at least 16; 0 turns
+this off) would fit, the start waits up to `ci_pr_memory_defer_seconds` (default 300)
+for memory to return, then boots at that minimum if CI's hard ceilings have room for
+it now, leaving the other guests' growth out. Where CI's ceilings could not hold that
+minimum even with nothing else running, it is capped at what they could hold (at least
+16 GiB), and the `ci_pr_guest_fitted` event records the cap. A ceiling that cannot be
+read caps the guest at the minimum without blocking its start. The wait is
+kept in the slot's state, so a failed launch or a controller restart does not start it
+again; one not retried for 15 minutes does. The size is fixed at boot, so an idle
+guest keeps it until its job ends. Protected and reserved staging slots keep their
+shape. Both are `host.json` keys; the `ci_pr_guest_fitted` event records each smaller
+guest. The fit's systemd queries share a 30-second budget per controller pass and stop
+two minutes into it. Within a pass every slot reuses the shared start check's systemd
+lookups, failures and timeouts included, so slots deferring at the fit never repeat
+them and delay the pass's worker admission decision, and no slot is skipped. A launch
+the ceilings can no longer hold after registration is withheld as an ordinary deferral.
 Staging guests receive CPUWeight=10000 versus
 1000 for infra guests and 100 for PR guests; this is scheduling precedence, not a physical CPU reservation.
 

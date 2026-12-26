@@ -3123,6 +3123,8 @@ def daemon():
                 slot_errors = {"pool": pool_error} if pool_error else {}
                 if stale:
                     slot_errors["inventory"] = "CI runner list unavailable; no CI guest starts: " + grace.error
+                # Every slot's PR guest fit in this pass shares one budget of systemctl queries.
+                vm.peer_scan_pass()
                 for index in indexes:
                     slot = slots.setdefault(index, CISlot(index))
                     try:

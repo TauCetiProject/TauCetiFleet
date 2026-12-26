@@ -292,12 +292,20 @@ CONTROL_START_GAP_SECONDS = 2
 SMALL_CONTROL_KINDS = (["control"], ["queue-control"], ["pr-status"])
 
 
-def control_boot_reservation():
+def control_boot_reservation(*, fit=False, budgeted=False):
     """Reserve untouched RAM of small guests until online or accepting a job.
 
     Their measured RSS can still be tiny immediately after launch. Counting
     their remaining shape prevents faster starts from overfilling the slice.
     Already charged cgroup RAM is present in the measured slice usage.
+
+    `fit` (pr_fit_room's figure) counts only guest RAM already touched: the guest's
+    anonymous memory less up to PR_QEMU_OVERHEAD_GIB of QEMU's own, as for running
+    guests (untouched_by_peer); host file cache is not guest RAM. The shared start check
+    keeps the cgroup's whole charge. `budgeted` (the launch-time check, after JIT
+    registration) also returns None once the scan budget is spent, so the caller falls
+    back to its earlier figure, and treats a lookup that timed out as unknown usage
+    (the full reservation) rather than raising. Unit lookups are cached per pass.
     """
     reserved = 0
     for index in slots_in_use():
@@ -307,13 +315,24 @@ def control_boot_reservation():
             continue
         charged = 0
         if value.get("unit"):
-            result = run(["systemctl", "--user", "show", value["unit"], "-p", "ControlGroup", "--value"], check=False)
-            relative = (result.stdout or "").strip() if result.returncode == 0 else ""
-            if relative:
-                try:
-                    charged = max(0, int((Path("/sys/fs/cgroup") / relative.lstrip("/") / "memory.current").read_text()))
-                except (OSError, ValueError):
-                    pass  # Unknown usage retains the full conservative reservation.
+            relative = unit_group(value["unit"], budgeted=budgeted, **({"timeout": 5} if budgeted else {}))
+            if relative == UNQUERIED:
+                return None
+            if relative == TIMED_OUT and not budgeted:
+                raise FleetError("systemctl timed out showing a control guest; no automatic mutation retry")
+            if relative not in (None, TIMED_OUT, ""):
+                group = Path("/sys/fs/cgroup") / relative.lstrip("/")
+                if fit or budgeted:
+                    held = guest_held_bytes(group, None)
+                    if held is None and budgeted:
+                        return None  # Unreadable: the caller keeps the start check's figure.
+                    # Unknown usage (0) retains the full conservative reservation.
+                    charged = max(0, (held or 0) - PR_QEMU_OVERHEAD_GIB * 1024**3)
+                else:
+                    try:
+                        charged = max(0, int((group / "memory.current").read_text()))
+                    except (OSError, ValueError):
+                        pass  # Unknown usage retains the full conservative reservation.
         reserved += max(0, value.get("memory_gib", 8) * 1024**3 - charged)
     return reserved
 
@@ -352,8 +371,13 @@ def start(config):
                     atomic(path, dict(boot_id=boot, next_start_monotonic=now + remaining))
                     return {}
             from . import native_runner
-            available = start_memory_available()
-            boot_reservation = control_boot_reservation()
+            # Within a controller pass the slots share these lookups' outcomes (_shared_outcomes).
+            _shared_check["active"] = True
+            try:
+                available = start_memory_available()
+                boot_reservation = control_boot_reservation()
+            finally:
+                _shared_check["active"] = False
             small_control = config.get("ci_kinds") in SMALL_CONTROL_KINDS
             measured_available = available
             if available is not None:
@@ -366,9 +390,20 @@ def start(config):
                           _ci_start_measured_available=measured_available, _ci_start_boot_reservation=boot_reservation)
             if native and config.get("ci_kinds") != ["infra"]:
                 config["ci_kinds"] = ["pr"]
-            if not start_memory_ok(config):
+            _shared_check["active"] = True
+            try:
+                memory_ok = start_memory_ok(config)
+            finally:
+                _shared_check["active"] = False
+            if not memory_ok:
                 # Defer without consuming the startup interval; the slot retries in 5s.
                 return {}
+            fitted = config if native else pr_guest_fit(config)
+            if fitted is None:
+                # Also deferred without consuming the startup interval; later slots in this
+                # pass reuse the shared check's lookups (_shared_outcomes).
+                return {}
+            config = fitted
 
             def reserve(*, starting=False):
                 # Heavy guests keep their existing ten-second settling time.
@@ -383,9 +418,12 @@ def start(config):
             # interval from launch completion (or a failed attempt).
             reserve(starting=True)
             try:
-                return _start(config)
+                value = _start(config)
             finally:
                 reserve()
+            if value and config.get("_ci_fit"):
+                pr_guest_launched(config, value)
+            return value
 
 
 # A new guest's boot and job setup allocate memory the Lean compiler gate never
@@ -397,11 +435,14 @@ _start_memory_deferred = False
 
 
 def start_memory_available():
-    """Available memory within the CI slice and its parents, or None if unmeasurable."""
-    result = run(
-        ["systemctl", "--user", "show", "tauceti-fleet-ci.slice", "-p", "ControlGroup", "--value"], check=False
-    )
-    relative = (result.stdout or "").strip() if result.returncode == 0 else ""
+    """Available memory within the CI slice and its parents, or None if unmeasurable.
+
+    The slice's control group is looked up through the per-pass cache (unit_group); a
+    lookup that times out raises FleetError, as before.
+    """
+    relative = unit_group(CI_SLICE)
+    if relative == TIMED_OUT:
+        raise FleetError("systemctl timed out showing the CI slice; no automatic mutation retry")
     if not relative or not (Path("/sys/fs/cgroup") / relative.lstrip("/")).is_dir():
         return None
     try:
@@ -438,8 +479,11 @@ def repair_forced_to_swap():
     10 to 12 Dec 2026). Memory taken from repair is for staging (decision 111), not
     for the next PR guest. False where there is no repair slice or no finite limit.
     """
-    result = run(["systemctl", "--user", "show", REPAIR_SLICE, "-p", "ControlGroup", "--value"], check=False)
-    relative = (result.stdout or "").strip() if result.returncode == 0 else ""
+    # Looked up through the per-pass cache (unit_group); a timeout fails the start, as before.
+    relative = unit_group(REPAIR_SLICE)
+    if relative == TIMED_OUT:
+        raise FleetError("systemctl timed out showing the repair slice; no automatic mutation retry")
+    relative = relative or ""
     cg = Path("/sys/fs/cgroup") / relative.lstrip("/")
     if not relative or not cg.is_dir():
         return False
@@ -486,6 +530,521 @@ def start_memory_ok(config=None):
         print("CI guest starts resumed: memory available", flush=True)
     _start_memory_deferred = deferred
     return not deferred
+
+
+# A PR guest's QEMU keeps the RAM its build touches until the job ends: free-page
+# reporting returns only pages the guest frees, not its page cache (ref-380). A
+# 112 GiB PR guest that touched 42 to 64 GB on tauchonki kept MemAvailable under the
+# workers' 20 GiB admission reserve for its whole job, so 0 of 60 workers ran for
+# hours, and back-to-back guests repeated it (TauCetiWorker ref-568, ref-569, 26 Dec
+# 2026). So on a host that also runs workers, a shared slot's VM guest that takes PR
+# jobs gets at most the RAM that, if it and every other live VM guest on the host
+# touched all of their RAM (plus PR_QEMU_OVERHEAD_GIB for its QEMU), would still leave
+# the workers' reserve and one worker's footprint above it (Scaler grows the allowance
+# only by whole footprints above the reserve, so a host at 0 workers could otherwise
+# never admit one), and would leave CI's two-file compiler margin under the CI slice's
+# own and ancestor memory ceilings. Its vCPUs are cut in proportion, so each Lean
+# process keeps the full shape's share (the nightly build failed with 96 CPUs exposed
+# at a 54 GiB cap). The fit is checked again with fresh measurements just before QEMU
+# starts (pr_guest_refit), after JIT registration and disk creation.
+# Below PR_MIN_MEMORY_GIB the start waits PR_MEMORY_DEFER_SECONDS for memory to
+# return (a retiring guest, finishing rounds), then starts at that minimum anyway if
+# CI's hard ceilings have room for it now: PR CI throughput is short too, and its job
+# could not go to a busy host's runner instead. That check leaves out the other
+# guests' growth (the overcommit CI's guests already share): on tauchonki a warm idle
+# nightly guest's 62 GiB of untouched shape would otherwise keep the PR slot empty for
+# as long as it stays warm (112 GiB ceiling, 19 GiB compiler margin). A ceiling too
+# small to hold the minimum even with nothing else running caps it at what it could
+# hold, at least PR_MIN_MEMORY_FLOOR_GIB (pr_fit_minimum), and the fitted event says so. The size is chosen at boot; an idle guest keeps it until its
+# job ends. Protected and reserved staging slots keep their shape. host.json
+# `ci_pr_min_memory_gib` (0 turns this off; otherwise at least PR_MIN_MEMORY_FLOOR_GIB)
+# and `ci_pr_memory_defer_seconds` override the defaults.
+PR_MIN_MEMORY_GIB = 32
+# A guest needs one worst-case Lean file (about 8.8 GiB) free inside it after its
+# kernel, runner and Lake, or no compiler there can ever start.
+PR_MIN_MEMORY_FLOOR_GIB = 16
+PR_MEMORY_DEFER_SECONDS = 300
+PR_QEMU_OVERHEAD_GIB = 2
+# A wait not retried for this long (the slot was held for another reason, or withdrawn)
+# starts afresh. It outlasts the controller's 60 s back-off after a failed launch (a
+# broker 502), and the wait is kept in the slot's state, so neither a launch error nor
+# a controller restart begins another wait.
+PR_DEFER_STALE_SECONDS = 900
+
+
+def pr_fit_settings(config):
+    """(minimum GiB, defer seconds) for fitting PR guests beside workers, each its default unless valid."""
+    def setting(name, default, least=0):
+        value = config.get(name, default)
+        valid = not isinstance(value, bool) and isinstance(value, int) and (value == 0 or value >= least)
+        return value if valid else default
+    return (setting("ci_pr_min_memory_gib", PR_MIN_MEMORY_GIB, PR_MIN_MEMORY_FLOOR_GIB),
+            setting("ci_pr_memory_defer_seconds", PR_MEMORY_DEFER_SECONDS))
+
+
+def pr_fit_scope(config):
+    """True for a shared slot's PR guest on a host with workers (see PR_MIN_MEMORY_GIB)."""
+    return bool(pr_fit_settings(config)[0] and "pr" in (config.get("ci_kinds") or [])
+                and not config.get("ci_staging_reserved") and config.get("ci_slot_runner_group_id") is None
+                and config.get("workers_enabled") and config.get("max_workers"))
+
+
+def untouched_guest_bytes(slot, deadline=None):
+    """RAM the other slots' live VM guests may still take: see untouched_by_peer."""
+    return sum(untouched_by_peer(slot, deadline).values())
+
+
+# The longest the peer reads of one fit may take together (pr_fit_room reads every peer
+# twice). The controller pass waits on them under the start lock, and its worker
+# admission decision stands for at most host.ADMISSION_HOLD (180 s) after the last pass.
+PR_PEER_SCAN_SECONDS = 20
+# The most the systemctl queries made for starts in one controller pass may take together
+# (peer_scan_pass starts a pass's budget, which lasts the whole pass), well under
+# ADMISSION_HOLD however many slots defer. In a process with no controller passes a
+# budget older than PR_PEER_SCAN_WINDOW_SECONDS restarts by itself.
+PR_PEER_SCAN_PASS_SECONDS = 30
+PR_PEER_SCAN_WINDOW_SECONDS = 180
+_scan_budget = dict(anchor=None, spent=0.0, controller=False)
+# Each unit's control group, looked up at most once per budget (unit_group): every later
+# read in the pass, for any slot, is a cgroup file read.
+_unit_groups = {}
+# Each unit's last control group path seen, across passes (unit_group).
+_known_groups = {}
+# The outcome of a unit lookup that timed out; one whose systemctl failed is None.
+TIMED_OUT = "timed out"
+# A lookup not made because the budget is spent (budgeted callers only).
+UNQUERIED = "unqueried"
+# Fit queries stop this far into a controller pass, so they cannot push its worker
+# admission decision past the hold however slow the rest of the pass is.
+PR_PEER_SCAN_PASS_DEADLINE_SECONDS = 120
+
+
+# Whether the shared start check (every guest's, before the fit) is measuring: start sets it.
+_shared_check = dict(active=False)
+# The shared start check's lookups in this controller pass, failures and timeouts included.
+# On main the first eligible slot launches and the start pacing then holds the others
+# before they measure anything; a PR fit deferral does not arm that pacing, so every later
+# slot reuses these outcomes, applied as main applies them, rather than asking again.
+# No slot is skipped, and the pass makes no more lookups than main's.
+_shared_outcomes = {}
+
+
+def peer_scan_pass(*, controller=True):
+    """Start a budget for the starts' systemctl queries; `controller` for a controller pass.
+
+    A controller pass keeps its one budget until the next pass starts another, however
+    long it runs. In a process with no controller passes (an enable, a manual start), a
+    budget older than PR_PEER_SCAN_WINDOW_SECONDS restarts by itself. Starting a budget
+    forgets every cached unit lookup.
+    """
+    _scan_budget.update(anchor=time.monotonic(), spent=0.0, controller=controller)
+    _unit_groups.clear()
+    _shared_outcomes.clear()
+    # Forget retired guests' paths: keep the slices' and the units slots still record.
+    live = {CI_SLICE, REPAIR_SLICE}
+    for index in slots_in_use():
+        try:
+            unit = read(slot_file({"ci_slot": index}, "vm.json"), {}).get("unit")
+        except (FleetError, OSError, ValueError):
+            unit = None
+        if unit:
+            live.add(unit)
+    for unit in [unit for unit in _known_groups if unit not in live]:
+        del _known_groups[unit]
+
+
+def scan_budget_left():
+    """Seconds of systemctl queries left in the current budget, starting one if due."""
+    now = time.monotonic()
+    if (not _scan_budget.get("controller") and (_scan_budget["anchor"] is None
+                                                or now - _scan_budget["anchor"] > PR_PEER_SCAN_WINDOW_SECONDS)):
+        peer_scan_pass(controller=False)
+    left = PR_PEER_SCAN_PASS_SECONDS - _scan_budget["spent"]
+    if _scan_budget.get("controller"):
+        left = min(left, PR_PEER_SCAN_PASS_DEADLINE_SECONDS - (now - _scan_budget["anchor"]))
+    return left
+
+
+def unit_group(unit, *, timeout=30, budgeted=False):
+    """A unit's control group path ("" for none), None if systemctl failed, or TIMED_OUT.
+
+    A path, or "" (no control group), is cached for the rest of the budget, so a slow
+    systemd costs one successful query per unit per controller pass rather than one per
+    slot. A failure or timeout is not cached: the next caller asks again, as main does. A
+    cached "" is trusted only while the unit's last known control group (systemd's path
+    for a unit does not change) is still absent, so a slice that came up during the pass
+    is seen; for a unit never seen with one, "" is asked again. Each query's time is charged to the budget. A `budgeted` caller gets
+    UNQUERIED instead of a query once the budget is spent, and its query's timeout is cut
+    to what is left; an unbudgeted one (main's start check) is always answered.
+    """
+    left = scan_budget_left()
+    shared = _shared_check["active"] and not budgeted and _scan_budget.get("controller")
+    if shared and unit in _shared_outcomes:
+        return _shared_outcomes[unit]
+    if unit in _unit_groups:
+        cached = _unit_groups[unit]
+        if cached:
+            return cached
+        known = _known_groups.get(unit)
+        if known is not None:
+            if (Path("/sys/fs/cgroup") / known.lstrip("/")).is_dir():
+                _unit_groups[unit] = known  # It came up again where it was.
+                return known
+            return ""  # Still absent.
+        # Never seen with a control group, so its absence cannot be checked: ask again.
+    if budgeted:
+        if left <= 0:
+            return UNQUERIED
+        timeout = min(timeout, left)
+    now = time.monotonic()
+    try:
+        result = run(["systemctl", "--user", "show", unit, "-p", "ControlGroup", "--value"],
+                     check=False, timeout=timeout)
+        outcome = (result.stdout or "").strip() if result.returncode == 0 else None
+    except FleetError:
+        outcome = TIMED_OUT
+    except OSError:
+        if not budgeted:
+            raise  # The shared start check's error stands, as on main.
+        outcome = None  # systemctl could not be started (EAGAIN): a failed fit lookup.
+    finally:
+        _scan_budget["spent"] += max(0.0, time.monotonic() - now)
+    if shared:
+        _shared_outcomes[unit] = outcome
+    if outcome not in (None, TIMED_OUT):
+        _unit_groups[unit] = outcome
+        if outcome:
+            _known_groups[unit] = outcome
+    return outcome
+
+
+CI_SLICE = "tauceti-fleet-ci.slice"
+# The ceiling's lookup of the CI slice, when it is the pass's first.
+PR_CI_SLICE_LOOKUP_SECONDS = 5
+
+
+def untouched_by_peer(slot, deadline=None):
+    """{slot: RAM its live VM guest may still take}: each shape less what its QEMU holds.
+
+    What a guest holds is its QEMU's anonymous memory (guest_held_bytes), less up to
+    PR_QEMU_OVERHEAD_GIB taken as QEMU's own. A small control guest still booting is
+    left out, because control_boot_reservation counts it; once online or busy it counts
+    here. A guest whose unit cannot be queried, or whose usage cannot be read, counts its
+    whole shape: only a unit with no control group has stopped. Past `deadline` (a
+    time.monotonic value) no more units are queried and the rest count whole shapes.
+    """
+    from . import native_runner
+
+    untouched = {}
+    for index in slots_in_use():
+        if index == slot:
+            continue
+        value = read(slot_file({"ci_slot": index}, "vm.json"), {})
+        if not value.get("unit") or native_runner.is_native(value) or not value.get("memory_gib"):
+            continue
+        if value.get("ci_kinds") in SMALL_CONTROL_KINDS and not (value.get("online_observed_at") or value.get("busy")):
+            continue
+        remaining = 5 if deadline is None else min(5, deadline - time.monotonic())
+        relative = unit_group(value["unit"], timeout=remaining, budgeted=True) if remaining > 0 else UNQUERIED
+        if relative == "":
+            continue  # Not running: it holds nothing and will touch nothing.
+        # Unknown usage counts the guest's whole shape.
+        known = relative not in (None, TIMED_OUT, UNQUERIED)
+        held = guest_held_bytes(Path("/sys/fs/cgroup") / relative.lstrip("/")) if known else 0
+        held = max(0, held - PR_QEMU_OVERHEAD_GIB * 1024**3)
+        untouched[index] = max(0, value["memory_gib"] * 1024**3 - held)
+    return untouched
+
+
+def guest_held_bytes(group, unreadable=0):
+    """A guest cgroup's anonymous memory, where QEMU keeps guest RAM, or `unreadable`.
+
+    Host file cache, clean or dirty (qcow2 writes awaiting writeback), is not guest RAM.
+    """
+    try:
+        stats = {k: int(v) for k, v in (line.split() for line in (group / "memory.stat").read_text().splitlines())}
+        return max(0, stats["anon"])
+    except (OSError, ValueError, KeyError):
+        return unreadable
+
+
+def ci_ceiling():
+    """(total, headroom) under the CI slice's own and ancestor hard memory limits.
+
+    None when no ancestor has a hard limit. Raises OSError or ValueError when a limit
+    cannot be read, including when the slice has no control group (inactive or being
+    recreated: its limits apply again when it returns). Unlike start_memory_available this leaves
+    host MemAvailable out: that is the workers' figure, and folding it in here would let
+    host pressure alone hold back a guest the ceilings can take. Headroom counts clean
+    file cache as reclaimable, as CI's compiler gate does.
+    """
+    # Within the budget: a successful lookup is cached for the pass (start_memory_available
+    # and pr_fit_room make it before any peer is read), so only a lookup that failed is
+    # asked again, while the budget lasts.
+    relative = unit_group(CI_SLICE, timeout=PR_CI_SLICE_LOOKUP_SECONDS, budgeted=True)
+    if relative in (None, TIMED_OUT, UNQUERIED):
+        raise OSError("systemctl could not show the CI slice")
+    root = Path("/sys/fs/cgroup")
+    group = root / relative.lstrip("/")
+    if not relative:
+        raise OSError("the CI slice has no control group")
+    if not group.is_dir():
+        # The slice exists but its cgroup is gone (being recreated): its limits still
+        # apply when it returns, so this is an unreadable ceiling, not an absent one.
+        raise OSError(f"CI slice cgroup {relative} is missing")
+    total = headroom = None
+    while group.is_relative_to(root) and group != root:
+        value = (group / "memory.max").read_text().strip() if (group / "memory.max").exists() else "max"
+        if value != "max":
+            limit = int(value)
+            stats = {k: int(v) for k, v in (line.split() for line in (group / "memory.stat").read_text().splitlines())}
+            used = int((group / "memory.current").read_text()) - clean_file_bytes(dict(stats, file_dirty=stats.get(
+                "file_dirty", 0), file_writeback=stats.get("file_writeback", 0)))
+            total = limit if total is None else min(total, limit)
+            headroom = max(0, limit - used) if headroom is None else min(headroom, max(0, limit - used))
+        group = group.parent
+    return None if total is None else (total, headroom)
+
+
+def pr_fit_room(config, reserved, caps=None):
+    """The room for a PR guest, in GiB of its RAM (see PR_MIN_MEMORY_GIB), as a dict.
+
+    `workers`: what fits beside the workers if every live VM guest touched all of its RAM;
+    None when host memory is unmeasurable. `ceiling`: what fits under CI's hard memory
+    ceilings on the same assumption, and `ceiling_now`: what fits under them now, leaving
+    the other guests' growth out (the overcommit CI's guests already share).
+    `ceiling_cap`: what fits under them with nothing else running, the most a minimum can
+    be. All four None without a hard ceiling or when one could not be read;
+    `ceiling_unreadable` True in the second case, when neither the read before the peer
+    scan nor the one after it succeeded. `reserved` is RAM promised to booting control
+    guests, or a function giving it, then read before and after the samples and the larger
+    taken. Each other guest is read before and after the free memory and its larger growth taken, so a guest
+    growing or returning RAM between the reads never makes the room look bigger.
+    """
+    from .capabilities import GIB, resources
+    from .host import WORKER_FOOTPRINT, worker_headroom
+
+    slot = config.get("ci_slot", 0)
+    deadline = time.monotonic() + PR_PEER_SCAN_SECONDS
+    # `reserved` may be a function, read on both sides of the samples like the peers.
+    reserve = reserved if callable(reserved) else (lambda: reserved)
+    # The CI slice first, while the budget is whole, so a spent budget cannot hide a ceiling.
+    unit_group(CI_SLICE, timeout=PR_CI_SLICE_LOOKUP_SECONDS, budgeted=True)
+    reserved_before = reserve()
+    before = untouched_by_peer(slot, deadline)
+    caps = caps or resources()
+
+    def ceiling():
+        try:
+            return ci_ceiling(), False
+        except (OSError, ValueError, KeyError):
+            return None, True
+
+    measured, unreadable = ceiling()
+    after = untouched_by_peer(slot, deadline)
+    # Again after the scan, which can take seconds while peers keep touching RAM: the smaller.
+    again, unreadable_again = ceiling()
+    # Whichever reading succeeded; the smaller where both did.
+    readable = [value for value, bad in ((measured, unreadable), (again, unreadable_again)) if not bad]
+    unreadable = not readable
+    limits = [value for value in readable if value is not None]
+    measured = (min(total for total, _ in limits), min(headroom for _, headroom in limits)) if limits else None
+    untouched = sum(max(before.get(index, 0), after.get(index, 0)) for index in {*before, *after})
+    reserved = max(reserved_before, reserve())
+    room = dict(caps=caps, workers=None, ceiling=None, ceiling_now=None, ceiling_cap=None,
+                ceiling_unreadable=unreadable)
+    if caps.get("memory_total"):
+        room["workers"] = int((caps["memory_available"] - reserved - untouched - worker_headroom(caps, ci_busy=True)
+                               - WORKER_FOOTPRINT) // GIB) - PR_QEMU_OVERHEAD_GIB
+    if measured is not None:
+        # CI's compiler gate under the ceilings: two worst-case files of the ceilings' own total.
+        total, headroom = measured
+        # A ceiling of 0 is a measured ceiling with no room.
+        margin = int(total * (1 - lean_pressure.memory_limit(total) / 100)) if total > 0 else 0
+        now = headroom - margin
+        room["ceiling_cap"] = int((total - margin) // GIB) - PR_QEMU_OVERHEAD_GIB
+        # Room now leaves booting control guests' growth out too, like the other guests':
+        # it is part of the overcommit, and start_memory_ok already holds their reservation.
+        room["ceiling_now"] = int(now // GIB) - PR_QEMU_OVERHEAD_GIB
+        room["ceiling"] = int((now - reserved - untouched) // GIB) - PR_QEMU_OVERHEAD_GIB
+    return room
+
+
+def pr_fit_minimum(config, full, room):
+    """(the least a PR guest gets, whether CI's ceilings capped it below the setting).
+
+    A ceiling too small to ever hold the configured minimum, even with nothing else
+    running, caps it at what it could hold (at least PR_MIN_MEMORY_FLOOR_GIB), so the slot
+    stays usable without booting a guest past the ceiling.
+    """
+    minimum = min(pr_fit_settings(config)[0], full["memory_gib"])
+    cap = room["ceiling_cap"]
+    if cap is not None and cap < minimum:
+        return max(PR_MIN_MEMORY_FLOOR_GIB, cap), True
+    return minimum, False
+
+
+def pr_fit_reservation(config):
+    """Booting control guests' reservation for the fit, within the pass's scan budget.
+
+    Never raises: once the budget is spent, or if the reading fails, it is the start
+    check's figure (start's `_ci_start_boot_reservation`, main's arithmetic), so a slow or
+    failing systemd neither stalls the pass nor backs the slot off from inside the fit.
+    """
+    try:
+        value = control_boot_reservation(budgeted=True)
+    except (FleetError, OSError, ValueError, KeyError):
+        value = None
+    return (config.get("_ci_start_boot_reservation") or 0) if value is None else value
+
+
+def pr_fit_shape(full, memory):
+    """`full` cut to `memory` GiB, its vCPUs in the same proportion."""
+    return dict(vcpus=max(1, min(full["vcpus"], full["vcpus"] * memory // full["memory_gib"])), memory_gib=memory)
+
+
+def pr_fit_wait_clear(config):
+    slot_file(config, "pr-fit-wait.json").unlink(missing_ok=True)
+
+
+def pr_guest_fit(config, reserved=None, *, caps=None):
+    """The configuration to start a VM guest with, or None to defer the start.
+
+    A shared slot's PR guest on a host with workers gets `_ci_fit` (its full shape and
+    the room measured), and a smaller `_ci_shape` when its full shape does not fit (see
+    PR_MIN_MEMORY_GIB). `reserved` is RAM already promised to booting control guests,
+    by default control_boot_reservation's figure for the fit.
+    """
+    config = {k: v for k, v in config.items() if k not in ("_ci_shape", "_ci_fit")}
+    if not pr_fit_scope(config):
+        pr_fit_wait_clear(config)
+        return config
+    from .capacity import guest_shape
+
+    if reserved is None:
+        reserved = lambda: pr_fit_reservation(config)  # noqa: E731
+    room = pr_fit_room(config, reserved, caps)
+    # Either measurement alone still bounds the guest: a failed host probe leaves the ceiling.
+    terms = [value for value in (room["workers"], room["ceiling"]) if value is not None]
+    full = guest_shape(config, room["caps"])
+    minimum, capped = pr_fit_minimum(config, full, room)
+    if room["ceiling_unreadable"]:
+        # Unknown room under the ceilings neither blocks CI nor counts as unlimited: at most
+        # the minimum, still under start_memory_ok's 20 GiB check (main boots the full shape).
+        terms.append(minimum)
+    if not terms:
+        pr_fit_wait_clear(config)
+        return config  # Unmeasurable memory does not change CI.
+    defer = pr_fit_settings(config)[1]
+    fits = min(terms)
+    fit = pr_fit_record(full, room, minimum, capped)
+    memory = fits
+    path = slot_file(config, "pr-fit-wait.json")
+    try:
+        wait = read(path, {})
+    except FleetError:
+        wait = {}  # An unreadable wait is no wait: it never stops the start, and is rewritten.
+    now = time.time()
+    since, seen = wait.get("since"), wait.get("seen")
+    fresh = not (type(since) in (int, float) and type(seen) in (int, float)
+                 and since <= now and now - seen <= PR_DEFER_STALE_SECONDS)
+    if fits >= minimum:
+        if wait and fresh:
+            pr_fit_wait_clear(config)  # Gone stale: a later shortfall waits afresh.
+        elif wait:
+            # Still retrying (a launch may be failing): keep the wait from going stale.
+            atomic(path, dict(wait, seen=now))
+    else:
+        if fresh:
+            since = now
+        due = now - since >= defer
+        # The minimum needs room under CI's ceilings now; the other guests' growth is the
+        # overcommit CI already shares, which a warm idle nightly guest would otherwise
+        # make permanent (tauchonki: 112 GiB ceiling, 64 GiB nightly shape).
+        ceiling = due and room["ceiling_now"] is not None and room["ceiling_now"] < minimum
+        atomic(path, dict(since=since, seen=now, ceiling=ceiling))
+        if not due:
+            if fresh:
+                print(f"PR guest start deferred: {max(0, fits)} GiB fits beside the workers' reserve and under "
+                      f"CI's memory ceiling, {minimum} GiB is the least a PR guest gets; starting at that after "
+                      f"{defer}s", flush=True)
+            return None
+        if ceiling:
+            if not wait.get("ceiling"):
+                print(f"PR guest start deferred: {max(0, room['ceiling_now'])} GiB fits under CI's memory ceiling, "
+                      f"{minimum} GiB is the least a PR guest gets", flush=True)
+            return None
+        memory = minimum
+    # The approved shape is pinned even when it is the full one: QEMU's arguments would
+    # otherwise recompute it from a later host probe. The wait is kept until a guest
+    # launches, so a failed launch does not restart it.
+    return dict(config, _ci_shape=pr_fit_shape(full, min(memory, full["memory_gib"])), _ci_fit=fit)
+
+
+class LaunchWithheld(FleetError):
+    """pr_guest_refit's veto: _start retires the registration and defers, as the fit would."""
+
+
+def pr_guest_refit(config):
+    """Shrink, never grow, a fitted PR guest to fresh measurements just before QEMU starts.
+
+    JIT registration and disk creation run between pr_guest_fit and the launch, while
+    running guests and worker rounds keep allocating. The registration is made by then,
+    so beside the workers this never defers: a guest that now fits less than the minimum
+    starts at it, as does one whose ceilings cannot be read now. One CI's ceilings cannot
+    hold now raises LaunchWithheld, and _start defers as the first fit would.
+    """
+    fit = config.get("_ci_fit")
+    if not fit:
+        return config
+    from .capacity import guest_shape
+
+    try:
+        room = pr_fit_room(config, lambda: pr_fit_reservation(config))
+    except (FleetError, OSError, ValueError, KeyError) as exc:
+        # Never abort a registered launch on a failed measurement: it keeps the approved shape.
+        print(f"PR guest launch-time check skipped: {exc}", flush=True)
+        return config
+    full = dict(vcpus=fit["full_vcpus"], memory_gib=fit["full_memory_gib"])
+    minimum, capped = pr_fit_minimum(config, full, room)
+    # Either measurement alone still bounds the guest: a failed host probe does not skip the
+    # ceiling, and an unreadable ceiling caps the guest at the minimum, as in pr_guest_fit.
+    terms = [value for value in (room["workers"], room["ceiling"]) if value is not None]
+    if room["ceiling_unreadable"]:
+        terms.append(minimum)
+    if not terms:
+        return config
+    fits = min(terms)
+    current = guest_shape(config, room["caps"])["memory_gib"] if config.get("_ci_shape") else full["memory_gib"]
+    memory = min(current, max(minimum, fits))
+    if room["ceiling_now"] is not None and room["ceiling_now"] < memory:
+        # Where pr_guest_fit would defer: _start's failure path retires the registration
+        # and returns a deferral, and the slot's wait is kept for the retry.
+        raise LaunchWithheld(f"PR guest launch withheld: {max(0, room['ceiling_now'])} GiB fits under CI's memory "
+                         f"ceiling, the guest needs {memory} GiB")
+    if memory >= current:
+        return config
+    print(f"PR guest refitted to {memory} GiB: {max(0, fits)} GiB fits now", flush=True)
+    return dict(config, _ci_shape=pr_fit_shape(full, memory), _ci_fit=pr_fit_record(full, room, minimum, capped))
+
+
+def pr_fit_record(full, room, minimum, capped):
+    """The fit's figures, kept with the guest and its ci_pr_guest_fitted event."""
+    return dict(full_vcpus=full["vcpus"], full_memory_gib=full["memory_gib"], spare_gib=room["workers"],
+                ceiling_spare_gib=room["ceiling"], ceiling_now_gib=room["ceiling_now"], minimum_gib=minimum,
+                minimum_capped_by_ceiling=capped)
+
+
+def pr_guest_launched(config, value):
+    """End a PR slot's wait once its guest has launched, and record a smaller guest."""
+    fit = value.get("pr_fit") or config["_ci_fit"]  # The launch-time figures, if refitted.
+    pr_fit_wait_clear(config)
+    if not value.get("memory_gib") or value["memory_gib"] >= fit["full_memory_gib"]:
+        return
+    slot = config.get("ci_slot", 0)
+    event("ci_pr_guest_fitted", slot=slot, vcpus=value["vcpus"], memory_gib=value["memory_gib"], **fit)
+    print(f"PR guest sized {value['vcpus']} vCPUs, {value['memory_gib']} GiB (full shape {fit['full_vcpus']} vCPUs, "
+          f"{fit['full_memory_gib']} GiB) to keep the workers' memory reserve", flush=True)
 
 
 def slot_file(config, name):
@@ -597,6 +1156,7 @@ def _start(config):
     directory = state_dir() / "vms" / instance
     disk = directory / "disk.qcow2"
     unit = "tauceti-fleet-vm-" + instance
+    launched = False
     try:
         directory.mkdir(parents=True, mode=0o700)
         native = config.get("_ci_backend") == native_runner.RUNTIME
@@ -649,6 +1209,7 @@ def _start(config):
                 "cd /opt/actions-runner; set +e; su -s /bin/bash runner -c './run.sh --jitconfig \"$(cat .jit)\"'; poweroff",
             ]
             seed = cloud_seed(directory, commands, name=name)
+            config = pr_guest_refit(config)
         value = dict(
             slot=config.get("ci_slot", 0),
             ci_kinds=config.get("ci_kinds", ["staging"]),
@@ -665,12 +1226,14 @@ def _start(config):
             pressure_protocol=2,
             lean_statistics_protocol=1,
             **(runtime_fields if native else dict(guest_shape(config), disk_gib=guest_disk_gib(config))),
+            **({"pr_fit": config["_ci_fit"]} if config.get("_ci_fit") else {}),
         )
         # Record the prospective unit before launch: a controller/process crash
         # can then recover either the existing guest or the unused registration.
         atomic(slot_file(config, "vm.json"), value)
         # A transient user service survives controller restart; its slice bounds
         # all QEMU threads. No guest-writable path is shared with host secrets.
+        launched = True
         run(
             [
                 "systemd-run",
@@ -698,8 +1261,12 @@ def _start(config):
         event("ci_vm_started", runner_id=runner_id)
         registration.unlink(missing_ok=True)
         return value
-    except Exception:
-        run(["systemctl", "--user", "stop", unit + ".service"], check=False)
+    except Exception as exc:
+        withheld = isinstance(exc, LaunchWithheld)
+        if launched:
+            # A unit never launched (a withheld launch, a failed disk) has nothing to stop,
+            # and a stop that timed out would skip retiring the registration below.
+            run(["systemctl", "--user", "stop", unit + ".service"], check=False)
         try:
             github.retire_runner(config, runner_id)
             registration.unlink(missing_ok=True)
@@ -713,6 +1280,9 @@ def _start(config):
             ci_tree.release(instance)
         if read(slot_file(config, "vm.json"), {}).get("instance") == instance:
             slot_file(config, "vm.json").unlink(missing_ok=True)
+        if withheld:
+            print(str(exc), flush=True)
+            return {}  # Deferred: the slot retries at its ordinary interval, not the back-off.
         raise
 
 
