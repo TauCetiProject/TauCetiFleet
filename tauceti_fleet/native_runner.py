@@ -868,10 +868,14 @@ def inside(directory):
     if libc.umount2(ctypes.c_char_p(b"/.oldroot"), 2) != 0:
         raise OSError(ctypes.get_errno(), "old root unmount failed")
     os.rmdir("/.oldroot")
-    os.execve("/usr/bin/python3", ["python3", "/usr/local/bin/tauceti_native_inside.py"],
-              dict(PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", HOME="/root", LANG="C.UTF-8",
-                   TAUCETI_NATIVE_PRESSURE_FD=os.environ["TAUCETI_NATIVE_PRESSURE_FD"],
-                   TAUCETI_NATIVE_DISK_BUDGET_GIB=str(disk_budget_gib(native))))
+    os.execve("/usr/bin/python3", ["python3", "/usr/local/bin/tauceti_native_inside.py"], bootstrap_environment(native))
+
+
+def bootstrap_environment(native):
+    """The trusted bootstrap's whole environment: nothing from the guest, its budget from native.json."""
+    return dict(PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", HOME="/root", LANG="C.UTF-8",
+                TAUCETI_NATIVE_PRESSURE_FD=os.environ["TAUCETI_NATIVE_PRESSURE_FD"],
+                TAUCETI_NATIVE_DISK_BUDGET_GIB=str(disk_budget_gib(native)))
 
 
 def disk_budget_gib(native):

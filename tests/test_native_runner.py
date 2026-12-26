@@ -396,6 +396,26 @@ class NativeRunner(unittest.TestCase):
                     self.assertEqual(native.disk_budget_gib(store.read(directory / "native.json")), budget)
         for recorded in (None, 129, "192", True, 192.0):
             self.assertEqual(native.disk_budget_gib(dict(disk_budget_gib=recorded)), native_inside.DISK_BUDGET_GIB)
+        with patch.dict(os.environ, TAUCETI_NATIVE_PRESSURE_FD="9", TAUCETI_NATIVE_DISK_BUDGET_GIB="192"):
+            for recorded, budget in ((192, 192), (None, 128)):
+                environment = native.bootstrap_environment(dict(disk_budget_gib=recorded) if recorded else {})
+                self.assertEqual(native_inside.disk_budget_gib(environment), budget)
+                self.assertEqual(environment["TAUCETI_NATIVE_PRESSURE_FD"], "9")
+
+    def test_one_free_space_reading_decides_both_start_thresholds(self):
+        config = dict(store.host_config(), **self.config, _ci_backend=native.RUNTIME)
+        store.atomic(store.data_dir() / "images/prepared.json", {"sha256": "a" * 64})
+        # Room for an ordinary start but not a large one, then a second reading that would
+        # fall below the start minimum: the guest falls back on the first reading alone.
+        readings = [Mock(free=native.DISK_START_GIB * GIB + 1), Mock(free=native.DISK_START_GIB * GIB - 1)]
+        with (patch.object(vm.shutil, "disk_usage", side_effect=readings) as usage,
+              patch.object(github, "jit_config", return_value=(7, "private-jit")),
+              patch.object(vm, "run", return_value=subprocess.CompletedProcess([], 0)),
+              patch.object(native, "stage", return_value=dict(runtime=native.RUNTIME)) as stage):
+            value = vm._start(dict(config, ci_priority_only=True))
+        usage.assert_called_once()
+        self.assertFalse(stage.call_args.kwargs["large_disk"])
+        self.assertNotIn("ci_priority_only", value)
 
     def test_idle_expiry_never_retires_running_or_newly_online_work(self):
         value = dict(runtime=native.RUNTIME, online_observed_at=100, busy=False)

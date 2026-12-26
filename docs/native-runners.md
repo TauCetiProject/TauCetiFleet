@@ -151,10 +151,11 @@ registration being replayed keeps its class, with the 128 GiB budget). The check
 nothing, and low host space retires every guest that sees it, not only the one writing.
 Two consequences follow:
 
-- Every PR with the priority label gets the 192 GiB budget, whether or not it needs it.
-- Ordinary PR runners also offer the priority class, so a priority build can still land on
-  a 128 GiB guest. That is unlikely while ordinary builds are waiting, but not guaranteed;
-  a cold build that does is stopped at the ordinary budget.
+- Any PR with the priority label can get the 192 GiB budget, whether or not it needs it.
+- A priority build is not guaranteed 192 GiB. Ordinary PR runners also offer the priority
+  class, so it can land on a 128 GiB guest (unlikely while ordinary builds are waiting), and
+  so can a priority-only guest started without room for the larger budget, or replayed from a
+  pending registration. A cold build that does is stopped at the ordinary budget.
 
 Cheap free-space/inode checks and phase observations run every two seconds.
 Allocated disk is measured by one bounded whole-instance scan at most every
