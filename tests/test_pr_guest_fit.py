@@ -2,13 +2,17 @@ import os
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import Mock, patch
 
 import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
-from tauceti_fleet import capabilities, capacity, vm
+from tauceti_fleet import capabilities, capacity, github, store, vm
+from tauceti_fleet.host import WORKER_FOOTPRINT, Scaler, worker_headroom
 
 GIB = 1024**3
+# Ample headroom under the CI slice's ceilings: only host memory limits the guest.
+UNBOUNDED = 1024 * GIB
 
 
 class PRGuestFit(unittest.TestCase):
@@ -20,12 +24,9 @@ class PRGuestFit(unittest.TestCase):
         environment = patch.dict(os.environ, {"TAUCETI_FLEET_STATE": temporary.name})
         environment.start()
         self.addCleanup(environment.stop)
-        for target, name, value in ((vm, "start_memory_available", 100 * GIB), (vm, "control_boot_reservation", 0)):
-            patcher = patch.object(target, name, return_value=value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        vm._pr_fit_deferred.clear()
-        self.addCleanup(vm._pr_fit_deferred.clear)
+        patcher = patch.object(vm, "control_boot_reservation", return_value=0)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         # tauchonki: 96 CPUs and 125 GiB, so PR guests get 96 vCPUs and 112 GiB, and the workers'
         # reserve with CI busy is about 20 GiB. Its PR slot is a shared VM slot that also advertises
         # staging (no staging reservation), beside a protected nightly slot.
@@ -33,55 +34,91 @@ class PRGuestFit(unittest.TestCase):
         self.config = dict(ci_kinds=["pr", "staging"], ci_max_jobs=2, ci_vcpus=8, ci_memory_gib=64,
                            workers_enabled=True, max_workers=60)
         self.untouched = 0
-        self.clock = 1000.0
+        self.clock = 1_000_000.0
 
-    def start(self, available, config=None, fail=False):
-        """Return the shape the slot would launch, or None if the start was deferred."""
+    def start(self, available, config=None, fail=False, ceiling=UNBOUNDED):
+        """Return the shape the slot would launch, or None if the start was deferred.
+
+        `available` is host MemAvailable in GiB, `ceiling` the CI slice's measured headroom in bytes.
+        `fail` is True for a launch that returns nothing, or an exception for one that raises it.
+        """
         launched = []
 
         def launch(config):
+            if isinstance(fail, Exception):
+                raise fail
             if fail:
                 return {}
-            launched.append(capacity.guest_shape(config, self.caps))
-            return {"started": True}
+            shape = capacity.guest_shape(config, self.caps)
+            launched.append(shape)
+            return dict(started=True, **shape)
 
         caps = dict(self.caps, memory_available=int(available * GIB))
         with (
             patch.object(capabilities, "resources", return_value=caps),
+            patch.object(vm, "start_memory_available", return_value=ceiling),
             patch.object(vm.time, "monotonic", return_value=self.clock),
+            patch.object(vm.time, "time", return_value=self.clock),
             patch.object(vm, "_start", side_effect=launch),
             patch.object(vm, "untouched_guest_bytes", return_value=self.untouched),
             patch.object(vm, "event") as event,
         ):
-            value = vm.start(dict(config or self.config, ci_slot=1))
-        self.events = [call.args[0] for call in event.call_args_list]
-        self.clock += vm.CI_START_GAP_SECONDS  # The next call is past the start pacing interval.
+            try:
+                value = vm.start(dict(config or self.config, ci_slot=1))
+            finally:
+                self.events = [call.args[0] for call in event.call_args_list]
+                self.clock += vm.CI_START_GAP_SECONDS  # The next call is past the start pacing interval.
         return launched[0] if value else None
 
-    def wait(self, available, seconds):
+    def wait(self, available, seconds, **kwargs):
         """Retry the start every pacing interval for `seconds`, each still deferred."""
         end = self.clock + seconds
         while self.clock < end:
-            self.assertIsNone(self.start(available))
+            self.assertIsNone(self.start(available, **kwargs))
 
     def test_full_shape_when_the_workers_reserve_survives_it(self):
         self.assertEqual(self.start(140), dict(vcpus=96, memory_gib=112))
+        self.assertEqual(self.events, [])
 
     def test_regression_tauchonki_guest_is_sized_to_leave_the_reserve(self):
         # 26 Dec 07:39: after one 112 GiB PR guest retired, about 58 GiB was available; the next
         # full-size guest touched about 40 GB of it and held all 60 workers for hours.
         shape = self.start(58)
-        self.assertEqual(shape, dict(vcpus=30, memory_gib=36))
+        self.assertEqual(shape, dict(vcpus=29, memory_gib=34))
         self.assertEqual(self.events, ["ci_pr_guest_fitted"])
-        from tauceti_fleet.host import worker_headroom
         reserve = worker_headroom(dict(self.caps, memory_available=58 * GIB), ci_busy=True)
         qemu = (shape["memory_gib"] + vm.PR_QEMU_OVERHEAD_GIB) * GIB
-        self.assertGreaterEqual(58 * GIB - qemu, reserve)
+        self.assertGreaterEqual(58 * GIB - qemu, reserve + WORKER_FOOTPRINT)
+
+    def test_a_fully_touched_guest_lets_the_scaler_recover_from_zero_workers(self):
+        # Leaving exactly the reserve is not enough: Scaler grows only by whole footprints above
+        # it, so a host whose workers were all paused would stay at 0 for the guest's whole job.
+        shape = self.start(58)
+        caps = dict(self.caps, memory_available=(58 - shape["memory_gib"] - vm.PR_QEMU_OVERHEAD_GIB) * GIB)
+        reserve = worker_headroom(caps, ci_busy=True)
+        now = 1000.0
+        scaler = Scaler(dict(worker_admission=dict(memory_limited=True, memory_target=0, changed_at=now - 600)))
+        target, reason = scaler.step(now=now, enabled=True, ci_busy=True, available=caps["memory_available"],
+                                     reserve=reserve, idle=0, maximum=60)
+        self.assertGreaterEqual(target, 1, reason)
 
     def test_other_guests_untouched_ram_is_counted(self):
         # The nightly guest beside it still has 20 GiB of its shape to touch.
         self.untouched = 20 * GIB
-        self.assertEqual(self.start(78), dict(vcpus=30, memory_gib=36))
+        self.assertEqual(self.start(78), dict(vcpus=29, memory_gib=34))
+
+    def test_the_ci_ceiling_bounds_the_guest(self):
+        # 120 GiB free on the host but only 60 GiB under CI's ceiling: the guest leaves CI's
+        # two-file compiler margin (about 19 GiB here) and QEMU's overhead under it.
+        self.assertEqual(self.start(120, ceiling=60 * GIB), dict(vcpus=33, memory_gib=39))
+
+    def test_the_fallback_minimum_waits_for_the_ci_ceiling(self):
+        self.assertIsNone(self.start(40, ceiling=40 * GIB))
+        self.wait(40, vm.PR_MEMORY_DEFER_SECONDS - vm.CI_START_GAP_SECONDS, ceiling=40 * GIB)
+        # Past the deadline the minimum would still not fit under the ceiling.
+        self.wait(40, 120, ceiling=40 * GIB)
+        # Once CI's ceiling holds it, the minimum starts, though the host is still short.
+        self.assertEqual(self.start(40, ceiling=80 * GIB), dict(vcpus=27, memory_gib=32))
 
     def test_too_little_memory_defers_briefly_then_starts_at_the_minimum(self):
         self.assertIsNone(self.start(40))
@@ -98,6 +135,15 @@ class PRGuestFit(unittest.TestCase):
         self.assertEqual(self.events, [])
         self.assertEqual(self.start(40), dict(vcpus=27, memory_gib=32))
 
+    def test_a_launch_error_and_the_controllers_back_off_keep_the_wait_done(self):
+        self.assertIsNone(self.start(40))
+        self.wait(40, vm.PR_MEMORY_DEFER_SECONDS - vm.CI_START_GAP_SECONDS)
+        with self.assertRaises(store.FleetError):
+            self.start(40, fail=store.FleetError("broker answered HTTP 502"))
+        # The controller backs the slot off for 60 s after an error (host.py, slot_errors).
+        self.clock += 65
+        self.assertEqual(self.start(40), dict(vcpus=27, memory_gib=32))
+
     def test_a_wait_not_retried_starts_afresh(self):
         self.assertIsNone(self.start(40))
         # The slot was held for other reasons (nightly, cooling) far past the wait.
@@ -107,6 +153,8 @@ class PRGuestFit(unittest.TestCase):
     def test_recovered_memory_ends_the_wait_early(self):
         self.assertIsNone(self.start(40))
         self.assertEqual(self.start(140), dict(vcpus=96, memory_gib=112))
+        # And the next shortfall waits afresh.
+        self.assertIsNone(self.start(40))
 
     def test_settings_and_scope(self):
         # Turned off per host.
@@ -134,25 +182,100 @@ class PRGuestFit(unittest.TestCase):
     def test_fitting_ignores_an_earlier_fit(self):
         config = dict(self.config, ci_slot=1, _ci_shape=dict(vcpus=27, memory_gib=32), _ci_fit={})
         with patch.object(vm, "untouched_guest_bytes", return_value=0):
-            self.assertEqual(vm.pr_guest_fit(config, caps=dict(self.caps, memory_available=140 * GIB)),
-                             dict(self.config, ci_slot=1))
+            value = vm.pr_guest_fit(config, caps=dict(self.caps, memory_available=140 * GIB))
+        self.assertNotIn("_ci_shape", value)
+        self.assertEqual(value["_ci_fit"]["full_memory_gib"], 112)
 
-    def test_untouched_guest_bytes_counts_other_running_vm_guests(self):
-        from tauceti_fleet import native_runner, store
+    def refit(self, config, available, ceiling=UNBOUNDED):
+        with (
+            patch.object(capabilities, "resources", return_value=dict(self.caps, memory_available=int(available * GIB))),
+            patch.object(vm, "start_memory_available", return_value=ceiling),
+            patch.object(vm, "untouched_guest_bytes", return_value=self.untouched),
+        ):
+            return capacity.guest_shape(vm.pr_guest_refit(config), self.caps)
+
+    def fitted(self, available):
+        with patch.object(vm, "untouched_guest_bytes", return_value=0):
+            return vm.pr_guest_fit(dict(self.config, ci_slot=1), caps=dict(self.caps, memory_available=available * GIB))
+
+    def test_refit_shrinks_to_memory_taken_during_registration(self):
+        # 68 GiB at the fit; running rounds took 10 GiB while the JIT registration was in flight.
+        config = self.fitted(68)
+        self.assertEqual(capacity.guest_shape(config, self.caps)["memory_gib"], 44)
+        self.assertEqual(self.refit(config, 58), dict(vcpus=29, memory_gib=34))
+        # A full-size fit is checked too, and the CI ceiling with it.
+        self.assertEqual(self.refit(self.fitted(140), 140, ceiling=60 * GIB), dict(vcpus=33, memory_gib=39))
+
+    def test_refit_never_grows_and_never_goes_below_the_minimum(self):
+        config = self.fitted(68)
+        self.assertEqual(self.refit(config, 140), dict(vcpus=37, memory_gib=44))
+        self.assertEqual(self.refit(config, 30), dict(vcpus=27, memory_gib=32))
+        # Out of scope (no fit recorded): unchanged.
+        self.assertEqual(vm.pr_guest_refit(dict(self.config)), dict(self.config))
+
+    def test_the_launch_uses_the_refitted_shape(self):
+        # Through _start: registration, disk and seed creation, then the systemd-run of QEMU.
+        config = dict(self.fitted(68), ci_slot=1, machine_id="0123456789abcdef", ci_disk_gib=200,
+                      _ci_backend="vm")
+        (store.data_dir() / "images").mkdir(parents=True, exist_ok=True)
+        store.atomic(store.data_dir() / "images/prepared.json", {})
+        launches = []
+
+        def run(argv, **kwargs):
+            if argv[:1] == ["systemd-run"]:
+                launches.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with (
+            patch.object(vm.shutil, "disk_usage", return_value=Mock(free=1024 * GIB)),
+            patch.object(github, "jit_config", return_value=(7, "jit")),
+            patch.object(vm, "run", side_effect=run),
+            patch.object(vm, "executable", side_effect=lambda name: name),
+            patch.object(vm, "cloud_seed", return_value=Path("/no/seed")),
+            patch.object(vm, "event"),
+            patch.object(capabilities, "resources", return_value=dict(self.caps, memory_available=58 * GIB)),
+            patch.object(vm, "start_memory_available", return_value=UNBOUNDED),
+            patch.object(vm, "untouched_guest_bytes", return_value=0),
+        ):
+            value = vm._start(config)
+        self.assertEqual((value["vcpus"], value["memory_gib"]), (29, 34))
+        argv = launches[0]
+        self.assertEqual(argv[argv.index("-m") + 1], str(34 * 1024))
+
+    def test_untouched_guest_bytes_counts_other_live_vm_guests(self):
+        from tauceti_fleet import native_runner
         guests = {0: dict(unit="nightly.service", memory_gib=64, ci_kinds=["nightly"]),
                   1: dict(unit="own.service", memory_gib=112, ci_kinds=["pr", "staging"]),
                   2: dict(unit="native.service", memory_gib=96, runtime=native_runner.RUNTIME),
-                  3: dict(unit="control.service", memory_gib=4, ci_kinds=["control"]),
-                  4: dict(unit="stopped.service", memory_gib=64, ci_kinds=["pr"])}
+                  3: dict(unit="booting.service", memory_gib=4, ci_kinds=["control"]),
+                  4: dict(unit="stopped.service", memory_gib=64, ci_kinds=["pr"]),
+                  5: dict(unit="queue.service", memory_gib=8, ci_kinds=["queue-control"], online_observed_at=1.0),
+                  6: dict(unit="unknown.service", memory_gib=16, ci_kinds=["docs"])}
         for index, value in guests.items():
             store.atomic(vm.slot_file(dict(ci_slot=index), "vm.json"), value)
 
         def show(argv, check=False):
-            # The stopped guest has no control group; the nightly's usage cannot be read here.
-            return subprocess.CompletedProcess(argv, 0, "" if argv[3] == "stopped.service" else "/no/such/cgroup", "")
+            unit = argv[3]
+            if unit == "unknown.service":
+                return subprocess.CompletedProcess(argv, 1, "", "Failed to connect to bus")
+            # The stopped guest has no control group.
+            return subprocess.CompletedProcess(argv, 0, "" if unit == "stopped.service" else f"/{unit}", "")
 
-        with patch.object(vm, "run", side_effect=show):
-            self.assertEqual(vm.untouched_guest_bytes(1), 64 * GIB)
+        # The nightly QEMU holds 30 GiB, 6 GiB of it clean host file cache; the online queue-control
+        # guest holds 2 GiB. The booting control guest is control_boot_reservation's.
+        held = {"/sys/fs/cgroup/nightly.service": 24 * GIB, "/sys/fs/cgroup/queue.service": 2 * GIB}
+        with (patch.object(vm, "run", side_effect=show),
+              patch.object(vm, "guest_held_bytes", side_effect=lambda group: held[str(group)])):
+            self.assertEqual(vm.untouched_guest_bytes(1), (64 - 24 + 8 - 2 + 16) * GIB)
+
+    def test_guest_held_bytes_leaves_out_clean_file_cache(self):
+        with tempfile.TemporaryDirectory() as directory:
+            group = Path(directory)
+            (group / "memory.current").write_text(str(30 * GIB))
+            (group / "memory.stat").write_text(
+                f"anon {24 * GIB}\nfile {7 * GIB}\nshmem {GIB}\nfile_dirty 0\nfile_writeback 0\n")
+            self.assertEqual(vm.guest_held_bytes(group), 24 * GIB)
+            self.assertEqual(vm.guest_held_bytes(group / "missing"), 0)
 
     def test_qemu_receives_the_fitted_shape(self):
         args = vm.qemu_args(dict(self.config, _ci_shape=dict(vcpus=32, memory_gib=38)), vm.Path("/tmp/x"),

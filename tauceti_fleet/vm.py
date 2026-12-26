@@ -392,7 +392,7 @@ def start(config):
             finally:
                 reserve()
             if value and config.get("_ci_fit"):
-                pr_guest_fitted(config)
+                pr_guest_launched(config, value)
             return value
 
 
@@ -502,15 +502,21 @@ def start_memory_ok(config=None):
 # workers' 20 GiB admission reserve for its whole job, so 0 of 60 workers ran for
 # hours, and back-to-back guests repeated it (TauCetiWorker ref-568, ref-569, 26 Dec
 # 2026). So on a host that also runs workers, a shared slot's VM guest that takes PR
-# jobs gets at most the RAM that would leave the workers' reserve if it, and every
-# other VM guest on the host, touched all of its RAM (plus PR_QEMU_OVERHEAD_GIB for
-# QEMU itself), with vCPUs cut in proportion so each Lean process keeps the full
-# shape's share (the nightly build failed with 96 CPUs exposed at a 54 GiB cap).
+# jobs gets at most the RAM that, if it and every other live VM guest on the host
+# touched all of their RAM (plus PR_QEMU_OVERHEAD_GIB for its QEMU), would still leave
+# the workers' reserve and one worker's footprint above it (Scaler grows the allowance
+# only by whole footprints above the reserve, so a host at 0 workers could otherwise
+# never admit one), and would leave CI's two-file compiler margin under the CI slice's
+# own and ancestor memory ceilings. Its vCPUs are cut in proportion, so each Lean
+# process keeps the full shape's share (the nightly build failed with 96 CPUs exposed
+# at a 54 GiB cap). The fit is checked again with fresh measurements just before QEMU
+# starts (pr_guest_refit), after JIT registration and disk creation.
 # Below PR_MIN_MEMORY_GIB the start waits PR_MEMORY_DEFER_SECONDS for memory to
-# return (a retiring guest, finishing rounds), then starts at that minimum anyway:
-# PR CI throughput is short too, and its job could not go to a busy host's runner
-# instead. The size is chosen at boot; an idle guest keeps it until its job ends.
-# Protected and reserved staging slots keep their shape. host.json
+# return (a retiring guest, finishing rounds), then starts at that minimum anyway if
+# the CI ceiling holds it: PR CI throughput is short too, and its job could not go to
+# a busy host's runner instead. A minimum the CI ceiling cannot hold keeps waiting, as
+# start_memory_ok does. The size is chosen at boot; an idle guest keeps it until its
+# job ends. Protected and reserved staging slots keep their shape. host.json
 # `ci_pr_min_memory_gib` (0 turns this off; otherwise at least PR_MIN_MEMORY_FLOOR_GIB)
 # and `ci_pr_memory_defer_seconds` override the defaults.
 PR_MIN_MEMORY_GIB = 32
@@ -519,9 +525,11 @@ PR_MIN_MEMORY_GIB = 32
 PR_MIN_MEMORY_FLOOR_GIB = 16
 PR_MEMORY_DEFER_SECONDS = 300
 PR_QEMU_OVERHEAD_GIB = 2
-# A deferral not retried for this long (the slot was held for another reason) starts afresh.
-PR_DEFER_STALE_SECONDS = 60
-_pr_fit_deferred = {}
+# A wait not retried for this long (the slot was held for another reason, or withdrawn)
+# starts afresh. It outlasts the controller's 60 s back-off after a failed launch (a
+# broker 502), and the wait is kept in the slot's state, so neither a launch error nor
+# a controller restart begins another wait.
+PR_DEFER_STALE_SECONDS = 900
 
 
 def pr_fit_settings(config):
@@ -534,10 +542,21 @@ def pr_fit_settings(config):
             setting("ci_pr_memory_defer_seconds", PR_MEMORY_DEFER_SECONDS))
 
 
-def untouched_guest_bytes(slot):
-    """RAM the other slots' VM guests may still touch: their shape less what their cgroup holds.
+def pr_fit_scope(config):
+    """True for a shared slot's PR guest on a host with workers (see PR_MIN_MEMORY_GIB)."""
+    return bool(pr_fit_settings(config)[0] and "pr" in (config.get("ci_kinds") or [])
+                and not config.get("ci_staging_reserved") and config.get("ci_slot_runner_group_id") is None
+                and config.get("workers_enabled") and config.get("max_workers"))
 
-    Small control guests are left out: control_boot_reservation already counts them.
+
+def untouched_guest_bytes(slot):
+    """RAM the other slots' live VM guests may still take: each shape less what its QEMU holds.
+
+    What a guest holds is its cgroup's charge less clean file cache, which MemAvailable
+    already counts as free. A small control guest still booting is left out, because
+    control_boot_reservation counts it; once online or busy it counts here. A guest whose
+    unit cannot be queried, or whose usage cannot be read, counts its whole shape: only a
+    unit with no control group has stopped.
     """
     from . import native_runner
 
@@ -546,76 +565,153 @@ def untouched_guest_bytes(slot):
         if index == slot:
             continue
         value = read(slot_file({"ci_slot": index}, "vm.json"), {})
-        if (not value.get("unit") or native_runner.is_native(value) or value.get("ci_kinds") in SMALL_CONTROL_KINDS
-                or not value.get("memory_gib")):
+        if not value.get("unit") or native_runner.is_native(value) or not value.get("memory_gib"):
             continue
-        charged = 0
+        if value.get("ci_kinds") in SMALL_CONTROL_KINDS and not (value.get("online_observed_at") or value.get("busy")):
+            continue
         result = run(["systemctl", "--user", "show", value["unit"], "-p", "ControlGroup", "--value"], check=False)
-        relative = (result.stdout or "").strip() if result.returncode == 0 else ""
-        if not relative:
+        relative = (result.stdout or "").strip()
+        if result.returncode == 0 and not relative:
             continue  # Not running: it holds nothing and will touch nothing.
-        try:
-            charged = max(0, int((Path("/sys/fs/cgroup") / relative.lstrip("/") / "memory.current").read_text()))
-        except (OSError, ValueError):
-            pass  # Unknown usage counts the guest's whole shape.
-        untouched += max(0, value["memory_gib"] * 1024**3 - charged)
+        # Unknown usage counts the guest's whole shape.
+        held = guest_held_bytes(Path("/sys/fs/cgroup") / relative.lstrip("/")) if result.returncode == 0 else 0
+        untouched += max(0, value["memory_gib"] * 1024**3 - held)
     return untouched
+
+
+def guest_held_bytes(group):
+    """A guest cgroup's charge less its clean file cache, or 0 if unreadable."""
+    try:
+        stats = {k: int(v) for k, v in (line.split() for line in (group / "memory.stat").read_text().splitlines())}
+        return max(0, int((group / "memory.current").read_text()) - clean_file_bytes(stats))
+    except (OSError, ValueError, KeyError):
+        return 0
+
+
+def pr_fit_room(config, caps, reserved, ci_available):
+    """GiB of guest RAM that fit (see PR_MIN_MEMORY_GIB): (beside the workers, under CI's ceiling).
+
+    `reserved` is RAM already promised to booting control guests; `ci_available` the
+    measured headroom of the CI slice and its ancestors (start_memory_available), or None
+    when unmeasurable, which leaves the second figure None.
+    """
+    from .capabilities import GIB
+    from .capacity import shared_memory_bytes
+    from .host import WORKER_FOOTPRINT, worker_headroom
+
+    untouched = untouched_guest_bytes(config.get("ci_slot", 0))
+    beside_workers = int((caps["memory_available"] - reserved - untouched - worker_headroom(caps, ci_busy=True)
+                          - WORKER_FOOTPRINT) // GIB) - PR_QEMU_OVERHEAD_GIB
+    if ci_available is None:
+        return beside_workers, None
+    total = shared_memory_bytes(caps)
+    margin = int(total * (1 - lean_pressure.memory_limit(total) / 100))
+    under_ceiling = int((ci_available - reserved - untouched - margin) // GIB) - PR_QEMU_OVERHEAD_GIB
+    return beside_workers, under_ceiling
+
+
+def pr_fit_shape(full, memory):
+    """`full` cut to `memory` GiB, its vCPUs in the same proportion."""
+    return dict(vcpus=max(1, min(full["vcpus"], full["vcpus"] * memory // full["memory_gib"])), memory_gib=memory)
+
+
+def pr_fit_wait_clear(config):
+    slot_file(config, "pr-fit-wait.json").unlink(missing_ok=True)
 
 
 def pr_guest_fit(config, reserved=0, *, caps=None):
     """The configuration to start a VM guest with, or None to defer the start.
 
-    A shared slot's PR guest on a host with workers gets a smaller `_ci_shape` when
-    its full shape could push MemAvailable below the workers' admission reserve (see
+    A shared slot's PR guest on a host with workers gets `_ci_fit` (its full shape and
+    the room measured), and a smaller `_ci_shape` when its full shape does not fit (see
     PR_MIN_MEMORY_GIB). `reserved` is RAM already promised to booting control guests.
     """
     config = {k: v for k, v in config.items() if k not in ("_ci_shape", "_ci_fit")}
-    slot = config.get("ci_slot", 0)
-    minimum, defer = pr_fit_settings(config)
-    if (not minimum or "pr" not in (config.get("ci_kinds") or []) or config.get("ci_staging_reserved")
-            or config.get("ci_slot_runner_group_id") is not None
-            or not config.get("workers_enabled") or not config.get("max_workers")):
-        _pr_fit_deferred.pop(slot, None)
+    if not pr_fit_scope(config):
+        pr_fit_wait_clear(config)
         return config
-    from .capabilities import GIB, resources
+    from .capabilities import resources
     from .capacity import guest_shape
-    from .host import worker_headroom
 
     caps = caps or resources()
     if not caps.get("memory_total"):
-        _pr_fit_deferred.pop(slot, None)
+        pr_fit_wait_clear(config)
         return config  # Unmeasurable memory does not change CI.
+    minimum, defer = pr_fit_settings(config)
     full = guest_shape(config, caps)
-    spare = int((caps["memory_available"] - reserved - untouched_guest_bytes(slot)
-                 - worker_headroom(caps, ci_busy=True)) // GIB) - PR_QEMU_OVERHEAD_GIB
-    if spare >= full["memory_gib"]:
-        _pr_fit_deferred.pop(slot, None)
-        return config
+    beside_workers, under_ceiling = pr_fit_room(config, caps, reserved, config.get("_ci_start_measured_available"))
+    fits = beside_workers if under_ceiling is None else min(beside_workers, under_ceiling)
+    fit = dict(full_vcpus=full["vcpus"], full_memory_gib=full["memory_gib"], spare_gib=beside_workers,
+               ceiling_spare_gib=under_ceiling)
+    if fits >= full["memory_gib"]:
+        pr_fit_wait_clear(config)
+        return dict(config, _ci_fit=fit)
     minimum = min(minimum, full["memory_gib"])
-    memory = spare
-    if spare < minimum:
-        now = time.monotonic()
-        since, seen = _pr_fit_deferred.get(slot, (now, now))
-        if now - seen > PR_DEFER_STALE_SECONDS:
+    memory = fits
+    if fits < minimum:
+        path = slot_file(config, "pr-fit-wait.json")
+        wait = read(path, {})
+        now = time.time()
+        since, seen = wait.get("since"), wait.get("seen")
+        fresh = not (type(since) in (int, float) and type(seen) in (int, float)
+                     and since <= now and now - seen <= PR_DEFER_STALE_SECONDS)
+        if fresh:
             since = now
-        _pr_fit_deferred[slot] = (since, now)
-        if now - since < defer:
-            if since == now:
-                print(f"PR guest start deferred: {max(0, spare)} GiB fits beside the workers' reserve, "
-                      f"{minimum} GiB is the least a PR guest gets; starting at that after {defer}s", flush=True)
+        due = now - since >= defer
+        ceiling = due and under_ceiling is not None and under_ceiling < minimum
+        atomic(path, dict(since=since, seen=now, ceiling=ceiling))
+        if not due:
+            if fresh:
+                print(f"PR guest start deferred: {max(0, fits)} GiB fits beside the workers' reserve and under "
+                      f"CI's memory ceiling, {minimum} GiB is the least a PR guest gets; starting at that after "
+                      f"{defer}s", flush=True)
+            return None
+        if ceiling:
+            if not wait.get("ceiling"):
+                print(f"PR guest start deferred: {max(0, under_ceiling)} GiB fits under CI's memory ceiling, "
+                      f"{minimum} GiB is the least a PR guest gets", flush=True)
             return None
         memory = minimum
-    vcpus = max(1, min(full["vcpus"], full["vcpus"] * memory // full["memory_gib"]))
-    return dict(config, _ci_shape=dict(vcpus=vcpus, memory_gib=memory),
-                _ci_fit=dict(full_vcpus=full["vcpus"], full_memory_gib=full["memory_gib"], spare_gib=spare))
+    return dict(config, _ci_shape=pr_fit_shape(full, memory), _ci_fit=fit)
 
 
-def pr_guest_fitted(config):
-    """Record a smaller PR guest once it has launched, and end its slot's wait."""
-    slot, shape, fit = config.get("ci_slot", 0), config["_ci_shape"], config["_ci_fit"]
-    _pr_fit_deferred.pop(slot, None)
-    event("ci_pr_guest_fitted", slot=slot, vcpus=shape["vcpus"], memory_gib=shape["memory_gib"], **fit)
-    print(f"PR guest sized {shape['vcpus']} vCPUs, {shape['memory_gib']} GiB (full shape {fit['full_vcpus']} vCPUs, "
+def pr_guest_refit(config):
+    """Shrink, never grow, a fitted PR guest to fresh measurements just before QEMU starts.
+
+    JIT registration and disk creation run between pr_guest_fit and the launch, while
+    running guests and worker rounds keep allocating. The registration is made by then,
+    so this never defers: a guest that now fits less than the minimum starts at it.
+    """
+    fit = config.get("_ci_fit")
+    if not fit:
+        return config
+    from .capabilities import resources
+    from .capacity import guest_shape
+
+    caps = resources()
+    if not caps.get("memory_total"):
+        return config
+    beside_workers, under_ceiling = pr_fit_room(config, caps, control_boot_reservation(),
+                                                start_memory_available())
+    fits = beside_workers if under_ceiling is None else min(beside_workers, under_ceiling)
+    full = dict(vcpus=fit["full_vcpus"], memory_gib=fit["full_memory_gib"])
+    memory = max(min(pr_fit_settings(config)[0], full["memory_gib"]), fits)
+    if memory >= guest_shape(config, caps)["memory_gib"]:
+        return config
+    print(f"PR guest refitted to {memory} GiB: {max(0, fits)} GiB fits now", flush=True)
+    return dict(config, _ci_shape=pr_fit_shape(full, memory),
+                _ci_fit=dict(fit, spare_gib=beside_workers, ceiling_spare_gib=under_ceiling))
+
+
+def pr_guest_launched(config, value):
+    """End a PR slot's wait once its guest has launched, and record a smaller guest."""
+    fit = config["_ci_fit"]
+    pr_fit_wait_clear(config)
+    if not value.get("memory_gib") or value["memory_gib"] >= fit["full_memory_gib"]:
+        return
+    slot = config.get("ci_slot", 0)
+    event("ci_pr_guest_fitted", slot=slot, vcpus=value["vcpus"], memory_gib=value["memory_gib"], **fit)
+    print(f"PR guest sized {value['vcpus']} vCPUs, {value['memory_gib']} GiB (full shape {fit['full_vcpus']} vCPUs, "
           f"{fit['full_memory_gib']} GiB) to keep the workers' memory reserve", flush=True)
 
 
@@ -780,6 +876,7 @@ def _start(config):
                 "cd /opt/actions-runner; set +e; su -s /bin/bash runner -c './run.sh --jitconfig \"$(cat .jit)\"'; poweroff",
             ]
             seed = cloud_seed(directory, commands, name=name)
+            config = pr_guest_refit(config)
         value = dict(
             slot=config.get("ci_slot", 0),
             ci_kinds=config.get("ci_kinds", ["staging"]),
