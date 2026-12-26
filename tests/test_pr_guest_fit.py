@@ -303,6 +303,9 @@ class PRGuestFit(unittest.TestCase):
         def run(argv, **kwargs):
             if argv[:1] == ["systemd-run"]:
                 launches.append(argv)
+            if argv[2:3] == ["stop"]:
+                # Nothing was launched; a stop that timed out must not skip the retirement.
+                raise store.FleetError("systemctl timed out after 30s")
             return subprocess.CompletedProcess(argv, 0, "", "")
 
         with (
@@ -357,6 +360,11 @@ class PRGuestFit(unittest.TestCase):
                 (parent / "memory.max").write_text("max")
                 self.assertIsNone(vm.ci_ceiling())
             with patch.object(vm, "run", return_value=subprocess.CompletedProcess([], 1, "", "")):
+                with self.assertRaises(OSError):
+                    vm.ci_ceiling()
+            # A listed slice whose cgroup has gone is unreadable, not unbounded.
+            with (patch.object(vm, "run", return_value=subprocess.CompletedProcess([], 0, "/a/gone\n", "")),
+                  patch.object(vm, "Path", side_effect=lambda *a: root if a == ("/sys/fs/cgroup",) else real(*a))):
                 with self.assertRaises(OSError):
                     vm.ci_ceiling()
 
@@ -441,6 +449,25 @@ class PRGuestFit(unittest.TestCase):
                          (vm.PR_MIN_MEMORY_FLOOR_GIB, True))
         self.assertEqual(vm.pr_fit_minimum(self.config, dict(vcpus=96, memory_gib=112), dict(ceiling_cap=90)),
                          (vm.PR_MIN_MEMORY_GIB, False))
+
+    def test_the_first_fit_keeps_the_ceiling_when_the_host_probe_fails(self):
+        failed = dict(cpus=0, memory_total=0, memory_available=0, cgroup=None)
+        config = dict(self.config, ci_slot=1)
+        with patch.object(vm, "untouched_by_peer", side_effect=peers(0)):
+            with patch.object(vm, "ci_ceiling", return_value=ceiling(30)):
+                # 8 GiB fits under the ceiling: the 64 GiB configured guest waits.
+                self.assertIsNone(vm.pr_guest_fit(config, caps=failed))
+            with patch.object(vm, "ci_ceiling", return_value=ceiling(70)):
+                fitted = vm.pr_guest_fit(config, caps=failed)
+        self.assertEqual(capacity.guest_shape(fitted, failed)["memory_gib"], 48)
+        self.assertIn("_ci_fit", fitted)  # So the launch-time check runs too.
+
+    def test_a_failed_full_size_launch_keeps_an_elapsed_wait(self):
+        self.assertIsNone(self.start(40))
+        self.wait(40, vm.PR_MEMORY_DEFER_SECONDS - vm.CI_START_GAP_SECONDS)
+        # Memory briefly allows the full shape, but its launch fails; then it drops again.
+        self.assertIsNone(self.start(140, fail=True))
+        self.assertEqual(self.start(40), dict(vcpus=27, memory_gib=32))
 
     def test_refit_keeps_the_ceiling_when_the_host_probe_fails(self):
         with patch.object(vm, "untouched_by_peer", side_effect=peers(0)), \

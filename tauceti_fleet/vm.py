@@ -635,8 +635,12 @@ def ci_ceiling():
     relative = (result.stdout or "").strip()
     root = Path("/sys/fs/cgroup")
     group = root / relative.lstrip("/")
-    if not relative or not group.is_dir():
+    if not relative:
         return None
+    if not group.is_dir():
+        # The slice exists but its cgroup is gone (being recreated): its limits still
+        # apply when it returns, so this is an unreadable ceiling, not an absent one.
+        raise OSError(f"CI slice cgroup {relative} is missing")
     total = headroom = None
     while group.is_relative_to(root) and group != root:
         value = (group / "memory.max").read_text().strip() if (group / "memory.max").exists() else "max"
@@ -730,17 +734,16 @@ def pr_guest_fit(config, reserved=0, *, caps=None):
     from .capacity import guest_shape
 
     room = pr_fit_room(config, reserved, caps)
-    if room["workers"] is None:
+    # Either measurement alone still bounds the guest: a failed host probe leaves the ceiling.
+    terms = [value for value in (room["workers"], room["ceiling"]) if value is not None]
+    if not terms:
         pr_fit_wait_clear(config)
         return config  # Unmeasurable memory does not change CI.
     defer = pr_fit_settings(config)[1]
     full = guest_shape(config, room["caps"])
-    fits = room["workers"] if room["ceiling"] is None else min(room["workers"], room["ceiling"])
+    fits = min(terms)
     minimum, capped = pr_fit_minimum(config, full, room)
     fit = pr_fit_record(full, room, minimum, capped)
-    if fits >= full["memory_gib"]:
-        pr_fit_wait_clear(config)
-        return dict(config, _ci_fit=fit)
     memory = fits
     path = slot_file(config, "pr-fit-wait.json")
     wait = read(path, {})
@@ -775,6 +778,9 @@ def pr_guest_fit(config, reserved=0, *, caps=None):
                       f"{minimum} GiB is the least a PR guest gets", flush=True)
             return None
         memory = minimum
+    if memory >= full["memory_gib"]:
+        # The wait is kept until a guest launches, so a failed launch does not restart it.
+        return dict(config, _ci_fit=fit)
     return dict(config, _ci_shape=pr_fit_shape(full, memory), _ci_fit=fit)
 
 
@@ -943,6 +949,7 @@ def _start(config):
     directory = state_dir() / "vms" / instance
     disk = directory / "disk.qcow2"
     unit = "tauceti-fleet-vm-" + instance
+    launched = False
     try:
         directory.mkdir(parents=True, mode=0o700)
         native = config.get("_ci_backend") == native_runner.RUNTIME
@@ -1019,6 +1026,7 @@ def _start(config):
         atomic(slot_file(config, "vm.json"), value)
         # A transient user service survives controller restart; its slice bounds
         # all QEMU threads. No guest-writable path is shared with host secrets.
+        launched = True
         run(
             [
                 "systemd-run",
@@ -1047,7 +1055,10 @@ def _start(config):
         registration.unlink(missing_ok=True)
         return value
     except Exception:
-        run(["systemctl", "--user", "stop", unit + ".service"], check=False)
+        if launched:
+            # A unit never launched (a withheld launch, a failed disk) has nothing to stop,
+            # and a stop that timed out would skip retiring the registration below.
+            run(["systemctl", "--user", "stop", unit + ".service"], check=False)
         try:
             github.retire_runner(config, runner_id)
             registration.unlink(missing_ok=True)
