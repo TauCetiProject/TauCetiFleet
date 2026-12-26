@@ -11,8 +11,14 @@ from tauceti_fleet import capabilities, capacity, github, store, vm
 from tauceti_fleet.host import WORKER_FOOTPRINT, Scaler, worker_headroom
 
 GIB = 1024**3
-# Ample headroom under the CI slice's ceilings: only host memory limits the guest.
-UNBOUNDED = 1024 * GIB
+# No measurable CI ceiling: only host memory limits the guest.
+UNBOUNDED = None
+# The CI slice's ancestor ceiling in the ceiling tests.
+CEILING_TOTAL = 96 * GIB
+
+
+def ceiling(available_gib):
+    return (CEILING_TOTAL, available_gib * GIB)
 
 
 class PRGuestFit(unittest.TestCase):
@@ -36,10 +42,10 @@ class PRGuestFit(unittest.TestCase):
         self.untouched = 0
         self.clock = 1_000_000.0
 
-    def start(self, available, config=None, fail=False, ceiling=UNBOUNDED):
+    def start(self, available, config=None, fail=False, ceiling=UNBOUNDED):  # noqa: F811
         """Return the shape the slot would launch, or None if the start was deferred.
 
-        `available` is host MemAvailable in GiB, `ceiling` the CI slice's measured headroom in bytes.
+        `available` is host MemAvailable in GiB, `ceiling` the CI slice's measured (total, available).
         `fail` is True for a launch that returns nothing, or an exception for one that raises it.
         """
         launched = []
@@ -56,7 +62,7 @@ class PRGuestFit(unittest.TestCase):
         caps = dict(self.caps, memory_available=int(available * GIB))
         with (
             patch.object(capabilities, "resources", return_value=caps),
-            patch.object(vm, "start_memory_available", return_value=ceiling),
+            patch.object(vm, "start_memory_measure", return_value=ceiling),
             patch.object(vm.time, "monotonic", return_value=self.clock),
             patch.object(vm.time, "time", return_value=self.clock),
             patch.object(vm, "_start", side_effect=launch),
@@ -109,16 +115,16 @@ class PRGuestFit(unittest.TestCase):
 
     def test_the_ci_ceiling_bounds_the_guest(self):
         # 120 GiB free on the host but only 60 GiB under CI's ceiling: the guest leaves CI's
-        # two-file compiler margin (about 19 GiB here) and QEMU's overhead under it.
-        self.assertEqual(self.start(120, ceiling=60 * GIB), dict(vcpus=33, memory_gib=39))
+        # two-file compiler margin of its 96 GiB total (about 20 GiB) and QEMU's overhead under it.
+        self.assertEqual(self.start(120, ceiling=ceiling(60)), dict(vcpus=32, memory_gib=38))
 
     def test_the_fallback_minimum_waits_for_the_ci_ceiling(self):
-        self.assertIsNone(self.start(40, ceiling=40 * GIB))
-        self.wait(40, vm.PR_MEMORY_DEFER_SECONDS - vm.CI_START_GAP_SECONDS, ceiling=40 * GIB)
+        self.assertIsNone(self.start(40, ceiling=ceiling(40)))
+        self.wait(40, vm.PR_MEMORY_DEFER_SECONDS - vm.CI_START_GAP_SECONDS, ceiling=ceiling(40))
         # Past the deadline the minimum would still not fit under the ceiling.
-        self.wait(40, 120, ceiling=40 * GIB)
+        self.wait(40, 120, ceiling=ceiling(40))
         # Once CI's ceiling holds it, the minimum starts, though the host is still short.
-        self.assertEqual(self.start(40, ceiling=80 * GIB), dict(vcpus=27, memory_gib=32))
+        self.assertEqual(self.start(40, ceiling=ceiling(80)), dict(vcpus=27, memory_gib=32))
 
     def test_too_little_memory_defers_briefly_then_starts_at_the_minimum(self):
         self.assertIsNone(self.start(40))
@@ -189,7 +195,7 @@ class PRGuestFit(unittest.TestCase):
     def refit(self, config, available, ceiling=UNBOUNDED):
         with (
             patch.object(capabilities, "resources", return_value=dict(self.caps, memory_available=int(available * GIB))),
-            patch.object(vm, "start_memory_available", return_value=ceiling),
+            patch.object(vm, "start_memory_measure", return_value=ceiling),
             patch.object(vm, "untouched_guest_bytes", return_value=self.untouched),
         ):
             return capacity.guest_shape(vm.pr_guest_refit(config), self.caps)
@@ -204,7 +210,7 @@ class PRGuestFit(unittest.TestCase):
         self.assertEqual(capacity.guest_shape(config, self.caps)["memory_gib"], 44)
         self.assertEqual(self.refit(config, 58), dict(vcpus=29, memory_gib=34))
         # A full-size fit is checked too, and the CI ceiling with it.
-        self.assertEqual(self.refit(self.fitted(140), 140, ceiling=60 * GIB), dict(vcpus=33, memory_gib=39))
+        self.assertEqual(self.refit(self.fitted(140), 140, ceiling=ceiling(60)), dict(vcpus=32, memory_gib=38))
 
     def test_refit_never_grows_and_never_goes_below_the_minimum(self):
         config = self.fitted(68)
@@ -234,13 +240,46 @@ class PRGuestFit(unittest.TestCase):
             patch.object(vm, "cloud_seed", return_value=Path("/no/seed")),
             patch.object(vm, "event"),
             patch.object(capabilities, "resources", return_value=dict(self.caps, memory_available=58 * GIB)),
-            patch.object(vm, "start_memory_available", return_value=UNBOUNDED),
+            patch.object(vm, "start_memory_measure", return_value=UNBOUNDED),
             patch.object(vm, "untouched_guest_bytes", return_value=0),
         ):
             value = vm._start(config)
         self.assertEqual((value["vcpus"], value["memory_gib"]), (29, 34))
         argv = launches[0]
         self.assertEqual(argv[argv.index("-m") + 1], str(34 * 1024))
+
+    def test_refit_withholds_a_launch_the_ci_ceiling_cannot_hold(self):
+        config = self.fitted(68)
+        with self.assertRaisesRegex(store.FleetError, "launch withheld"):
+            self.refit(config, 68, ceiling=ceiling(30))
+
+    def test_other_guests_are_read_before_free_memory(self):
+        # A peer that grows between the reads is then counted twice, not missed.
+        order = []
+
+        def untouched(slot):
+            order.append("peers")
+            return 0
+
+        def resources():
+            order.append("free")
+            return dict(self.caps, memory_available=120 * GIB)
+
+        with (patch.object(vm, "untouched_guest_bytes", side_effect=untouched),
+              patch.object(capabilities, "resources", side_effect=resources),
+              patch.object(vm, "start_memory_measure", side_effect=lambda: order.append("ceiling"))):
+            vm.pr_guest_fit(dict(self.config, ci_slot=1))
+        self.assertEqual(order, ["peers", "free", "ceiling"])
+
+    def test_retries_that_fit_keep_a_due_wait_from_going_stale(self):
+        self.assertIsNone(self.start(40))
+        self.wait(40, vm.PR_MEMORY_DEFER_SECONDS - vm.CI_START_GAP_SECONDS)
+        # 34 GiB fits for longer than the staleness window, but every launch fails.
+        end = self.clock + vm.PR_DEFER_STALE_SECONDS + 60
+        while self.clock < end:
+            self.assertIsNone(self.start(58, fail=True))
+        # Memory drops again: the wait already ran, so the minimum starts at once.
+        self.assertEqual(self.start(40), dict(vcpus=27, memory_gib=32))
 
     def test_untouched_guest_bytes_counts_other_live_vm_guests(self):
         from tauceti_fleet import native_runner
@@ -254,19 +293,29 @@ class PRGuestFit(unittest.TestCase):
         for index, value in guests.items():
             store.atomic(vm.slot_file(dict(ci_slot=index), "vm.json"), value)
 
-        def show(argv, check=False):
+        def show(argv, check=False, timeout=30):
             unit = argv[3]
             if unit == "unknown.service":
                 return subprocess.CompletedProcess(argv, 1, "", "Failed to connect to bus")
             # The stopped guest has no control group.
             return subprocess.CompletedProcess(argv, 0, "" if unit == "stopped.service" else f"/{unit}", "")
 
-        # The nightly QEMU holds 30 GiB, 6 GiB of it clean host file cache; the online queue-control
-        # guest holds 2 GiB. The booting control guest is control_boot_reservation's.
+        # The nightly QEMU holds 24 GiB besides clean host file cache, 2 GiB of it QEMU's own; the
+        # online queue-control guest holds 2 GiB, all of which may be QEMU's. The booting control
+        # guest is control_boot_reservation's.
         held = {"/sys/fs/cgroup/nightly.service": 24 * GIB, "/sys/fs/cgroup/queue.service": 2 * GIB}
         with (patch.object(vm, "run", side_effect=show),
               patch.object(vm, "guest_held_bytes", side_effect=lambda group: held[str(group)])):
-            self.assertEqual(vm.untouched_guest_bytes(1), (64 - 24 + 8 - 2 + 16) * GIB)
+            self.assertEqual(vm.untouched_guest_bytes(1), ((64 - 22) + 8 + 16) * GIB)
+
+            # A query that times out counts the whole shape too.
+            def slow(argv, check=False, timeout=30):
+                if argv[3] == "nightly.service":
+                    raise store.FleetError("systemctl timed out after 5s")
+                return show(argv, check)
+
+            with patch.object(vm, "run", side_effect=slow):
+                self.assertEqual(vm.untouched_guest_bytes(1), (64 + 8 + 16) * GIB)
 
     def test_guest_held_bytes_leaves_out_clean_file_cache(self):
         with tempfile.TemporaryDirectory() as directory:
