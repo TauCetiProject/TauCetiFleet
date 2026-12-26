@@ -30,6 +30,7 @@ from . import (
     goal,
     lean_pressure,
     native_runner,
+    shared_host,
     slot_groups,
     targets,
     vm,
@@ -351,8 +352,8 @@ def worker_cache_headroom(caps, *, ci_busy=False):
     return reserve
 
 
-def worker_memory_limits(config, caps, pinned=0, *, ci_busy=False):
-    """Use presently spare RAM; retain a fixed host/swap emergency bound.
+def worker_memory_limits(config, caps, pinned=0, *, ci_busy=False, share=1):
+    """Use this install's share of presently spare RAM; retain a fixed host/swap emergency bound.
 
     Workers and CI share the parent slice's hard ceiling, without a fixed RAM
     split. The soft bound tracks actual headroom. As CI or other host
@@ -363,17 +364,17 @@ def worker_memory_limits(config, caps, pinned=0, *, ci_busy=False):
     maximum = capacity.shared_memory_bytes(caps)
     # MemAvailable already includes reclaimable worker cache. Add only pinned
     # memory, and don't force pointless reclaim below that plus a small cushion.
-    high = min(int(maximum * 0.95), max(pinned + GIB, pinned + caps["memory_available"] - reserve))
+    high = min(int(maximum * 0.95), max(pinned + GIB, pinned + int((caps["memory_available"] - reserve) * share)))
     return high, maximum
 
 
-def refresh_worker_memory(config, caps, memory, *, ci_busy=False):
+def refresh_worker_memory(config, caps, memory, *, ci_busy=False, share=1):
     """Adjust the running slice without restarting work or blocking on reclaim."""
     if not caps["memory_total"]:
         memory["allocation_error"] = "Host memory measurement unavailable; retaining the last worker limit"
         return
     cg = Path(memory["cgroup"])
-    high, _ = worker_memory_limits(config, caps, memory["pinned"], ci_busy=ci_busy)
+    high, _ = worker_memory_limits(config, caps, memory["pinned"], ci_busy=ci_busy, share=share)
     maximum = memory["maximum"]
     high = min(high, int(maximum * 0.95))
     # Ignore sub-256 MiB movement. Opening nonblocking prevents synchronous
@@ -386,6 +387,58 @@ def refresh_worker_memory(config, caps, memory, *, ci_busy=False):
         finally:
             os.close(fd)
     memory["high"] = int((cg / "memory.high").read_text())
+
+
+def host_share(config, claims, slots, *, stale=False):
+    """This install's part of a machine that other accounts' installs also use; None without shared_host_dir.
+
+    `claims` is the shared_host.Heartbeat that renews this install's claim between cycles.
+    """
+    directory = config.get("shared_host_dir")
+    if not directory:
+        claims.clear()
+        return None
+    from . import schedule
+
+    # A paused or draining pool still holds memory, so it keeps its part while any worker lives.
+    admitting = config["workers_enabled"] and not schedule.state(config).get("reason")
+    workers = max(config["max_workers"] if admitting else 0,
+                  sum(bool(w.get("alive")) for w in worker_statuses()))
+    return claims.step(directory, config["machine_id"], workers=workers,
+                       ci_busy=observed_ci_busy(slots, config, stale=stale))
+
+
+def observed_ci_busy(slots, config, *, stale=False):
+    """Whether a CI job runs in this install, from this machine's records and announcements alone.
+
+    While the runner list is stale every live guest counts as busy, as it does for this install's own reserve.
+    """
+    busy = []
+    for index in vm.slots_in_use():
+        try:
+            value = slots.setdefault(index, CISlot(index)).observe(config)
+            busy.append(bool(value.get("busy")) or (stale and bool(value)))
+        except (FleetError, OSError, ValueError, KeyError):
+            # An unreadable record may still belong to a running job.
+            busy.append(True)
+    return any(busy)
+
+
+def announced_ci_busy():
+    """Read-only twin of observed_ci_busy for the heartbeat thread: records and native start hooks.
+
+    A VM guest announces its start on a socket the controller loop owns, so that start
+    waits for the next cycle.
+    """
+    for index in vm.slots_in_use():
+        value = read(vm.slot_file({"ci_slot": index}, "vm.json"), {})
+        if value.get("busy"):
+            return True
+        if native_runner.is_native(value) and any(
+            str(json.loads(line).get("run_id", "")).isdigit() for line in native_runner.hook_lines(value["directory"])[0]
+        ):
+            return True
+    return False
 
 
 REPAIR_SLICE = vm.REPAIR_SLICE
@@ -2876,33 +2929,7 @@ class CISlot:
                     value = {}
                     self.close()
                     self.next_vm = time.time() + 5
-        if value and self.client is None:
-            try:
-                self.client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                self.client.connect(str(Path(value["directory"]) / "events.sock"))
-                self.client.setblocking(False)
-            except OSError:
-                self.close()
-        if self.client:
-            try:
-                chunk = self.client.recv(16384)
-                if not chunk:
-                    self.close()
-                else:
-                    self.buffer = (self.buffer + chunk)[-65536:]
-            except BlockingIOError:
-                pass
-            except OSError:
-                self.close()
-            while b"\n" in self.buffer:
-                line, self.buffer = self.buffer.split(b"\n", 1)
-                try:
-                    notice = json.loads(line)
-                    if notice.get("kind") == "ci_started" and not value.get("run_id") and str(notice.get("run_id", "")).isdigit():
-                        value.update(busy=True, run_id=int(notice["run_id"]), job_started_at=time.time())
-                        atomic(path, value)
-                except (ValueError, AttributeError):
-                    pass
+        self.receive(value, path)
         if refresh:
             own = next((r for r in inventory if r["id"] == value.get("runner_id")), {})
             if value and own.get("status") == "online" and not value.get("online_observed_at"):
@@ -2961,6 +2988,45 @@ class CISlot:
             finally:
                 value = ci_priority.persist(config, before, value)
         return value
+
+    def observe(self, config):
+        """The slot's record with job starts already announced on this machine, without asking GitHub."""
+        config = dict(config, ci_slot=self.index)
+        path = vm.slot_file(config, "vm.json")
+        value = read(path, {})
+        if value:
+            value = native_runner.reconcile_events(config, value)
+            self.receive(value, path)
+        return value
+
+    def receive(self, value, path):
+        if value and self.client is None:
+            try:
+                self.client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.client.connect(str(Path(value["directory"]) / "events.sock"))
+                self.client.setblocking(False)
+            except OSError:
+                self.close()
+        if self.client:
+            try:
+                chunk = self.client.recv(16384)
+                if not chunk:
+                    self.close()
+                else:
+                    self.buffer = (self.buffer + chunk)[-65536:]
+            except BlockingIOError:
+                pass
+            except OSError:
+                self.close()
+            while b"\n" in self.buffer:
+                line, self.buffer = self.buffer.split(b"\n", 1)
+                try:
+                    notice = json.loads(line)
+                    if notice.get("kind") == "ci_started" and not value.get("run_id") and str(notice.get("run_id", "")).isdigit():
+                        value.update(busy=True, run_id=int(notice["run_id"]), job_started_at=time.time())
+                        atomic(path, value)
+                except (ValueError, AttributeError):
+                    pass
 
 
 def admission_lock():
@@ -3103,6 +3169,7 @@ def daemon():
         # The working-set pause resumes at 85%, across a restart too.
         memory_paused = isinstance(last_status, dict) and "worker working set near hard memory limit" in (
             last_status.get("memory_pressure") or [])
+        claims = shared_host.Heartbeat(announced_ci_busy)
         export = StatusExport()
         drives = drive_io.DriveIO()
         last_tree = 0
@@ -3131,6 +3198,7 @@ def daemon():
             config = host_config()
             try:
                 capacity.controller_config(config)
+                shared = host_share(config, claims, slots, stale=grace.stale)
                 caps = resources()
                 if time.time() - last_results >= 60:
                     collect_ci_results(config)
@@ -3228,7 +3296,8 @@ def daemon():
                     if manifest != written:
                         manifest = written
                         start_workers()
-                reserve = worker_headroom(caps, ci_busy=busy)
+                host_busy = busy or bool(shared and shared["ci_busy"])
+                reserve = worker_headroom(caps, ci_busy=host_busy)
                 maximum = config["max_workers"]
                 lease = read(state_dir() / "worker-admission-lease.json")
                 lease_expired = lease is not None and time.time() >= lease.get("expires_at", 0)
@@ -3248,7 +3317,8 @@ def daemon():
                     memory["tasks"] = task_observation(memory.get("tasks") or {}, previous_tasks, time.time())
                     previous_tasks = memory["tasks"]
                     try:
-                        refresh_worker_memory(config, caps, memory, ci_busy=busy)
+                        refresh_worker_memory(config, caps, memory, ci_busy=host_busy,
+                                              share=shared["share"] if shared else 1)
                     except (OSError, ValueError) as exc:
                         # Retain the last applied limit and admissions on a transient
                         # tuning error; status keeps the operation and failure visible.
@@ -3367,6 +3437,7 @@ def daemon():
                         ci_pr_yielding_to_nightly=bool(nightly),
                         ci_errors=slot_errors,
                         ci_inventory_grace=grace.status(config),
+                        **({"shared_host": shared} if shared else {}),
                     ),
                 )
                 error = None
@@ -3395,6 +3466,7 @@ def daemon():
                     break
                 time.sleep(0.5)
         heartbeat.stop()
+        claims.stop()
         if not handover:
             with admission_lock():
                 atomic(
