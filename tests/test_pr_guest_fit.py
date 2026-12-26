@@ -45,6 +45,7 @@ class PRGuestFit(unittest.TestCase):
             self.addCleanup(patcher.stop)
         vm._scan_budget.update(anchor=None, spent=0.0, controller=False)
         vm._unit_groups.clear()
+        vm._known_groups.clear()
         # tauchonki: 96 CPUs and 125 GiB, so PR guests get 96 vCPUs and 112 GiB, and the workers'
         # reserve with CI busy is about 20 GiB. Its PR slot is a shared VM slot that also advertises
         # staging (no staging reservation), beside a protected nightly slot.
@@ -479,21 +480,90 @@ class PRGuestFit(unittest.TestCase):
                 vm.control_boot_reservation(fit=True)
         self.assertEqual(sorted(calls), ["booting.service", "tauceti-fleet-ci.slice"])
 
-    def test_an_empty_or_missing_ci_slice_is_looked_up_once_per_pass(self):
-        for stdout in ("\n", "/gone\n"):
-            calls = []
+    def lookups(self, stdout):
+        calls = []
 
-            def run(argv, check=False, timeout=30):
-                calls.append(argv[3])
-                return subprocess.CompletedProcess(argv, 0, stdout, "")
+        def run(argv, check=False, timeout=30):
+            calls.append(argv[3])
+            if isinstance(stdout, Exception):
+                raise stdout
+            return subprocess.CompletedProcess(argv, 0, stdout, "")
 
-            with patch.object(vm, "run", side_effect=run):
+        return calls, run
+
+    def test_a_missing_ci_slice_cgroup_is_looked_up_once_per_pass(self):
+        calls, run = self.lookups("/gone\n")
+        with patch.object(vm, "run", side_effect=run):
+            vm.peer_scan_pass()
+            for _ in range(3):
+                with self.assertRaises(OSError):
+                    REAL_CI_CEILING()
+                self.assertIsNone(vm.start_memory_available())
+        self.assertEqual(calls, ["tauceti-fleet-ci.slice"])
+
+    def test_an_absent_ci_slice_is_trusted_only_while_its_cgroup_is_absent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            real = Path
+            vm._known_groups[vm.CI_SLICE] = "/ci"  # Seen before, at that path.
+            calls, run = self.lookups("\n")
+            with (patch.object(vm, "run", side_effect=run),
+                  patch.object(vm, "Path", side_effect=lambda *a: root if a == ("/sys/fs/cgroup",) else real(*a)),
+                  patch.object(vm.lean_pressure, "memory", return_value=(96 * GIB, 10 * GIB))):
                 vm.peer_scan_pass()
                 for _ in range(3):
-                    with self.assertRaises(OSError):
-                        REAL_CI_CEILING()
                     self.assertIsNone(vm.start_memory_available())
-            self.assertEqual(calls, ["tauceti-fleet-ci.slice"])
+                self.assertEqual(calls, ["tauceti-fleet-ci.slice"])
+                # A guest's start brings the slice up within the pass: the next start measures it,
+                # as main would, without another query.
+                (root / "ci").mkdir()
+                self.assertEqual(vm.start_memory_available(), 10 * GIB)
+                self.assertEqual(calls, ["tauceti-fleet-ci.slice"])
+        # A unit never seen with a control group is asked again, since its absence cannot be checked.
+        vm._known_groups.clear()
+        calls, run = self.lookups("\n")
+        with patch.object(vm, "run", side_effect=run):
+            vm.peer_scan_pass()
+            vm.start_memory_available()
+            vm.start_memory_available()
+        self.assertEqual(len(calls), 2)
+
+    def test_a_timed_out_lookup_is_asked_again_by_the_next_start(self):
+        calls, run = self.lookups(store.FleetError("systemctl timed out after 30s"))
+        with patch.object(vm, "run", side_effect=run):
+            vm.peer_scan_pass()
+            with self.assertRaises(store.FleetError):
+                vm.start_memory_available()
+        # systemd recovers within the pass: the next slot's start measures, as on main.
+        calls, run = self.lookups("/gone\n")
+        with patch.object(vm, "run", side_effect=run):
+            self.assertIsNone(vm.start_memory_available())
+        self.assertEqual(calls, ["tauceti-fleet-ci.slice"])
+
+    def test_the_repair_slice_is_looked_up_once_per_pass(self):
+        calls, run = self.lookups("/no/repair\n")
+        with patch.object(vm, "run", side_effect=run):
+            vm.peer_scan_pass()
+            for _ in range(28):
+                self.assertFalse(vm.repair_forced_to_swap())
+        self.assertEqual(calls, [vm.REPAIR_SLICE])
+        calls, run = self.lookups(store.FleetError("systemctl timed out after 30s"))
+        with patch.object(vm, "run", side_effect=run):
+            vm.peer_scan_pass()
+            with self.assertRaises(store.FleetError):
+                vm.repair_forced_to_swap()
+
+    def test_booting_control_guests_are_read_on_both_sides_of_the_free_memory_sample(self):
+        # The reservation is 2 GiB when first read and 8 GiB after the sample (the guest
+        # returned 6 GiB of RAM it can touch again in between): the fit takes 8.
+        readings = iter([2 * GIB, 8 * GIB])
+        with (patch.object(vm, "untouched_by_peer", side_effect=peers(0)),
+              patch.object(vm, "ci_ceiling", return_value=None)):
+            room = vm.pr_fit_room(dict(self.config, ci_slot=1), lambda: next(readings),
+                                  dict(self.caps, memory_available=120 * GIB))
+            settled = vm.pr_fit_room(dict(self.config, ci_slot=1), 8 * GIB,
+                                     dict(self.caps, memory_available=120 * GIB))
+        self.assertEqual(room["workers"], settled["workers"])
 
     def test_a_timed_out_slice_lookup_still_fails_main_s_start_check(self):
         with patch.object(vm, "run", side_effect=store.FleetError("systemctl timed out after 30s")):
@@ -554,8 +624,8 @@ class PRGuestFit(unittest.TestCase):
             # Ten empty PR slots, each deferring in the same pass.
             for slot in range(22, 32):
                 vm.pr_fit_room(dict(self.config, ci_slot=slot), 0, dict(self.caps, memory_available=40 * GIB))
-        # The peers' budget, and one lookup of the CI slice (failed, so not retried this pass).
-        self.assertLessEqual(sum(timeouts), vm.PR_PEER_SCAN_PASS_SECONDS + vm.PR_CI_SLICE_LOOKUP_SECONDS)
+        # Every query, the CI slice's that keeps failing included, within the pass's budget.
+        self.assertLessEqual(sum(timeouts), vm.PR_PEER_SCAN_PASS_SECONDS)
         # The next pass has its own budget.
         timeouts.clear()
         with patch.object(vm, "run", side_effect=slow), patch.object(vm.time, "monotonic", side_effect=lambda: clock[0]):

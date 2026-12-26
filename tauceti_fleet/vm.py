@@ -423,8 +423,8 @@ _start_memory_deferred = False
 def start_memory_available():
     """Available memory within the CI slice and its parents, or None if unmeasurable.
 
-    The slice's control group is looked up once per controller pass (unit_group); a
-    lookup that timed out raises FleetError for each start that asks, as a fresh one would.
+    The slice's control group is looked up through the per-pass cache (unit_group); a
+    lookup that times out raises FleetError, as before.
     """
     relative = unit_group(CI_SLICE)
     if relative == TIMED_OUT:
@@ -465,8 +465,11 @@ def repair_forced_to_swap():
     10 to 12 Dec 2026). Memory taken from repair is for staging (decision 111), not
     for the next PR guest. False where there is no repair slice or no finite limit.
     """
-    result = run(["systemctl", "--user", "show", REPAIR_SLICE, "-p", "ControlGroup", "--value"], check=False)
-    relative = (result.stdout or "").strip() if result.returncode == 0 else ""
+    # Looked up through the per-pass cache (unit_group); a timeout fails the start, as before.
+    relative = unit_group(REPAIR_SLICE)
+    if relative == TIMED_OUT:
+        raise FleetError("systemctl timed out showing the repair slice; no automatic mutation retry")
+    relative = relative or ""
     cg = Path("/sys/fs/cgroup") / relative.lstrip("/")
     if not relative or not cg.is_dir():
         return False
@@ -591,6 +594,8 @@ _scan_budget = dict(anchor=None, spent=0.0, controller=False)
 # Each unit's control group, looked up at most once per budget (unit_group): every later
 # read in the pass, for any slot, is a cgroup file read.
 _unit_groups = {}
+# Each unit's last control group path seen, across passes (unit_group).
+_known_groups = {}
 # The outcome of a unit lookup that timed out; one whose systemctl failed is None.
 TIMED_OUT = "timed out"
 # A lookup not made because the budget is spent (budgeted callers only).
@@ -620,15 +625,27 @@ def scan_budget_left():
 def unit_group(unit, *, timeout=30, budgeted=False):
     """A unit's control group path ("" for none), None if systemctl failed, or TIMED_OUT.
 
-    Looked up once per budget and the outcome cached, whatever it is, so a slow or failing
-    systemd costs one query per unit per controller pass rather than one per slot. The
-    query's time is charged to the budget. A `budgeted` caller gets UNQUERIED instead of a
-    query once the budget is spent, and its query's timeout is cut to what is left; an
-    unbudgeted one (main's start check) is always answered.
+    A path, or "" (no control group), is cached for the rest of the budget, so a slow
+    systemd costs one successful query per unit per controller pass rather than one per
+    slot. A failure or timeout is not cached: the next caller asks again, as main does. A
+    cached "" is trusted only while the unit's last known control group (systemd's path
+    for a unit does not change) is still absent, so a slice that came up during the pass
+    is seen; for a unit never seen with one, "" is asked again. Each query's time is charged to the budget. A `budgeted` caller gets
+    UNQUERIED instead of a query once the budget is spent, and its query's timeout is cut
+    to what is left; an unbudgeted one (main's start check) is always answered.
     """
     left = scan_budget_left()
     if unit in _unit_groups:
-        return _unit_groups[unit]
+        cached = _unit_groups[unit]
+        if cached:
+            return cached
+        known = _known_groups.get(unit)
+        if known is not None:
+            if (Path("/sys/fs/cgroup") / known.lstrip("/")).is_dir():
+                _unit_groups[unit] = known  # It came up again where it was.
+                return known
+            return ""  # Still absent.
+        # Never seen with a control group, so its absence cannot be checked: ask again.
     if budgeted:
         if left <= 0:
             return UNQUERIED
@@ -642,7 +659,10 @@ def unit_group(unit, *, timeout=30, budgeted=False):
         outcome = TIMED_OUT
     finally:
         _scan_budget["spent"] += max(0.0, time.monotonic() - now)
-    _unit_groups[unit] = outcome
+    if outcome not in (None, TIMED_OUT):
+        _unit_groups[unit] = outcome
+        if outcome:
+            _known_groups[unit] = outcome
     return outcome
 
 
@@ -706,10 +726,11 @@ def ci_ceiling():
     host pressure alone hold back a guest the ceilings can take. Headroom counts clean
     file cache as reclaimable, as CI's compiler gate does.
     """
-    # Unbudgeted, like start_memory_available's lookup it shares: a spent budget must not
-    # turn a readable ceiling into an unreadable one. Cached per pass whatever its outcome.
-    relative = unit_group(CI_SLICE, timeout=PR_CI_SLICE_LOOKUP_SECONDS)
-    if relative in (None, TIMED_OUT):
+    # Within the budget: a successful lookup is cached for the pass (start_memory_available
+    # and pr_fit_room make it before any peer is read), so only a lookup that failed is
+    # asked again, while the budget lasts.
+    relative = unit_group(CI_SLICE, timeout=PR_CI_SLICE_LOOKUP_SECONDS, budgeted=True)
+    if relative in (None, TIMED_OUT, UNQUERIED):
         raise OSError("systemctl could not show the CI slice")
     root = Path("/sys/fs/cgroup")
     group = root / relative.lstrip("/")
@@ -744,7 +765,8 @@ def pr_fit_room(config, reserved, caps=None):
     be. All four None without a hard ceiling or when one could not be read;
     `ceiling_unreadable` True in the second case, when neither the read before the peer
     scan nor the one after it succeeded. `reserved` is RAM promised to booting control
-    guests. Each other guest is read before and after the free memory and its larger growth taken, so a guest
+    guests, or a function giving it, then read before and after the samples and the larger
+    taken. Each other guest is read before and after the free memory and its larger growth taken, so a guest
     growing or returning RAM between the reads never makes the room look bigger.
     """
     from .capabilities import GIB, resources
@@ -752,6 +774,11 @@ def pr_fit_room(config, reserved, caps=None):
 
     slot = config.get("ci_slot", 0)
     deadline = time.monotonic() + PR_PEER_SCAN_SECONDS
+    # `reserved` may be a function, read on both sides of the samples like the peers.
+    reserve = reserved if callable(reserved) else (lambda: reserved)
+    # The CI slice first, while the budget is whole, so a spent budget cannot hide a ceiling.
+    unit_group(CI_SLICE, timeout=PR_CI_SLICE_LOOKUP_SECONDS, budgeted=True)
+    reserved_before = reserve()
     before = untouched_by_peer(slot, deadline)
     caps = caps or resources()
 
@@ -771,6 +798,7 @@ def pr_fit_room(config, reserved, caps=None):
     limits = [value for value in readable if value is not None]
     measured = (min(total for total, _ in limits), min(headroom for _, headroom in limits)) if limits else None
     untouched = sum(max(before.get(index, 0), after.get(index, 0)) for index in {*before, *after})
+    reserved = max(reserved_before, reserve())
     room = dict(caps=caps, workers=None, ceiling=None, ceiling_now=None, ceiling_cap=None,
                 ceiling_unreadable=unreadable)
     if caps.get("memory_total"):
@@ -826,7 +854,7 @@ def pr_guest_fit(config, reserved=None, *, caps=None):
     from .capacity import guest_shape
 
     if reserved is None:
-        reserved = control_boot_reservation(fit=True)
+        reserved = lambda: control_boot_reservation(fit=True)  # noqa: E731
     room = pr_fit_room(config, reserved, caps)
     # Either measurement alone still bounds the guest: a failed host probe leaves the ceiling.
     terms = [value for value in (room["workers"], room["ceiling"]) if value is not None]
@@ -896,11 +924,12 @@ def pr_guest_refit(config):
         return config
     from .capacity import guest_shape
 
+    def reserved():
+        value = control_boot_reservation(budgeted=True)
+        # Once the budget is spent: the reservation measured before registration, as main uses.
+        return (config.get("_ci_start_boot_reservation") or 0) if value is None else value
+
     try:
-        reserved = control_boot_reservation(budgeted=True)
-        if reserved is None:
-            # The budget is spent: the reservation measured before registration, as main uses.
-            reserved = config.get("_ci_start_boot_reservation") or 0
         room = pr_fit_room(config, reserved)
     except (FleetError, OSError, ValueError, KeyError) as exc:
         # Never abort a registered launch on a failed measurement: it keeps the approved shape.
