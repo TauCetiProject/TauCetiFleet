@@ -33,8 +33,8 @@ DISK_BUDGETS_GIB = (DISK_BUDGET_GIB, PRIORITY_DISK_BUDGET_GIB)
 # Full roots contain tens of thousands of cache artifacts. A healthy populated
 # runner already takes ~6s to scan; a 10s wall deadline fails under ordinary I/O
 # contention. A 120 GiB root took 80 to 118 s at host load 220 to 450 and three
-# 120 s timeouts retired a cold build (26 Dec 2026). Scans start on a fixed
-# 300 s schedule and the deadline is enforced by the two-second poll, so a scan
+# 120 s timeouts retired a cold build (26 Dec 2026). Each scan starts 300 s
+# after the previous one started, and the two-second poll enforces the deadline, so a scan
 # killed at 180 s usually leaves about two minutes before the next one (less if a
 # poll is delayed); scans never overlap.
 # Space/inode headroom remains checked every two seconds below.

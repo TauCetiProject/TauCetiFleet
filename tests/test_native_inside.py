@@ -198,7 +198,7 @@ class DiskMonitor(unittest.TestCase):
             with self.subTest(budget=budget), tempfile.TemporaryDirectory() as directory, patch.object(inside, 'LINK', Path(directory)), patch.object(inside, 'WORK', Path(directory)):
                 stop = threading.Event()
                 monitor = inside.DiskUsage(budget)
-                # What the cold Mathlib-bump build had allocated near its end (26 Dec 2026).
+                # Between the two budgets: a cold Mathlib-bump build reached 127.8 GiB at 92% (26 Dec 2026).
                 monitor.allocated = 140 * GIB
                 disk = SimpleNamespace(f_bavail=100, f_frsize=GIB, f_favail=100)
                 with patch.object(stop, 'wait', side_effect=[False, True]), patch.object(monitor, 'poll'), patch.object(inside.os, 'statvfs', return_value=disk):
