@@ -1261,7 +1261,8 @@ def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None,
                                      memory_budget_gib=memory_budget_gib, pr_memory_gib=pr_memory_gib)
         # Like a new disk size, a PR guest cap needs no drain: each guest is sized when it
         # boots, so it reaches every PR slot as its current one-job guest retires.
-        capacity.check_pr_memory_cap(proposed, resources())
+        if proposed.get("ci_pr_memory_gib") is not None:
+            capacity.check_pr_memory_cap(proposed, resources())
         changed = any(proposed.get(k) != config.get(k) for k in ("ci_kinds", "ci_max_jobs", "ci_vcpus", "ci_memory_gib", "ci_disk_gib"))
         # The controller reads the slot count every iteration and admits added
         # slots independently. Existing guests need neither retirement nor a

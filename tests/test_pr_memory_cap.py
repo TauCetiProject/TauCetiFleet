@@ -69,7 +69,8 @@ class PRMemoryCap(unittest.TestCase):
         self.assertEqual(capacity.settings(self.config, ci="both", pr_memory_gib=32)["ci_pr_memory_gib"], 32)
         self.assertIsNone(capacity.settings(dict(self.config, ci_pr_memory_gib=32), ci="both", pr_memory_gib=0)["ci_pr_memory_gib"])
         self.assertNotIn("ci_pr_memory_gib", capacity.settings(self.config, ci="both"))
-        for value in (15, 4097, True, 1.5):
+        self.assertEqual(capacity.settings(self.config, ci="both", pr_memory_gib=5000)["ci_pr_memory_gib"], 5000)
+        for value in (15, True, False, 1.5, 0.0, "", "32"):
             with self.assertRaises(store.FleetError):
                 capacity.settings(self.config, ci="both", pr_memory_gib=value)
         with self.assertRaisesRegex(store.FleetError, "current shape"):
@@ -91,6 +92,23 @@ class PRMemoryCap(unittest.TestCase):
         for value in (8, 200):
             check = self.doctor(dict(self.config, ci_pr_memory_gib=value))["ci-pr-memory-cap"]
             self.assertEqual((check["status"], check["roles"]), ("blocked", ["ci"]))
+
+    def test_a_cap_never_makes_doctors_memory_checks_stricter(self):
+        # 128 GiB host, two shared VM slots under a 96 GiB CI budget, 30 GiB free: capping the
+        # guests at 32 GiB must leave the headroom check exactly as main computes it.
+        config = dict(self.config, ci_protected_slots={}, ci_memory_budget_gib=96)
+        caps = dict(cpus=96.0, memory_total=128 * GIB, memory_available=30 * GIB)
+        with (
+            patch.object(capabilities, "resources", return_value=caps),
+            patch.object(capabilities, "run", return_value=subprocess.CompletedProcess([], 0, stdout=str(32 * GIB))),
+            patch.object(capabilities, "executable", return_value=None),
+            patch.object(capabilities.os, "open", side_effect=PermissionError),
+        ):
+            checks = [{c["name"]: c for c in capabilities.doctor(dict(config, **extra), probe=False)["checks"]}
+                      for extra in ({}, dict(ci_pr_memory_gib=32))]
+        for name in ("ci-shape", "available-memory-headroom", "ci-memory-overcommit"):
+            self.assertEqual(checks[0].get(name), checks[1].get(name), name)
+        self.assertEqual(checks[1]["ci-pr-memory-cap"]["status"], "ok")
 
     def enable(self, **kwargs):
         with (

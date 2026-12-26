@@ -97,8 +97,8 @@ def pr_memory_cap_gib(config):
     value = config.get("ci_pr_memory_gib")
     if value is None:
         return None
-    if type(value) is not int or not PR_MEMORY_CAP_MIN_GIB <= value <= 4096:
-        raise FleetError(f"ci_pr_memory_gib must be an integer between {PR_MEMORY_CAP_MIN_GIB} and 4096")
+    if type(value) is not int or value < PR_MEMORY_CAP_MIN_GIB:
+        raise FleetError(f"ci_pr_memory_gib must be a whole number of GiB, at least {PR_MEMORY_CAP_MIN_GIB}")
     return value
 
 
@@ -134,8 +134,8 @@ def settings(config, *, ci, maximum=None, vcpus=None, memory_gib=None, disk_gib=
             raise FleetError(f"{name} must be an integer between 1 and {upper}")
         result[name] = value
     if pr_memory_gib is not None:
-        # 0 removes the cap.
-        result["ci_pr_memory_gib"] = pr_memory_gib or None
+        # Only the integer 0 removes the cap; any other value must be a valid cap.
+        result["ci_pr_memory_gib"] = None if type(pr_memory_gib) is int and pr_memory_gib == 0 else pr_memory_gib
         pr_memory_cap_gib(result)
     staging_slots(result)
     return result

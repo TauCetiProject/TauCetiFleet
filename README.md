@@ -383,21 +383,24 @@ requires VM isolation, and then size them by measured guest memory.
 
 `--ci-pr-memory-gib N` (`ci_pr_memory_gib` in `host.json`) caps the RAM of the VM
 guest of every ordinary slot that takes PR jobs, including a slot that also
-advertises staging, at N GiB, with its vCPUs cut in the same proportion so each Lean
-process keeps the uncapped shape's share of guest memory. A PR guest's QEMU keeps the
+advertises staging, at N GiB, with its vCPUs cut in about the same proportion
+(rounded down, at least one) so each Lean process keeps roughly the uncapped shape's
+share of guest memory. A PR guest's QEMU keeps the
 RAM its build touches until the job ends, so on a host that also runs workers an
 uncapped guest can hold the workers' admission reserve for the whole job (tauchonki,
 26 Dec 2026: a 112 GiB guest touched 42 to 64 GB and kept 60 workers at zero). The
-cap is fixed: it does not follow free memory. N is at least 16 and at most the
-uncapped shape; `enable` and `doctor` refuse other values, and a guest whose cap is
-invalid boots at the uncapped shape. `0` removes the cap; unset, guests keep the
+cap is fixed: it does not follow free memory. N is a whole number of GiB, at least 16
+and at most the uncapped shape; `enable` and `doctor` refuse other values, and a
+guest whose cap is invalid boots at the uncapped shape. Doctor's aggregate CI memory
+checks keep using the uncapped shape, so a cap never makes enabling stricter. `0` removes the cap; unset, guests keep the
 uncapped shape. Protected (nightly, docs, control, infra), reserved staging and native
 guests are never capped. The change needs no drain: each guest is sized when it boots,
 so the cap reaches every PR slot as its current one-job guest retires. For example,
 `tauceti-fleet enable local --ci both --ci-pr-memory-gib 32` gives a 96-CPU, 125 GiB
 host 27 vCPU, 32 GiB PR guests. The measured worst TauCeti file needs 8.8 GiB, and the
-guest's compiler check runs fewer compilers at once in a smaller guest, so a capped
-build runs more slowly rather than failing.
+guest's compiler check starts a compiler only with room for one such file, so a
+smaller guest runs fewer compilers at once; it is slower, and a build needing more
+than the cap holds can still fail. Choose N from measured builds.
 
 Example CI configurations for dedicated volunteer hosts:
 
