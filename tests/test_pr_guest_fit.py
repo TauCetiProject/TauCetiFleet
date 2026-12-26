@@ -11,6 +11,7 @@ from tauceti_fleet import capabilities, capacity, github, store, vm
 from tauceti_fleet.host import WORKER_FOOTPRINT, Scaler, worker_headroom
 
 REAL_CI_CEILING = vm.ci_ceiling
+REAL_CONTROL_BOOT_RESERVATION = vm.control_boot_reservation
 
 GIB = 1024**3
 # No measurable CI ceiling: only host memory limits the guest.
@@ -42,7 +43,7 @@ class PRGuestFit(unittest.TestCase):
             patcher = patch.object(vm, name, return_value=value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        vm._scan_budget.update(anchor=None, spent=0.0)
+        vm._scan_budget.update(anchor=None, spent=0.0, controller=False)
         # tauchonki: 96 CPUs and 125 GiB, so PR guests get 96 vCPUs and 112 GiB, and the workers'
         # reserve with CI busy is about 20 GiB. Its PR slot is a shared VM slot that also advertises
         # staging (no staging reservation), beside a protected nightly slot.
@@ -415,6 +416,48 @@ class PRGuestFit(unittest.TestCase):
         self.assertEqual({room["ceiling_unreadable"] for room in rooms}, {False})
         self.assertEqual({room["ceiling_now"] for room in rooms}, {rooms[0]["ceiling_now"]})
         self.assertLess(rooms[-1]["ceiling_now"], vm.PR_MIN_MEMORY_GIB)
+
+    def test_a_long_controller_pass_gets_no_second_budget(self):
+        clock = [0.0]
+        with patch.object(vm.time, "monotonic", side_effect=lambda: clock[0]):
+            vm.peer_scan_pass()
+            vm._scan_budget["spent"] = vm.PR_PEER_SCAN_PASS_SECONDS
+            clock[0] += vm.PR_PEER_SCAN_WINDOW_SECONDS + 60
+            self.assertLessEqual(vm.scan_budget_left(), 0)
+            # The next pass starts its own.
+            vm.peer_scan_pass()
+            self.assertEqual(vm.scan_budget_left(), vm.PR_PEER_SCAN_PASS_SECONDS)
+            # Outside a controller pass (an enable) a spent budget renews after the window.
+            vm.peer_scan_pass(controller=False)
+            vm._scan_budget["spent"] = vm.PR_PEER_SCAN_PASS_SECONDS
+            clock[0] += vm.PR_PEER_SCAN_WINDOW_SECONDS + 1
+            self.assertEqual(vm.scan_budget_left(), vm.PR_PEER_SCAN_PASS_SECONDS)
+
+    def booting_control_guest(self):
+        store.atomic(vm.slot_file(dict(ci_slot=5), "vm.json"),
+                     dict(ci_kinds=["queue-control"], memory_gib=8, started_at=1, unit="booting.service"))
+
+    def test_the_launch_time_reservation_falls_back_once_the_budget_is_spent(self):
+        self.booting_control_guest()
+        config = dict(self.fitted(68), _ci_start_boot_reservation=10 * GIB)
+        vm.peer_scan_pass()
+        vm._scan_budget["spent"] = vm.PR_PEER_SCAN_PASS_SECONDS
+        with (patch.object(vm, "control_boot_reservation", REAL_CONTROL_BOOT_RESERVATION),
+              patch.object(vm, "run", side_effect=AssertionError("no query once the budget is spent"))):
+            self.assertIsNone(vm.control_boot_reservation(budgeted=True))
+            # The reservation measured before registration (10 GiB) takes its place: 44 less 10 GiB.
+            self.assertEqual(self.refit(config, 68)["memory_gib"], 34)
+
+    def test_a_launch_time_reservation_query_that_times_out_keeps_the_full_reservation(self):
+        self.booting_control_guest()
+        with (patch.object(vm, "control_boot_reservation", REAL_CONTROL_BOOT_RESERVATION),
+              patch.object(vm, "run", side_effect=store.FleetError("systemctl timed out after 5s"))):
+            self.assertEqual(vm.control_boot_reservation(budgeted=True), 8 * GIB)
+
+    def test_a_failed_launch_time_measurement_keeps_the_approved_shape(self):
+        config = self.fitted(68)
+        with patch.object(vm, "pr_fit_room", side_effect=ValueError("worst-file RSS measurement has not been installed")):
+            self.assertEqual(vm.pr_guest_refit(config), config)
 
     def test_every_fit_in_a_controller_pass_shares_one_scan_budget(self):
         for index in range(2, 22):

@@ -292,8 +292,13 @@ CONTROL_START_GAP_SECONDS = 2
 SMALL_CONTROL_KINDS = (["control"], ["queue-control"], ["pr-status"])
 
 
-def control_boot_reservation():
+def control_boot_reservation(*, budgeted=False):
     """Reserve untouched RAM of small guests until online or accepting a job.
+
+    `budgeted` (pr_guest_refit, after JIT registration) runs each unit query within the
+    pass's scan budget: a query that times out keeps the full reservation, and None is
+    returned once the budget is spent, so the caller can fall back to its earlier figure
+    rather than wait or fail.
 
     Their measured RSS can still be tiny immediately after launch. Counting
     their remaining shape prevents faster starts from overfilling the slice.
@@ -309,8 +314,14 @@ def control_boot_reservation():
             continue
         charged = 0
         if value.get("unit"):
-            result = run(["systemctl", "--user", "show", value["unit"], "-p", "ControlGroup", "--value"], check=False)
-            relative = (result.stdout or "").strip() if result.returncode == 0 else ""
+            argv = ["systemctl", "--user", "show", value["unit"], "-p", "ControlGroup", "--value"]
+            if budgeted:
+                if scan_budget_left() <= 0:
+                    return None
+                result = scan_query(argv, 5)
+            else:
+                result = run(argv, check=False)
+            relative = (result.stdout or "").strip() if result and result.returncode == 0 else ""
             if relative:
                 # Unknown usage (0) retains the full conservative reservation.
                 charged = guest_held_bytes(Path("/sys/fs/cgroup") / relative.lstrip("/"))
@@ -563,19 +574,32 @@ def untouched_guest_bytes(slot, deadline=None):
 # admission decision stands for at most host.ADMISSION_HOLD (180 s) after the last pass.
 PR_PEER_SCAN_SECONDS = 20
 # The most systemctl queries of every fit in one controller pass may take together
-# (peer_scan_pass starts a pass's budget), well under ADMISSION_HOLD however many slots
-# defer. A budget not restarted for PR_PEER_SCAN_WINDOW_SECONDS restarts by itself, for
-# starts made outside a controller pass. Queries past it are not made: the peer counts
+# (peer_scan_pass starts a pass's budget, which lasts the whole pass), well under
+# ADMISSION_HOLD however many slots defer. Outside a controller pass a budget older than
+# PR_PEER_SCAN_WINDOW_SECONDS restarts by itself. Queries past it are not made: the peer counts
 # its whole shape, and the ceiling counts as unreadable.
 PR_PEER_SCAN_PASS_SECONDS = 30
 PR_PEER_SCAN_WINDOW_SECONDS = 180
-_scan_budget = dict(anchor=None, spent=0.0)
+_scan_budget = dict(anchor=None, spent=0.0, controller=False)
 
 
-def peer_scan_pass():
-    """Start a controller pass's budget for the fit's systemctl queries."""
-    _scan_budget.update(anchor=time.monotonic(), spent=0.0)
+def peer_scan_pass(*, controller=True):
+    """Start a budget for the fits' systemctl queries; `controller` for a controller pass.
+
+    A controller pass keeps its one budget until the next pass starts another, however
+    long it runs. In a process with no controller passes (an enable, a manual start), a
+    budget older than PR_PEER_SCAN_WINDOW_SECONDS restarts by itself.
+    """
+    _scan_budget.update(anchor=time.monotonic(), spent=0.0, controller=controller)
     _ci_slice.update(anchor=None, relative=None, error=None)
+
+
+def scan_budget_left():
+    """Seconds of systemctl queries left in the current budget, starting one if due."""
+    if (not _scan_budget.get("controller") and (_scan_budget["anchor"] is None
+                                                or time.monotonic() - _scan_budget["anchor"] > PR_PEER_SCAN_WINDOW_SECONDS)):
+        peer_scan_pass(controller=False)
+    return PR_PEER_SCAN_PASS_SECONDS - _scan_budget["spent"]
 
 
 # The CI slice's control group, looked up at most once per scan budget (at most 5 s): the
@@ -587,9 +611,7 @@ PR_CI_SLICE_LOOKUP_SECONDS = 5
 
 def ci_slice_group():
     """The CI slice's control group path, or "" if it has none. Raises OSError if unknown."""
-    now = time.monotonic()
-    if _scan_budget["anchor"] is None or now - _scan_budget["anchor"] > PR_PEER_SCAN_WINDOW_SECONDS:
-        peer_scan_pass()
+    scan_budget_left()  # Starts a budget if one is due, which also forgets the lookup.
     if _ci_slice["anchor"] == _scan_budget["anchor"]:
         if _ci_slice["error"]:
             raise OSError(_ci_slice["error"])
@@ -611,10 +633,8 @@ def ci_slice_group():
 
 def scan_query(argv, timeout):
     """Run a fit's systemctl query within the pass's budget; None if over it or timed out."""
+    timeout = min(timeout, scan_budget_left())
     now = time.monotonic()
-    if _scan_budget["anchor"] is None or now - _scan_budget["anchor"] > PR_PEER_SCAN_WINDOW_SECONDS:
-        peer_scan_pass()
-    timeout = min(timeout, PR_PEER_SCAN_PASS_SECONDS - _scan_budget["spent"])
     if timeout <= 0:
         return None
     try:
@@ -867,7 +887,16 @@ def pr_guest_refit(config):
         return config
     from .capacity import guest_shape
 
-    room = pr_fit_room(config, control_boot_reservation())
+    reserved = control_boot_reservation(budgeted=True)
+    if reserved is None:
+        # The budget is spent: the reservation measured before registration, as main uses.
+        reserved = config.get("_ci_start_boot_reservation") or 0
+    try:
+        room = pr_fit_room(config, reserved)
+    except (OSError, ValueError, KeyError) as exc:
+        # Never abort a registered launch on a failed measurement: it keeps the approved shape.
+        print(f"PR guest launch-time check skipped: {exc}", flush=True)
+        return config
     full = dict(vcpus=fit["full_vcpus"], memory_gib=fit["full_memory_gib"])
     minimum, capped = pr_fit_minimum(config, full, room)
     # Either measurement alone still bounds the guest: a failed host probe does not skip the
