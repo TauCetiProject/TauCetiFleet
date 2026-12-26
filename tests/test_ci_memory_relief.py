@@ -46,6 +46,8 @@ class PublisherRelief(unittest.TestCase):
         self.worker_wait = 0.0
         # (total, available) in the workers' slice; None measures it as the CI slice's.
         self.workers = None
+        # Worker compilers the legacy process scan finds running.
+        self.legacy_running = 0
 
     def guest(self, name, kinds):
         directory = self.root / "vms" / name
@@ -75,7 +77,9 @@ class PublisherRelief(unittest.TestCase):
                 patch.object(lean_host, "worker_cpu", return_value=0), \
                 patch.object(lean_host.time, "time", return_value=self.clock), \
                 patch.object(lean_host.time, "monotonic", return_value=self.clock), \
-                patch.object(lean_pressure, "memory", return_value=(TOTAL, self.available)):
+                patch.object(lean_pressure, "memory", return_value=(TOTAL, self.available)), \
+                patch.object(lean_host, "legacy_compilers",
+                             side_effect=lambda known: dict(waiting=0, running=self.legacy_running, _pids=[])):
             self.publisher.step()
         # Past the quarter-second ramp allowance of the previous step's grants.
         self.clock += 1
@@ -257,6 +261,8 @@ class PublisherRelief(unittest.TestCase):
 
         self.starve({name: 96 for name in requesting})
         self.worker_wait = lean_pressure.MAX_WAIT_SECONDS / 2
+        # Past the startup reservation of the starts relief granted while starving.
+        self.clock += lean_host.IDLE_RELIEF_SECONDS
         return ask, running
 
     def test_relief_breaks_a_two_sided_wait_when_no_compiler_runs(self):
@@ -400,6 +406,79 @@ class PublisherRelief(unittest.TestCase):
         self.clock += lean_host.IDLE_RELIEF_SECONDS
         running["nightly"] = 2
         self.assertEqual(ask()["memory_margin"], "two_file")
+
+    def test_idle_relief_waits_for_any_granted_start_to_show(self):
+        # A staging start is granted; until its guest's statistics show it running (within
+        # IDLE_RELIEF_SECONDS), idle relief cannot tell, so it adds no start beside it.
+        self.guest("pr", ["pr"])
+        self.guest("staging", ["staging"])
+        self.status(relief=True)
+        self.start()
+        self.publisher.worker_compilers_running = lambda: 0
+        self.starve(dict(pr=96))
+        self.worker_wait = lean_pressure.MAX_WAIT_SECONDS / 2
+        self.clock += lean_host.IDLE_RELIEF_SECONDS
+        granted_at = self.clock
+        frames = self.ask(dict(pr=96, staging=1))
+        self.assertEqual((frames["staging"]["starts"], frames["pr"]["permit"]), (1, 0))
+        while self.clock < granted_at + lean_host.IDLE_RELIEF_SECONDS:
+            self.status(relief=True)
+            self.assertEqual(self.ask(dict(pr=96))["pr"]["permit"], 0)
+        self.status(relief=True)
+        self.assertTrue(self.ask(dict(pr=96))["pr"]["permit"])
+
+    def test_idle_relief_waits_briefly_for_a_statistics_frame_still_arriving(self):
+        ask, running = self.two_sided_wait()
+        sample = dict(lean_statistics.empty(), since=self.since, observed=1, admitted=1, running_now=1)
+        line = b"S" + json.dumps(sample).encode() + b"\n"
+
+        def step(nightly=b""):
+            self.request += 1
+            self.status(relief=True)
+            self.clients["pr"].sendall(f"{self.request}:96\n".encode())
+            if nightly:
+                self.clients["nightly"].sendall(nightly)
+            self.step()
+            return self.frames()["pr"]
+
+        self.assertEqual(step(line[:100])["permit"], 0)
+        # The rest arrives: a compiler runs, so no start.
+        self.clock -= 0.5
+        self.assertEqual(step(line[100:])["permit"], 0)
+        self.assertEqual(step()["permit"], 0)
+        # A frame which never completes defers starts for PARTIAL_FRAME_SECONDS only.
+        self.clock += lean_host.TELEMETRY_SECONDS + lean_host.IDLE_RELIEF_SECONDS
+        self.assertEqual(step(line[:100])["permit"], 0)
+        self.assertTrue(step()["permit"])
+
+    def test_idle_relief_rescans_for_legacy_worker_compilers_before_a_start(self):
+        ask, running = self.two_sided_wait()
+        # A worker compiler too old to report to the collector started after the last scan.
+        self.legacy_running = 1
+        self.assertEqual(ask()["permit"], 0)
+        self.legacy_running = 0
+        self.clock += 1
+        self.assertTrue(ask()["permit"])
+
+    def test_a_guest_cannot_renew_a_running_claim_by_replaying_it(self):
+        ask, running = self.two_sided_wait()
+        running["nightly"] = 1
+        target = self.clock + lean_host.GUEST_RUNNING_TRUST_SECONDS
+        replayed = False
+        while self.clock < target - 1:
+            if self.clock > target - lean_host.GUEST_RUNNING_TRUST_SECONDS / 2 and not replayed:
+                # None running, with its admitted count lowered, then the same claim again.
+                running["nightly"] = 0
+                self.admitted["nightly"] = 0
+                ask()
+                running["nightly"] = 1
+                replayed = True
+            pr = ask()
+            if not replayed:
+                self.assertEqual(pr["memory_margin"], "two_file")
+            self.clock += 4
+        self.clock = target
+        self.assertTrue(ask()["permit"])
 
     def test_worker_compilers_running_reads_the_collector_and_legacy_scan(self):
         with patch.object(lean_pressure, "cpu_sample", side_effect=self.cpu_sample):

@@ -48,10 +48,13 @@ RELIEF_WORKER_WAIT_SECONDS = 180
 # admits, because guest compilers poll for it every few seconds and re-check it after their
 # broker grants a start. It admits one compiler start per this many seconds.
 IDLE_RELIEF_SECONDS = 10
-# A guest reporting running compilers keeps the hold only while its compilers show progress
-# (a start or finish) within this long. Its statistics are its own claim, and a descendant
-# holding an exited compiler's socket would otherwise keep the hold until the wait limit.
+# A guest reporting running compilers keeps the hold only while it shows progress within this
+# long: a start the host granted it, or a start or finish above its session's high-water marks.
+# Its statistics are its own claim, and a descendant holding an exited compiler's socket
+# would otherwise keep the hold until the wait limit.
 GUEST_RUNNING_TRUST_SECONDS = 600
+# Idle relief waits this long for a guest's statistics frame which has partly arrived.
+PARTIAL_FRAME_SECONDS = 1
 # Compiler starts admitted within this window count against the RAM they will
 # allocate, since a just-started compiler has not allocated yet.
 RAMP_SECONDS = 0.25
@@ -128,6 +131,12 @@ class Publisher:
         self.idle_relief_until = -math.inf
         self.idle_start_at = -math.inf
         self.idle_start_path = None
+        # Last start granted to any guest, and since when each guest's input ends in a partial line.
+        self.last_start_at = -math.inf
+        self.partial_since = {}
+        # Per guest: collector session and its highest admitted and completed counts.
+        self.remote_high = {}
+        self.legacy_rescan = (-math.inf, 0)
         # Per guest: monotonic time its statistics last showed a compiler start or finish,
         # or none running.
         self.remote_progress_at = {}
@@ -247,8 +256,9 @@ class Publisher:
         for path in list(self.remote_statistics):
             if Path(path) not in paths and (path not in owned if owned is not None else not status):
                 self.archive_statistics(path)
-        for path in set(self.remote_progress_at) - {str(p) for p in paths}:
-            self.remote_progress_at.pop(path)
+        for state in (self.remote_progress_at, self.remote_high):
+            for path in set(state) - {str(p) for p in paths}:
+                state.pop(path)
         for path in set(self.clients) - paths:
             self.drop(path)
             if owned is not None and str(path) not in owned:
@@ -316,6 +326,12 @@ class Publisher:
                     self.granted[path] = permit
                     self.granted_at[path] = now
                     self.recent.extend([now] * starts)
+                    # Any start, staging's included, shows in its guest's statistics within
+                    # IDLE_RELIEF_SECONDS; until then idle relief cannot tell it runs.
+                    self.last_start_at = now
+                    idle_start = False
+                    # A host grant is progress the guest cannot invent.
+                    self.remote_progress_at[str(path)] = now
                     if idle_grant:
                         self.idle_start_at = now
                         self.idle_start_path = path
@@ -448,12 +464,17 @@ class Publisher:
                 raise OSError("invalid admission request")
             self.pending[path] = (int(fields[0]), min(256, int(fields[1])) if len(fields) == 2 else 1)
         self.buffers[path] = buffer
+        if not buffer:
+            self.partial_since.pop(path, None)
+        else:
+            self.partial_since.setdefault(path, time.monotonic())
 
     def drop(self, path):
         client = self.clients.pop(path, None)
         if client:
             client.close()
-        for state in (self.pending, self.buffers, self.granted, self.granted_at, self.backlog_since, self.backlog_seen):
+        for state in (self.pending, self.buffers, self.granted, self.granted_at, self.backlog_since, self.backlog_seen,
+                      self.partial_since):
             state.pop(path, None)
 
     def idle_relief(self, now):
@@ -472,7 +493,20 @@ class Publisher:
         if idle:
             self.idle_relief_until = max(self.idle_relief_until, now + IDLE_RELIEF_SECONDS)
         lapsed = now < self.idle_relief_until
-        return lapsed, lapsed and idle and now - self.idle_start_at >= IDLE_RELIEF_SECONDS
+        start = (lapsed and idle and now - self.last_start_at >= IDLE_RELIEF_SECONDS
+                 # A statistics frame still arriving may report a compiler running; a guest
+                 # trickling one defers starts for at most PARTIAL_FRAME_SECONDS.
+                 and not any(self.buffers.get(path) and now - since < PARTIAL_FRAME_SECONDS
+                             for path, since in self.partial_since.items()))
+        if start:
+            # The legacy scan runs every five seconds: rescan (at most once a second) before a start.
+            at, running = self.legacy_rescan
+            if not 0 <= now - at < 1:
+                known = {v["pid"] for v in self.statistics.clients.values()} if self.statistics else set()
+                running = legacy_compilers(known)["running"]
+                self.legacy_rescan = (now, running)
+            start = not running
+        return lapsed, start
 
     def worker_memory(self):
         """(total, available) RAM as a worker compiler's wrapper measures it, or None when unknown.
@@ -613,10 +647,19 @@ class Publisher:
             self.observe_admissions("ci", prior, sample)
             # Only this host's clock and a counter rising within one collector session renew the
             # trust in a running claim: a new session (or a counter falling) does not.
-            if (path not in self.remote_progress_at or not sample["running_now"]
-                    or (prior.get("since") == sample["since"]
-                        and any(sample[k] > prior.get(k, sample[k]) for k in ("admitted", "completed")))):
-                self.remote_progress_at[path] = time.monotonic()
+            # A running claim is trusted while the host granted this guest a start, or its
+            # admitted or completed count rose above its high-water mark in the current collector
+            # session, within GUEST_RUNNING_TRUST_SECONDS. A new session, a falling count, or
+            # none running then the same claim again renews nothing.
+            high = self.remote_high.get(path)
+            counts = (sample["admitted"], sample["completed"])
+            if high is None or high[0] != sample["since"]:
+                self.remote_high[path] = (sample["since"], *counts)
+            else:
+                if any(n > h for n, h in zip(counts, high[1:])):
+                    self.remote_progress_at[path] = time.monotonic()
+                self.remote_high[path] = (high[0], *(max(n, h) for n, h in zip(counts, high[1:])))
+            self.remote_progress_at.setdefault(path, time.monotonic())
             if prior.get("since") != sample["since"]:
                 self.archive_statistics(path)
             self.remote_statistics[path] = sample

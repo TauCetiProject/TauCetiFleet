@@ -146,9 +146,12 @@ p.exec_lean(Path(sys.argv[3]),[])
     def test_an_exited_compiler_stops_counting_while_a_descendant_holds_its_socket(self):
         self.collector.listen()
         holder = self.root / "holder.pid"
+        go = self.root / "go"
         helper = self.root / "compiler"
-        # The compiler leaves a background descendant holding the inherited socket, and exits.
-        helper.write_text(f"#!/bin/sh\nsleep 30 &\necho $! > {holder}\nexit 0\n")
+        # The compiler leaves a background descendant holding the inherited socket, and exits
+        # once the collector has seen it running.
+        helper.write_text(f"#!/bin/sh\nsleep 30 &\necho $! > {holder}\n"
+                          f"while [ ! -e {go} ]; do sleep 0.01; done\nexit 0\n")
         helper.chmod(0o755)
         code = """import sys
 from pathlib import Path
@@ -173,7 +176,9 @@ p.exec_lean(Path(sys.argv[3]),[])
             while time.monotonic() < deadline:
                 self.collector.poll()
                 running = self.collector.snapshot()["running_now"]
-                seen = seen or running == 1
+                if running == 1:
+                    seen = True
+                    go.touch()
                 if seen and process.poll() is not None and holder.exists() and holder.read_text().strip() \
                         and running == 0:
                     break
