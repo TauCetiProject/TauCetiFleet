@@ -489,48 +489,6 @@ class PublisherRelief(unittest.TestCase):
         self.step()
         self.assertEqual(self.frames()["pr"]["permit"], 0)
 
-    def test_a_guest_running_claim_without_progress_stops_holding(self):
-        # An exited compiler's descendant holding its statistics socket, or a hung guest,
-        # reports a running compiler indefinitely; it keeps the hold for a bounded time.
-        ask, running = self.two_sided_wait()
-        running["nightly"] = 1
-        since = self.since
-        target = self.clock + lean_host.GUEST_RUNNING_TRUST_SECONDS
-        while self.clock < target - 1:
-            if self.clock > target - lean_host.GUEST_RUNNING_TRUST_SECONDS / 2 and self.since == since:
-                # A new collector session with the same claim does not renew the trust.
-                self.since += 1
-            pr = ask()
-            self.assertEqual((pr["permit"], pr["memory_margin"]), (0, "two_file"))
-            self.clock += 4
-        self.clock = target
-        pr = ask()
-        self.assertTrue(pr["permit"])
-        # A start or finish there shows progress, and the claim holds again.
-        self.clock += lean_host.IDLE_RELIEF_SECONDS
-        running["nightly"] = 2
-        self.assertEqual(ask()["memory_margin"], "two_file")
-
-    def test_a_guest_cannot_renew_a_running_claim_by_replaying_it(self):
-        ask, running = self.two_sided_wait()
-        running["nightly"] = 1
-        target = self.clock + lean_host.GUEST_RUNNING_TRUST_SECONDS
-        replayed = False
-        while self.clock < target - 1:
-            if self.clock > target - lean_host.GUEST_RUNNING_TRUST_SECONDS / 2 and not replayed:
-                # None running, with its admitted count lowered, then the same claim again.
-                running["nightly"] = 0
-                self.admitted["nightly"] = 0
-                ask()
-                running["nightly"] = 1
-                replayed = True
-            pr = ask()
-            if not replayed:
-                self.assertEqual(pr["memory_margin"], "two_file")
-            self.clock += 4
-        self.clock = target
-        self.assertTrue(ask()["permit"])
-
     def test_idle_relief_waits_briefly_for_a_statistics_frame_still_arriving(self):
         ask, running = self.two_sided_wait()
         idle = dict(lean_statistics.empty(), since=self.since, observed=96, waited=96)
@@ -685,6 +643,81 @@ class PublisherRelief(unittest.TestCase):
         self.assertEqual(self.frames()["pr"]["permit"], 0)
         self.last_frames = {}
         self.assertTrue(ask()["permit"])
+
+    def test_a_guest_running_claim_keeps_the_hold_however_long(self):
+        # A guest's statistics are its own claim; a stuck or lying guest keeps the hold, as on
+        # main, rather than risk a start beside a compiler that is still running.
+        ask, running = self.two_sided_wait()
+        running["nightly"] = 1
+        target = self.clock + lean_pressure.MAX_WAIT_SECONDS
+        while self.clock < target:
+            pr = ask()
+            self.assertEqual((pr["permit"], pr["memory_margin"]), (0, "two_file"))
+            self.clock += 29
+
+    def test_an_owned_guest_whose_link_is_down_keeps_the_hold(self):
+        ask, running = self.two_sided_wait()
+        ask(requests=())
+        # The nightly guest's pressure socket stops accepting: its compilers cannot be seen.
+        self.listeners["nightly"].close()
+        path = next(p for p in self.publisher.clients if p.parent.name == "nightly")
+        self.publisher.drop(path)
+        self.clients["nightly"].close()
+        del self.clients["nightly"]
+        for _ in range(3):
+            self.assertEqual(ask()["permit"], 0)
+
+    def test_a_grant_before_idle_relief_rechecks_the_margin_it_was_granted_under(self):
+        # Workers hold relief with room of their own, so the PR is granted at the two-file
+        # margin. RAM then falls and idle relief begins before the released compilers re-check:
+        # they must still see the two-file margin.
+        ask, running = self.two_sided_wait()
+        self.available = 30 * GIB
+        self.workers = (TOTAL, 30 * GIB)
+        granted_at = self.clock
+        pr = ask()
+        self.assertTrue(pr["permit"])
+        self.assertEqual(pr["memory_margin"], "two_file")
+        self.available = BETWEEN * GIB
+        self.workers = None
+        while self.clock < granted_at + lean_host.GRANT_SETTLE_SECONDS:
+            pr = ask()
+            self.assertEqual((pr["permit"], pr["memory_margin"]), (0, "two_file"))
+        self.assertEqual(ask()["memory_margin"], "one_file")
+
+    def test_a_pinned_guest_never_gets_a_negative_start_count(self):
+        ask, running = self.two_sided_wait()
+        self.workers = (2 * TOTAL, 20 * GIB)
+        self.available = 20 * GIB
+        self.assertTrue(ask()["permit"])
+        # Below the two-file margin, with a start still in the ramp allowance.
+        self.available = 19 * GIB
+        self.workers = (2 * TOTAL, 19 * GIB)
+        self.publisher.recent = [self.clock]
+        pr = ask()
+        self.assertEqual((pr["permit"], pr["starts"]), (0, 0))
+
+    def test_an_idle_start_is_recorded_before_its_permit_is_sent(self):
+        ask, running = self.two_sided_wait()
+        sent = []
+        self.publisher.record_idle_grant = lambda now: sent.append(now) or False
+        # The record cannot be written: no permit.
+        self.assertEqual(ask()["permit"], 0)
+        self.assertTrue(sent)
+        del self.publisher.record_idle_grant
+        self.assertTrue(ask()["permit"])
+        record = store.read(self.root / "lean-idle-relief.json")
+        self.assertEqual(record, dict(boot_id=lean_host.boot_id(), granted_monotonic=self.clock - 1))
+
+    def test_a_record_from_another_boot_does_not_block(self):
+        ask, running = self.two_sided_wait(guests=(("pr", ["pr"]), ("staging", ["staging"])))
+        store.atomic(self.root / "lean-idle-relief.json", dict(boot_id="another", granted_monotonic=self.clock))
+        self.publisher.close()
+        self.start()
+        self.publisher.worker_compilers_running = lambda: running["workers"]
+        self.last_frames = {}
+        ask(requests=("staging",))
+        self.assertTrue(self.last_frames["staging"]["permit"])
 
     def test_worker_compilers_running_reads_the_collector_and_legacy_scan(self):
         with patch.object(lean_pressure, "cpu_sample", side_effect=self.cpu_sample):

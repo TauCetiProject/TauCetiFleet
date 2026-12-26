@@ -48,11 +48,6 @@ RELIEF_WORKER_WAIT_SECONDS = 180
 # admits, because guest compilers poll for it every few seconds and re-check it after their
 # broker grants a start.
 IDLE_RELIEF_SECONDS = 10
-# A guest reporting running compilers keeps the hold only while it shows progress within this
-# long: a start the host granted it, or a start or finish above its session's high-water marks.
-# Its statistics are its own claim, and a descendant holding an exited compiler's socket
-# would otherwise keep the hold until the wait limit.
-GUEST_RUNNING_TRUST_SECONDS = 600
 # Idle relief waits this long for a guest's statistics frame which has partly arrived.
 PARTIAL_FRAME_SECONDS = 1
 # A granted start is settled once its guest's statistics show it (admitted rose above the count
@@ -150,11 +145,10 @@ class Publisher:
         self.partial_since = {}
         self.two_file_until = {}
         self.connected_at = {}
-        # Per guest: collector session and its highest admitted and completed counts.
+        # Per guest: collector session and its highest admitted count (Publisher.settled).
         self.remote_high = {}
-        # Per guest: monotonic time its statistics last showed a compiler start or finish,
-        # or none running.
-        self.remote_progress_at = {}
+        # Guests idle relief waits on: every guest socket the controller owns.
+        self.guest_paths = set()
         try:
             saved = read(state_dir() / "lean-statistics.json", {})
             if not isinstance(saved, dict):
@@ -271,9 +265,10 @@ class Publisher:
         for path in list(self.remote_statistics):
             if Path(path) not in paths and (path not in owned if owned is not None else not status):
                 self.archive_statistics(path)
-        for state in (self.remote_progress_at, self.remote_high):
-            for path in set(state) - {str(p) for p in paths}:
-                state.pop(path)
+        for path in set(self.remote_high) - {str(p) for p in paths}:
+            self.remote_high.pop(path)
+        # A guest the controller owns counts whether or not its socket is connected now.
+        self.guest_paths = {p for p in paths if owned is None or str(p) in owned}
         for path in set(self.clients) - paths:
             self.drop(path)
             if owned is not None and str(path) not in owned:
@@ -326,8 +321,8 @@ class Publisher:
                     credits = 0
                 # Starts which fit the two-file margin need no idle relief, and get no more than it allows.
                 held = window_starts(available, ci_priority.headroom(total), floor) - len(self.recent)
-                # A guest granted a start the two-file margin allowed sees that margin for
-                # GRANT_SETTLE_SECONDS, so the compiler re-checks it, as without idle relief.
+                # A guest granted a start under the two-file margin sees that margin for
+                # GRANT_SETTLE_SECONDS, so the compiler re-checks the margin it was granted under.
                 pinned = now < self.two_file_until.get(path, -math.inf)
                 idle_grant = one_file and idle_relief and held <= 0 and not pinned
                 margin_one_file = one_file
@@ -335,8 +330,11 @@ class Publisher:
                     # Idle relief admits one compiler at a time, and only while none runs:
                     # it only has to restart progress. Only then does the guest see the one-file
                     # margin (its compilers ask for a start only once the margin admits one).
-                    credits = (min(credits, 1) if idle_start else 0) if idle_grant else min(credits, held)
+                    credits = (min(credits, 1) if idle_start else 0) if idle_grant else max(0, min(credits, held))
                     margin_one_file = idle_grant
+                elif pinned:
+                    credits = max(0, min(credits, held))
+                    margin_one_file = False
                 # The guest given idle relief's last start keeps the one-file margin while that
                 # compiler re-checks it after its broker grant, whatever decides new grants.
                 recheck = path == self.idle_start_path and now - self.idle_start_at < IDLE_RELIEF_SECONDS
@@ -353,6 +351,9 @@ class Publisher:
                 starts = min(256, waiting, math.ceil(credits / max(1, remaining))) if permit else 0
                 if starts and idle_grant and self.legacy_running():
                     # A worker compiler too old for the collector may have started since the last scan.
+                    permit = starts = 0
+                if starts and idle_grant and not self.record_idle_grant(now):
+                    # A publisher started later must see the block (Publisher.restore).
                     permit = starts = 0
                 frame = (json.dumps(dict(ci_priority.frame(value, staging=staging, one_file=margin_one_file or recheck),
                                          permit=permit,
@@ -372,14 +373,10 @@ class Publisher:
                     self.grants.setdefault(path, []).append(dict(
                         request=permit, last_id=permit, at=now, consumed=None, starts=starts, since=high and high[0],
                         admitted=high and high[1] + earlier + starts))
-                    # A host grant is progress the guest cannot invent.
-                    self.remote_progress_at[str(path)] = now
-                    if one_file and idle_relief and not idle_grant:
+                    if not staging and not (margin_one_file or recheck):
                         self.two_file_until[path] = now + GRANT_SETTLE_SECONDS
                     if idle_grant:
                         self.idle_grant = (path, self.grants[path][-1])
-                        # A publisher started meanwhile keeps the block (Publisher.restore).
-                        atomic(state_dir() / "lean-idle-relief.json", dict(granted_at=time.time()))
                         self.idle_start_at = now
                         self.idle_start_path = path
                         idle_start = False
@@ -560,18 +557,31 @@ class Publisher:
                              for path, since in self.partial_since.items()))
         return lapsed, start
 
+    def record_idle_grant(self, now):
+        """Record an idle relief start before its permit is sent; False if that fails.
+
+        The monotonic clock is shared by the host's processes within one boot, which the
+        record names, so wall-clock corrections cannot shorten the block.
+        """
+        try:
+            atomic(state_dir() / "lean-idle-relief.json", dict(boot_id=boot_id(), granted_monotonic=now))
+            return True
+        except (OSError, FleetError, ValueError):
+            return False
+
     def restore(self, now):
         """Keep a predecessor's idle relief start blocking other starts, and wait
         GRANT_SETTLE_SECONDS before an idle start, for starts its predecessor granted."""
         self.last_any_grant_at = now
         try:
-            at = read(state_dir() / "lean-idle-relief.json", {}).get("granted_at")
+            record = read(state_dir() / "lean-idle-relief.json", {})
+            at = record.get("granted_monotonic") if record.get("boot_id") == boot_id() else None
         except (FleetError, AttributeError):
-            return
-        age = time.time() - at if type(at) in (int, float) else math.inf
-        if 0 <= age < GRANT_SETTLE_SECONDS:
-            self.idle_grant = (None, dict(at=now - age, consumed=None))
-            self.idle_start_at = now - age
+            # An unreadable record may hide a block: keep one.
+            at = now
+        if type(at) in (int, float) and now - GRANT_SETTLE_SECONDS < at <= now:
+            self.idle_grant = (None, dict(at=at, consumed=None))
+            self.idle_start_at = at
 
     def settled(self, path, grant, now, *, shown=True):
         """Whether a granted start shows in its guest's statistics (with ``shown``), or can no
@@ -662,23 +672,21 @@ class Publisher:
     def compilers_idle(self, now):
         """Whether no worker compiler runs and no connected guest's fresh statistics report one running.
 
-        Unknown worker counts (no collector) count as running, and a connected guest without
-        fresh statistics (still booting, or an old guest) keeps the hold, since its starts
-        cannot be seen.
-        Guest statistics are the guest's own claim, so a guest whose compilers have neither
-        started nor finished for GUEST_RUNNING_TRUST_SECONDS no longer keeps the hold.
+        Unknown worker counts (no collector) count as running. Every guest the controller owns
+        must be connected and have fresh statistics on that connection (one still booting, an
+        old guest, or one whose link dropped keeps the hold, since its starts cannot be seen),
+        and a guest reporting a running compiler keeps the hold for as long as it reports it.
         """
         if self.worker_compilers_running() != 0:
             return False
-        for path in self.clients:
+        for path in self.guest_paths | set(self.clients):
             sample = self.remote_statistics.get(str(path))
             at = self.remote_statistics_times.get(str(path))
             if not (isinstance(sample, dict) and type(at) in (int, float)
                     and 0 <= time.time() - at <= TELEMETRY_SECONDS and at >= self.connected_at.get(path, math.inf)):
                 # Without fresh statistics on this connection a guest's starts cannot be seen.
                 return False
-            if (sample.get("running_now", 0) > 0
-                    and now - self.remote_progress_at.get(str(path), now) < GUEST_RUNNING_TRUST_SECONDS):
+            if sample.get("running_now", 0) > 0:
                 return False
         return True
 
@@ -731,27 +739,26 @@ class Publisher:
                 return
             prior = self.remote_statistics.get(path, {})
             self.observe_admissions("ci", prior, sample)
-            # Only this host's clock and a counter rising within one collector session renew the
-            # trust in a running claim: a new session (or a counter falling) does not.
-            # A running claim is trusted while the host granted this guest a start, or its
-            # admitted or completed count rose above its high-water mark in the current collector
-            # session, within GUEST_RUNNING_TRUST_SECONDS. A new session, a falling count, or
-            # none running then the same claim again renews nothing.
+            # The highest admitted count of the current collector session shows granted starts.
             high = self.remote_high.get(path)
-            counts = (sample["admitted"], sample["completed"])
             if high is None or high[0] != sample["since"]:
-                self.remote_high[path] = (sample["since"], *counts)
+                self.remote_high[path] = (sample["since"], sample["admitted"])
             else:
-                if any(n > h for n, h in zip(counts, high[1:])):
-                    self.remote_progress_at[path] = time.monotonic()
-                self.remote_high[path] = (high[0], *(max(n, h) for n, h in zip(counts, high[1:])))
-            self.remote_progress_at.setdefault(path, time.monotonic())
+                self.remote_high[path] = (high[0], max(high[1], sample["admitted"]))
             if prior.get("since") != sample["since"]:
                 self.archive_statistics(path)
             self.remote_statistics[path] = sample
             self.remote_statistics_times[path] = time.time()
         except Exception:
             pass
+
+
+def boot_id():
+    """This boot's identity, which names the monotonic clock's epoch, or None."""
+    try:
+        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    except OSError:
+        return None
 
 
 def legacy_compilers(known):
