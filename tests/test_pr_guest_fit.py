@@ -10,6 +10,8 @@ import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep b
 from tauceti_fleet import capabilities, capacity, github, store, vm
 from tauceti_fleet.host import WORKER_FOOTPRINT, Scaler, worker_headroom
 
+REAL_CI_CEILING = vm.ci_ceiling
+
 GIB = 1024**3
 # No measurable CI ceiling: only host memory limits the guest.
 UNBOUNDED = None
@@ -35,9 +37,12 @@ class PRGuestFit(unittest.TestCase):
         environment = patch.dict(os.environ, {"TAUCETI_FLEET_STATE": temporary.name})
         environment.start()
         self.addCleanup(environment.stop)
-        patcher = patch.object(vm, "control_boot_reservation", return_value=0)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for name, value in (("control_boot_reservation", 0), ("ci_ceiling", None)):
+            # No hard CI ceiling unless a test measures one (the test home has no CI slice).
+            patcher = patch.object(vm, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        vm._scan_budget.update(anchor=None, spent=0.0)
         # tauchonki: 96 CPUs and 125 GiB, so PR guests get 96 vCPUs and 112 GiB, and the workers'
         # reserve with CI busy is about 20 GiB. Its PR slot is a shared VM slot that also advertises
         # staging (no staging reservation), beside a protected nightly slot.
@@ -68,7 +73,8 @@ class PRGuestFit(unittest.TestCase):
         caps = dict(self.caps, memory_available=int(available * GIB))
         with (
             patch.object(capabilities, "resources", return_value=caps),
-            patch.object(vm, "ci_ceiling", return_value=ceiling),
+            patch.object(vm, "ci_ceiling", **({"side_effect": ceiling} if isinstance(ceiling, Exception)
+                                              else {"return_value": ceiling})),
             patch.object(vm.time, "monotonic", return_value=self.clock),
             patch.object(vm.time, "time", return_value=self.clock),
             patch.object(vm, "_start", side_effect=launch),
@@ -230,7 +236,8 @@ class PRGuestFit(unittest.TestCase):
         config = dict(self.config, ci_slot=1, _ci_shape=dict(vcpus=27, memory_gib=32), _ci_fit={})
         with patch.object(vm, "untouched_by_peer", side_effect=peers(0)):
             value = vm.pr_guest_fit(config, caps=dict(self.caps, memory_available=140 * GIB))
-        self.assertNotIn("_ci_shape", value)
+        # The full shape, pinned.
+        self.assertEqual(value["_ci_shape"], dict(vcpus=96, memory_gib=112))
         self.assertEqual(value["_ci_fit"]["full_memory_gib"], 112)
 
     def refit(self, config, available, ceiling=UNBOUNDED):
@@ -334,15 +341,74 @@ class PRGuestFit(unittest.TestCase):
         with self.assertRaisesRegex(store.FleetError, "launch withheld"):
             self.refit(config, 68, ceiling=ceiling(30))
 
-    def test_refit_withholds_a_launch_whose_measured_ceiling_cannot_be_read_again(self):
+    def test_refit_caps_a_guest_whose_ceiling_cannot_be_read_again_at_the_minimum(self):
         with patch.object(vm, "untouched_by_peer", side_effect=peers(0)), \
                 patch.object(vm, "ci_ceiling", return_value=ceiling(80)):
             config = vm.pr_guest_fit(dict(self.config, ci_slot=1), caps=dict(self.caps, memory_available=68 * GIB))
+        self.assertEqual(capacity.guest_shape(config, self.caps)["memory_gib"], 44)
         with (patch.object(capabilities, "resources", return_value=dict(self.caps, memory_available=140 * GIB)),
               patch.object(vm, "ci_ceiling", side_effect=OSError("memory.stat: No such device")),
               patch.object(vm, "untouched_by_peer", side_effect=peers(0))):
-            with self.assertRaisesRegex(store.FleetError, "could not be measured"):
-                vm.pr_guest_refit(config)
+            # Neither blocked nor taken as unlimited.
+            self.assertEqual(capacity.guest_shape(vm.pr_guest_refit(config), self.caps), dict(vcpus=27, memory_gib=32))
+
+    def test_an_unreadable_ceiling_starts_the_minimum_without_waiting(self):
+        # Unmeasurable memory never blocks CI, but the guest is no bigger than the minimum.
+        self.assertEqual(self.start(140, ceiling=OSError("the CI slice has no control group")),
+                         dict(vcpus=27, memory_gib=32))
+        self.assertEqual(self.fitted_event["ceiling_spare_gib"], None)
+
+    def test_the_approved_full_shape_is_pinned_against_a_later_host_probe(self):
+        # The first host probe failed, so the full shape was the configured 64 GiB; QEMU's
+        # arguments must not recompute 112 GiB once the probe recovers.
+        failed = dict(cpus=0, memory_total=0, memory_available=0, cgroup=None)
+        with patch.object(vm, "untouched_by_peer", side_effect=peers(0)), \
+                patch.object(vm, "ci_ceiling", return_value=ceiling(90)):
+            config = vm.pr_guest_fit(dict(self.config, ci_slot=1), caps=failed)
+        self.assertEqual(capacity.guest_shape(config, self.caps), dict(vcpus=8, memory_gib=64))
+
+    def test_the_ceiling_is_read_again_after_the_peer_scan(self):
+        # The nightly guest touched 20 GiB under the ceiling while its peers were scanned.
+        with (patch.object(vm, "untouched_by_peer", side_effect=peers(0)),
+              patch.object(vm, "ci_ceiling", side_effect=[ceiling(80), ceiling(60)])):
+            room = vm.pr_fit_room(dict(self.config, ci_slot=1), 0, dict(self.caps, memory_available=140 * GIB))
+        with (patch.object(vm, "untouched_by_peer", side_effect=peers(0)),
+              patch.object(vm, "ci_ceiling", return_value=ceiling(60))):
+            settled = vm.pr_fit_room(dict(self.config, ci_slot=1), 0, dict(self.caps, memory_available=140 * GIB))
+        self.assertEqual(room["ceiling_now"], settled["ceiling_now"])
+
+    def test_a_zero_ceiling_is_measured_with_no_room(self):
+        with (patch.object(vm, "untouched_by_peer", side_effect=peers(0)),
+              patch.object(vm, "ci_ceiling", return_value=(0, 0))):
+            room = vm.pr_fit_room(dict(self.config, ci_slot=1), 0, dict(self.caps, memory_available=140 * GIB))
+        self.assertLess(room["ceiling_now"], 0)
+        self.assertFalse(room["ceiling_unreadable"])
+
+    def test_every_fit_in_a_controller_pass_shares_one_scan_budget(self):
+        for index in range(2, 22):
+            store.atomic(vm.slot_file(dict(ci_slot=index), "vm.json"),
+                         dict(unit=f"g{index}.service", memory_gib=16, ci_kinds=["pr"]))
+        clock = [0.0]
+        timeouts = []
+
+        def slow(argv, check=False, timeout=30):
+            timeouts.append(timeout)
+            clock[0] += timeout
+            raise store.FleetError("systemctl timed out")
+
+        with (patch.object(vm, "run", side_effect=slow), patch.object(vm.time, "monotonic", side_effect=lambda: clock[0]),
+              patch.object(vm, "ci_ceiling", REAL_CI_CEILING)):
+            vm.peer_scan_pass()
+            # Ten empty PR slots, each deferring in the same pass.
+            for slot in range(22, 32):
+                vm.pr_fit_room(dict(self.config, ci_slot=slot), 0, dict(self.caps, memory_available=40 * GIB))
+        self.assertLessEqual(sum(timeouts), vm.PR_PEER_SCAN_PASS_SECONDS)
+        # The next pass has its own budget.
+        timeouts.clear()
+        with patch.object(vm, "run", side_effect=slow), patch.object(vm.time, "monotonic", side_effect=lambda: clock[0]):
+            vm.peer_scan_pass()
+            vm.pr_fit_room(dict(self.config, ci_slot=22), 0, dict(self.caps, memory_available=40 * GIB))
+        self.assertGreater(sum(timeouts), 0)
 
     def test_ci_ceiling_reads_only_hard_limits(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -356,17 +422,19 @@ class PRGuestFit(unittest.TestCase):
             real = Path
             with (patch.object(vm, "run", return_value=subprocess.CompletedProcess([], 0, "/a/ci\n", "")),
                   patch.object(vm, "Path", side_effect=lambda *a: root if a == ("/sys/fs/cgroup",) else real(*a))):
-                self.assertEqual(vm.ci_ceiling(), (100 * GIB, 50 * GIB))
+                self.assertEqual(REAL_CI_CEILING(), (100 * GIB, 50 * GIB))
                 (parent / "memory.max").write_text("max")
-                self.assertIsNone(vm.ci_ceiling())
-            with patch.object(vm, "run", return_value=subprocess.CompletedProcess([], 1, "", "")):
-                with self.assertRaises(OSError):
-                    vm.ci_ceiling()
+                self.assertIsNone(REAL_CI_CEILING())
+            for result in (subprocess.CompletedProcess([], 1, "", ""), subprocess.CompletedProcess([], 0, "\n", "")):
+                # A failed query, and a slice with no control group: unreadable, not unbounded.
+                with patch.object(vm, "run", return_value=result):
+                    with self.assertRaises(OSError):
+                        REAL_CI_CEILING()
             # A listed slice whose cgroup has gone is unreadable, not unbounded.
             with (patch.object(vm, "run", return_value=subprocess.CompletedProcess([], 0, "/a/gone\n", "")),
                   patch.object(vm, "Path", side_effect=lambda *a: root if a == ("/sys/fs/cgroup",) else real(*a))):
                 with self.assertRaises(OSError):
-                    vm.ci_ceiling()
+                    REAL_CI_CEILING()
 
     def test_other_guests_are_read_before_free_memory(self):
         # A peer that grows between the reads is then counted twice, not missed.
@@ -384,7 +452,7 @@ class PRGuestFit(unittest.TestCase):
               patch.object(capabilities, "resources", side_effect=resources),
               patch.object(vm, "ci_ceiling", side_effect=lambda: order.append("ceiling"))):
             vm.pr_guest_fit(dict(self.config, ci_slot=1))
-        self.assertEqual(order, ["peers", "free", "ceiling", "peers"])
+        self.assertEqual(order, ["peers", "free", "ceiling", "peers", "ceiling"])
 
     def test_a_peer_returning_ram_between_the_reads_does_not_enlarge_the_fit(self):
         # A 48 GiB peer has 20 GiB left to touch, then free-page reporting returns 10 GiB of it

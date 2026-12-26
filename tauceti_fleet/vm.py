@@ -562,6 +562,35 @@ def untouched_guest_bytes(slot, deadline=None):
 # twice). The controller pass waits on them under the start lock, and its worker
 # admission decision stands for at most host.ADMISSION_HOLD (180 s) after the last pass.
 PR_PEER_SCAN_SECONDS = 20
+# The most systemctl queries of every fit in one controller pass may take together
+# (peer_scan_pass starts a pass's budget), well under ADMISSION_HOLD however many slots
+# defer. A budget not restarted for PR_PEER_SCAN_WINDOW_SECONDS restarts by itself, for
+# starts made outside a controller pass. Queries past it are not made: the peer counts
+# its whole shape, and the ceiling counts as unreadable.
+PR_PEER_SCAN_PASS_SECONDS = 30
+PR_PEER_SCAN_WINDOW_SECONDS = 180
+_scan_budget = dict(anchor=None, spent=0.0)
+
+
+def peer_scan_pass():
+    """Start a controller pass's budget for the fit's systemctl queries."""
+    _scan_budget.update(anchor=time.monotonic(), spent=0.0)
+
+
+def scan_query(argv, timeout):
+    """Run a fit's systemctl query within the pass's budget; None if over it or timed out."""
+    now = time.monotonic()
+    if _scan_budget["anchor"] is None or now - _scan_budget["anchor"] > PR_PEER_SCAN_WINDOW_SECONDS:
+        peer_scan_pass()
+    timeout = min(timeout, PR_PEER_SCAN_PASS_SECONDS - _scan_budget["spent"])
+    if timeout <= 0:
+        return None
+    try:
+        return run(argv, check=False, timeout=timeout)
+    except FleetError:
+        return None  # Timed out: unknown, like a failed query.
+    finally:
+        _scan_budget["spent"] += max(0.0, time.monotonic() - now)
 
 
 def untouched_by_peer(slot, deadline=None):
@@ -588,11 +617,8 @@ def untouched_by_peer(slot, deadline=None):
         remaining = 5 if deadline is None else min(5, deadline - time.monotonic())
         result = None
         if remaining > 0:
-            try:
-                result = run(["systemctl", "--user", "show", value["unit"], "-p", "ControlGroup", "--value"],
-                             check=False, timeout=remaining)
-            except FleetError:
-                result = None  # Timed out: unknown, like a failed query.
+            result = scan_query(["systemctl", "--user", "show", value["unit"], "-p", "ControlGroup", "--value"],
+                                remaining)
         relative = (result.stdout or "").strip() if result else ""
         if result and result.returncode == 0 and not relative:
             continue  # Not running: it holds nothing and will touch nothing.
@@ -619,24 +645,21 @@ def guest_held_bytes(group):
 def ci_ceiling():
     """(total, headroom) under the CI slice's own and ancestor hard memory limits.
 
-    None when no ancestor has a hard limit (or there is no CI slice). Raises OSError or
-    ValueError when a limit cannot be read. Unlike start_memory_available this leaves
+    None when no ancestor has a hard limit. Raises OSError or ValueError when a limit
+    cannot be read, including when the slice has no control group (inactive or being
+    recreated: its limits apply again when it returns). Unlike start_memory_available this leaves
     host MemAvailable out: that is the workers' figure, and folding it in here would let
     host pressure alone hold back a guest the ceilings can take. Headroom counts clean
     file cache as reclaimable, as CI's compiler gate does.
     """
-    try:
-        result = run(["systemctl", "--user", "show", "tauceti-fleet-ci.slice", "-p", "ControlGroup", "--value"],
-                     check=False, timeout=5)
-    except FleetError as exc:
-        raise OSError(str(exc)) from None
-    if result.returncode:
+    result = scan_query(["systemctl", "--user", "show", "tauceti-fleet-ci.slice", "-p", "ControlGroup", "--value"], 5)
+    if result is None or result.returncode:
         raise OSError("systemctl could not show the CI slice")
     relative = (result.stdout or "").strip()
     root = Path("/sys/fs/cgroup")
     group = root / relative.lstrip("/")
     if not relative:
-        return None
+        raise OSError("the CI slice has no control group")
     if not group.is_dir():
         # The slice exists but its cgroup is gone (being recreated): its limits still
         # apply when it returns, so this is an unreadable ceiling, not an absent one.
@@ -663,8 +686,8 @@ def pr_fit_room(config, reserved, caps=None):
     ceilings on the same assumption, and `ceiling_now`: what fits under them now, leaving
     the other guests' growth out (the overcommit CI's guests already share).
     `ceiling_cap`: what fits under them with nothing else running, the most a minimum can
-    be. All three None without a measurable ceiling; `ceiling_unreadable` True when one
-    could not be read. `reserved` is RAM promised to booting control guests. Each other
+    be. All four None without a hard ceiling or when one could not be read;
+    `ceiling_unreadable` True in the second case, either before or after the peer scan. `reserved` is RAM promised to booting control guests. Each other
     guest is read before and after the free memory and its larger growth taken, so a guest
     growing or returning RAM between the reads never makes the room look bigger.
     """
@@ -675,11 +698,22 @@ def pr_fit_room(config, reserved, caps=None):
     deadline = time.monotonic() + PR_PEER_SCAN_SECONDS
     before = untouched_by_peer(slot, deadline)
     caps = caps or resources()
-    try:
-        measured, unreadable = ci_ceiling(), False
-    except (OSError, ValueError, KeyError):
-        measured, unreadable = None, True
+
+    def ceiling():
+        try:
+            return ci_ceiling(), False
+        except (OSError, ValueError, KeyError):
+            return None, True
+
+    measured, unreadable = ceiling()
     after = untouched_by_peer(slot, deadline)
+    # Again after the scan, which can take seconds while peers keep touching RAM: the smaller.
+    again, unreadable_again = ceiling()
+    unreadable = unreadable or unreadable_again
+    if unreadable or measured is None or again is None:
+        measured = None if unreadable else measured or again
+    else:
+        measured = (min(measured[0], again[0]), min(measured[1], again[1]))
     untouched = sum(max(before.get(index, 0), after.get(index, 0)) for index in {*before, *after})
     room = dict(caps=caps, workers=None, ceiling=None, ceiling_now=None, ceiling_cap=None,
                 ceiling_unreadable=unreadable)
@@ -689,7 +723,8 @@ def pr_fit_room(config, reserved, caps=None):
     if measured is not None:
         # CI's compiler gate under the ceilings: two worst-case files of the ceilings' own total.
         total, headroom = measured
-        margin = int(total * (1 - lean_pressure.memory_limit(total) / 100))
+        # A ceiling of 0 is a measured ceiling with no room.
+        margin = int(total * (1 - lean_pressure.memory_limit(total) / 100)) if total > 0 else 0
         now = headroom - reserved - margin
         room["ceiling_cap"] = int((total - margin) // GIB) - PR_QEMU_OVERHEAD_GIB
         room["ceiling_now"] = int(now // GIB) - PR_QEMU_OVERHEAD_GIB
@@ -736,13 +771,17 @@ def pr_guest_fit(config, reserved=0, *, caps=None):
     room = pr_fit_room(config, reserved, caps)
     # Either measurement alone still bounds the guest: a failed host probe leaves the ceiling.
     terms = [value for value in (room["workers"], room["ceiling"]) if value is not None]
+    full = guest_shape(config, room["caps"])
+    minimum, capped = pr_fit_minimum(config, full, room)
+    if room["ceiling_unreadable"]:
+        # Unknown room under the ceilings neither blocks CI nor counts as unlimited: at most
+        # the minimum, still under start_memory_ok's 20 GiB check (main boots the full shape).
+        terms.append(minimum)
     if not terms:
         pr_fit_wait_clear(config)
         return config  # Unmeasurable memory does not change CI.
     defer = pr_fit_settings(config)[1]
-    full = guest_shape(config, room["caps"])
     fits = min(terms)
-    minimum, capped = pr_fit_minimum(config, full, room)
     fit = pr_fit_record(full, room, minimum, capped)
     memory = fits
     path = slot_file(config, "pr-fit-wait.json")
@@ -778,10 +817,10 @@ def pr_guest_fit(config, reserved=0, *, caps=None):
                       f"{minimum} GiB is the least a PR guest gets", flush=True)
             return None
         memory = minimum
-    if memory >= full["memory_gib"]:
-        # The wait is kept until a guest launches, so a failed launch does not restart it.
-        return dict(config, _ci_fit=fit)
-    return dict(config, _ci_shape=pr_fit_shape(full, memory), _ci_fit=fit)
+    # The approved shape is pinned even when it is the full one: QEMU's arguments would
+    # otherwise recompute it from a later host probe. The wait is kept until a guest
+    # launches, so a failed launch does not restart it.
+    return dict(config, _ci_shape=pr_fit_shape(full, min(memory, full["memory_gib"])), _ci_fit=fit)
 
 
 def pr_guest_refit(config):
@@ -790,8 +829,8 @@ def pr_guest_refit(config):
     JIT registration and disk creation run between pr_guest_fit and the launch, while
     running guests and worker rounds keep allocating. The registration is made by then,
     so beside the workers this never defers: a guest that now fits less than the minimum
-    starts at it. One CI's ceilings cannot hold now, or whose measured ceiling can no
-    longer be read, raises, where the first fit would defer.
+    starts at it, as does one whose ceilings cannot be read now. One CI's ceilings cannot
+    hold now raises, where the first fit would defer.
     """
     fit = config.get("_ci_fit")
     if not fit:
@@ -799,15 +838,16 @@ def pr_guest_refit(config):
     from .capacity import guest_shape
 
     room = pr_fit_room(config, control_boot_reservation())
-    if room["ceiling_unreadable"] and fit.get("ceiling_spare_gib") is not None:
-        raise FleetError("PR guest launch withheld: CI's memory ceiling could not be measured again")
-    # Either measurement alone still bounds the guest: a failed host probe does not skip the ceiling.
+    full = dict(vcpus=fit["full_vcpus"], memory_gib=fit["full_memory_gib"])
+    minimum, capped = pr_fit_minimum(config, full, room)
+    # Either measurement alone still bounds the guest: a failed host probe does not skip the
+    # ceiling, and an unreadable ceiling caps the guest at the minimum, as in pr_guest_fit.
     terms = [value for value in (room["workers"], room["ceiling"]) if value is not None]
+    if room["ceiling_unreadable"]:
+        terms.append(minimum)
     if not terms:
         return config
     fits = min(terms)
-    full = dict(vcpus=fit["full_vcpus"], memory_gib=fit["full_memory_gib"])
-    minimum, capped = pr_fit_minimum(config, full, room)
     current = guest_shape(config, room["caps"])["memory_gib"] if config.get("_ci_shape") else full["memory_gib"]
     memory = min(current, max(minimum, fits))
     if room["ceiling_now"] is not None and room["ceiling_now"] < memory:
