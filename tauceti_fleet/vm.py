@@ -323,8 +323,11 @@ def control_boot_reservation(*, fit=False, budgeted=False):
             if relative not in (None, TIMED_OUT, ""):
                 group = Path("/sys/fs/cgroup") / relative.lstrip("/")
                 if fit or budgeted:
+                    held = guest_held_bytes(group, None)
+                    if held is None and budgeted:
+                        return None  # Unreadable: the caller keeps the start check's figure.
                     # Unknown usage (0) retains the full conservative reservation.
-                    charged = max(0, guest_held_bytes(group) - PR_QEMU_OVERHEAD_GIB * 1024**3)
+                    charged = max(0, (held or 0) - PR_QEMU_OVERHEAD_GIB * 1024**3)
                 else:
                     try:
                         charged = max(0, int((group / "memory.current").read_text()))
@@ -368,8 +371,16 @@ def start(config):
                     atomic(path, dict(boot_id=boot, next_start_monotonic=now + remaining))
                     return {}
             from . import native_runner
-            available = start_memory_available()
-            boot_reservation = control_boot_reservation()
+            # Only slots the fit could defer are paced after a deferral; the others measure
+            # as on main.
+            _shared_check["active"] = pr_fit_scope(config)
+            try:
+                available = start_memory_available()
+                boot_reservation = control_boot_reservation()
+            except StartPaced:
+                return {}  # Paced: the slot retries next pass, as after a launch.
+            finally:
+                _shared_check["active"] = False
             small_control = config.get("ci_kinds") in SMALL_CONTROL_KINDS
             measured_available = available
             if available is not None:
@@ -382,12 +393,22 @@ def start(config):
                           _ci_start_measured_available=measured_available, _ci_start_boot_reservation=boot_reservation)
             if native and config.get("ci_kinds") != ["infra"]:
                 config["ci_kinds"] = ["pr"]
-            if not start_memory_ok(config):
+            _shared_check["active"] = pr_fit_scope(config)
+            try:
+                memory_ok = start_memory_ok(config)
+            except StartPaced:
+                return {}
+            finally:
+                _shared_check["active"] = False
+            if not memory_ok:
                 # Defer without consuming the startup interval; the slot retries in 5s.
                 return {}
             fitted = config if native else pr_guest_fit(config)
             if fitted is None:
-                # Also deferred without consuming the startup interval.
+                # Also deferred without consuming the startup interval, but later slots in
+                # this pass make no new systemd queries for the shared check (StartPaced).
+                if _scan_budget.get("controller"):
+                    _scan_budget["deferred"] = True
                 return {}
             config = fitted
 
@@ -600,6 +621,23 @@ _known_groups = {}
 TIMED_OUT = "timed out"
 # A lookup not made because the budget is spent (budgeted callers only).
 UNQUERIED = "unqueried"
+# Fit queries stop this far into a controller pass, so they cannot push its worker
+# admission decision past the hold however slow the rest of the pass is.
+PR_PEER_SCAN_PASS_DEADLINE_SECONDS = 120
+
+
+class StartPaced(Exception):
+    """The shared start check would query systemd after a PR fit deferred in this pass.
+
+    On main the first eligible slot launches and the start pacing then holds every later
+    slot in the pass before it measures anything. A fit deferral does not arm that pacing,
+    so without this each later slot would repeat the shared check's queries. start()
+    turns it into a paced return: the slot retries next pass, as after a launch.
+    """
+
+
+# Whether the shared start check is measuring (start sets it), so unit_group may pace it.
+_shared_check = dict(active=False)
 
 
 def peer_scan_pass(*, controller=True):
@@ -610,16 +648,31 @@ def peer_scan_pass(*, controller=True):
     budget older than PR_PEER_SCAN_WINDOW_SECONDS restarts by itself. Starting a budget
     forgets every cached unit lookup.
     """
-    _scan_budget.update(anchor=time.monotonic(), spent=0.0, controller=controller)
+    _scan_budget.update(anchor=time.monotonic(), spent=0.0, controller=controller, deferred=False)
     _unit_groups.clear()
+    # Forget retired guests' paths: keep the slices' and the units slots still record.
+    live = {CI_SLICE, REPAIR_SLICE}
+    for index in slots_in_use():
+        try:
+            unit = read(slot_file({"ci_slot": index}, "vm.json"), {}).get("unit")
+        except (FleetError, OSError, ValueError):
+            unit = None
+        if unit:
+            live.add(unit)
+    for unit in [unit for unit in _known_groups if unit not in live]:
+        del _known_groups[unit]
 
 
 def scan_budget_left():
     """Seconds of systemctl queries left in the current budget, starting one if due."""
+    now = time.monotonic()
     if (not _scan_budget.get("controller") and (_scan_budget["anchor"] is None
-                                                or time.monotonic() - _scan_budget["anchor"] > PR_PEER_SCAN_WINDOW_SECONDS)):
+                                                or now - _scan_budget["anchor"] > PR_PEER_SCAN_WINDOW_SECONDS)):
         peer_scan_pass(controller=False)
-    return PR_PEER_SCAN_PASS_SECONDS - _scan_budget["spent"]
+    left = PR_PEER_SCAN_PASS_SECONDS - _scan_budget["spent"]
+    if _scan_budget.get("controller"):
+        left = min(left, PR_PEER_SCAN_PASS_DEADLINE_SECONDS - (now - _scan_budget["anchor"]))
+    return left
 
 
 def unit_group(unit, *, timeout=30, budgeted=False):
@@ -646,6 +699,8 @@ def unit_group(unit, *, timeout=30, budgeted=False):
                 return known
             return ""  # Still absent.
         # Never seen with a control group, so its absence cannot be checked: ask again.
+    if _shared_check["active"] and _scan_budget.get("deferred"):
+        raise StartPaced(unit)
     if budgeted:
         if left <= 0:
             return UNQUERIED
@@ -657,6 +712,8 @@ def unit_group(unit, *, timeout=30, budgeted=False):
         outcome = (result.stdout or "").strip() if result.returncode == 0 else None
     except FleetError:
         outcome = TIMED_OUT
+    except OSError:
+        outcome = None  # systemctl could not be started (EAGAIN): a failed lookup.
     finally:
         _scan_budget["spent"] += max(0.0, time.monotonic() - now)
     if outcome not in (None, TIMED_OUT):
@@ -704,8 +761,8 @@ def untouched_by_peer(slot, deadline=None):
     return untouched
 
 
-def guest_held_bytes(group):
-    """A guest cgroup's anonymous memory, where QEMU keeps guest RAM, or 0 if unreadable.
+def guest_held_bytes(group, unreadable=0):
+    """A guest cgroup's anonymous memory, where QEMU keeps guest RAM, or `unreadable`.
 
     Host file cache, clean or dirty (qcow2 writes awaiting writeback), is not guest RAM.
     """
@@ -713,7 +770,7 @@ def guest_held_bytes(group):
         stats = {k: int(v) for k, v in (line.split() for line in (group / "memory.stat").read_text().splitlines())}
         return max(0, stats["anon"])
     except (OSError, ValueError, KeyError):
-        return 0
+        return unreadable
 
 
 def ci_ceiling():

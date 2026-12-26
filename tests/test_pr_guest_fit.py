@@ -480,6 +480,102 @@ class PRGuestFit(unittest.TestCase):
                 vm.control_boot_reservation(fit=True)
         self.assertEqual(sorted(calls), ["booting.service", "tauceti-fleet-ci.slice"])
 
+    def test_a_pass_of_deferring_slots_publishes_worker_admission_in_time(self):
+        # 18 PR slots defer in one controller pass beside a booting control guest whose
+        # systemctl lookup fails after 12 s, through vm.start. On main the first slot launches
+        # and the start pacing holds the other 17 before they measure anything (12 s). A fit
+        # deferral leaves the pacing open, so each slot would repeat the shared start check's
+        # failing lookup (18 x 12 s, past host.ADMISSION_HOLD). Deferrals pace the shared check
+        # instead, and the fits' own queries stay within the pass's budget.
+        from tauceti_fleet import host
+
+        self.booting_control_guest()
+        clock = [self.clock]
+        calls = []
+
+        def run(argv, check=False, timeout=30):
+            unit = argv[3]
+            calls.append(unit)
+            if unit == "booting.service":
+                if timeout < 12:
+                    clock[0] += timeout
+                    raise store.FleetError(f"systemctl timed out after {timeout}s")
+                clock[0] += 12
+                return subprocess.CompletedProcess(argv, 1, "", "Failed to connect to bus")
+            return subprocess.CompletedProcess(argv, 0, "/ci\n", "")
+
+        slots = [index for index in range(19) if index != 5]
+        caps = dict(self.caps, memory_available=40 * GIB)
+        with (
+            patch.object(vm, "run", side_effect=run),
+            patch.object(vm, "control_boot_reservation", REAL_CONTROL_BOOT_RESERVATION),
+            patch.object(vm.lean_pressure, "memory", return_value=(96 * GIB, 60 * GIB)),
+            patch.object(capabilities, "resources", return_value=caps),
+            patch.object(vm, "ci_ceiling", return_value=ceiling(20)),  # The minimum does not fit.
+            patch.object(vm.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(vm.time, "time", side_effect=lambda: clock[0]),
+            patch.object(vm, "_start", side_effect=AssertionError("every slot defers")),
+            patch.object(vm, "untouched_by_peer", side_effect=peers(0)),
+            patch.object(vm, "event"),
+        ):
+            vm.peer_scan_pass()
+            for index in slots:
+                self.assertEqual(vm.start(dict(self.config, ci_slot=index)), {})
+        elapsed = clock[0] - self.clock
+        self.assertLessEqual(elapsed, 12 + vm.PR_PEER_SCAN_PASS_SECONDS)
+        self.assertLess(elapsed, host.ADMISSION_HOLD)
+        # The first slot measured; the others were paced before querying the failing unit again.
+        self.assertGreater(len([unit for unit in calls if unit == "booting.service"]), 0)
+        self.assertLess(len([unit for unit in calls if unit == "booting.service"]), len(slots))
+
+    def test_slots_out_of_the_fits_scope_are_not_paced_by_a_deferral(self):
+        self.booting_control_guest()
+        vm.peer_scan_pass()
+        vm._scan_budget["deferred"] = True
+        calls, run = self.lookups("/no/such/group\n")
+        staging = dict(self.config, ci_kinds=["staging"])
+        with patch.object(vm, "run", side_effect=run), \
+                patch.object(vm, "control_boot_reservation", REAL_CONTROL_BOOT_RESERVATION):
+            vm._shared_check["active"] = vm.pr_fit_scope(staging)
+            try:
+                self.assertEqual(vm.control_boot_reservation(), 8 * GIB)
+            finally:
+                vm._shared_check["active"] = False
+        self.assertIn("booting.service", calls)
+
+    def test_a_systemctl_that_cannot_start_is_a_failed_lookup(self):
+        vm.peer_scan_pass()
+        with patch.object(vm, "run", side_effect=BlockingIOError(11, "Resource temporarily unavailable")):
+            self.assertIsNone(vm.unit_group(vm.CI_SLICE, timeout=5, budgeted=True))
+            # The fit's ceiling read treats it as an unreadable ceiling, not a slot error.
+            with self.assertRaises(OSError):
+                REAL_CI_CEILING()
+        self.assertIsNotNone(self.start(58))
+
+    def test_an_unreadable_booting_guest_keeps_the_start_checks_reservation(self):
+        self.booting_control_guest()
+        vm.peer_scan_pass()
+        calls, run = self.lookups("/no/such/group\n")
+        with patch.object(vm, "run", side_effect=run), \
+                patch.object(vm, "control_boot_reservation", REAL_CONTROL_BOOT_RESERVATION):
+            self.assertIsNone(vm.control_boot_reservation(budgeted=True))
+            self.assertEqual(vm.pr_fit_reservation(dict(_ci_start_boot_reservation=3 * GIB)), 3 * GIB)
+
+    def test_fit_queries_stop_late_in_a_controller_pass(self):
+        with patch.object(vm.time, "monotonic", return_value=self.clock):
+            vm.peer_scan_pass()
+        with patch.object(vm.time, "monotonic", return_value=self.clock + vm.PR_PEER_SCAN_PASS_DEADLINE_SECONDS), \
+                patch.object(vm, "run", side_effect=AssertionError("no query past the deadline")):
+            self.assertLessEqual(vm.scan_budget_left(), 0)
+            self.assertEqual(vm.unit_group("peer.service", budgeted=True), vm.UNQUERIED)
+
+    def test_retired_guests_are_forgotten_each_pass(self):
+        vm._known_groups.update({"retired.service": "/r", vm.CI_SLICE: "/ci"})
+        self.booting_control_guest()
+        vm._known_groups["booting.service"] = "/b"
+        vm.peer_scan_pass()
+        self.assertEqual(set(vm._known_groups), {vm.CI_SLICE, "booting.service"})
+
     def lookups(self, stdout):
         calls = []
 

@@ -700,7 +700,10 @@ kept in the slot's state, so a failed launch or a controller restart does not st
 again; one not retried for 15 minutes does. The size is fixed at boot, so an idle
 guest keeps it until its job ends. Protected and reserved staging slots keep their
 shape. Both are `host.json` keys; the `ci_pr_guest_fitted` event records each smaller
-guest.
+guest. The fit's systemd queries share a 30-second budget per controller pass and stop
+two minutes into it, and once one slot defers, later slots the fit covers retry next
+pass rather than repeat the shared start check's uncached queries, as after a launch, so
+deferrals never delay the pass's worker admission decision beyond main's.
 Staging guests receive CPUWeight=10000 versus
 1000 for infra guests and 100 for PR guests; this is scheduling precedence, not a physical CPU reservation.
 
