@@ -583,8 +583,6 @@ class PRGuestFit(unittest.TestCase):
 
     def test_a_fleet_error_measuring_at_launch_time_keeps_the_approved_shape(self):
         config = self.fitted(68)
-        with patch.object(vm, "control_boot_reservation", side_effect=store.FleetError("Invalid state file vm.json")):
-            self.assertEqual(vm.pr_guest_refit(config), config)
         with patch.object(vm, "pr_fit_room", side_effect=store.FleetError("Invalid state file vm.json")):
             self.assertEqual(vm.pr_guest_refit(config), config)
 
@@ -605,6 +603,56 @@ class PRGuestFit(unittest.TestCase):
                 vm.peer_scan_pass(controller=False)
                 self.assertEqual(vm.control_boot_reservation(), 3 * GIB)
                 self.assertEqual(vm.control_boot_reservation(fit=True), 8 * GIB)
+
+    def test_the_fit_s_control_reservation_never_raises_and_falls_back_to_the_start_check(self):
+        config = dict(self.config, _ci_start_boot_reservation=3 * GIB)
+        for failure in (store.FleetError("Invalid state file vm.json"), store.FleetError("systemctl timed out")):
+            with patch.object(vm, "control_boot_reservation", side_effect=failure):
+                self.assertEqual(vm.pr_fit_reservation(config), 3 * GIB)
+        # Once the budget is spent the booting guest is not queried at all.
+        self.booting_control_guest()
+        vm.peer_scan_pass()
+        vm._scan_budget["spent"] = vm.PR_PEER_SCAN_PASS_SECONDS
+        with (patch.object(vm, "control_boot_reservation", REAL_CONTROL_BOOT_RESERVATION),
+              patch.object(vm, "run", side_effect=AssertionError("no query once the budget is spent"))):
+            self.assertEqual(vm.pr_fit_reservation(config), 3 * GIB)
+        # A query that times out inside the fit keeps the full reservation, without raising.
+        vm.peer_scan_pass()
+        with (patch.object(vm, "control_boot_reservation", REAL_CONTROL_BOOT_RESERVATION),
+              patch.object(vm, "run", side_effect=store.FleetError("systemctl timed out after 5s"))):
+            self.assertEqual(vm.pr_fit_reservation(config), 8 * GIB)
+
+    def test_a_slow_failing_control_lookup_costs_the_fit_nothing_past_the_budget(self):
+        # 18 deferring slots, a booting control guest whose lookup fails after 4 s every time:
+        # the fits' reads of it stay within the pass's budget.
+        self.booting_control_guest()
+        clock = [0.0]
+        spent = []
+
+        def run(argv, check=False, timeout=30):
+            clock[0] += min(4, timeout)
+            spent.append(min(4, timeout))
+            return subprocess.CompletedProcess(argv, 1, "", "")
+
+        with (patch.object(vm, "run", side_effect=run), patch.object(vm.time, "monotonic", side_effect=lambda: clock[0]),
+              patch.object(vm, "control_boot_reservation", REAL_CONTROL_BOOT_RESERVATION),
+              patch.object(vm, "untouched_by_peer", side_effect=peers(0))):
+            vm.peer_scan_pass()
+            for slot in range(2, 20):
+                vm.pr_guest_fit(dict(self.config, ci_slot=slot), caps=dict(self.caps, memory_available=40 * GIB))
+        self.assertLessEqual(sum(spent), vm.PR_PEER_SCAN_PASS_SECONDS)
+
+    def test_booting_control_guests_do_not_hold_the_minimum_back(self):
+        # 56 GiB free under a 96 GiB ceiling holds the 32 GiB minimum now; an 8 GiB control guest
+        # still booting is the overcommit already shared, so the elapsed wait starts the minimum.
+        with (patch.object(vm, "untouched_by_peer", side_effect=peers(0)),
+              patch.object(vm, "ci_ceiling", return_value=ceiling(56))):
+            room = vm.pr_fit_room(dict(self.config, ci_slot=1), 8 * GIB, dict(self.caps, memory_available=40 * GIB))
+            alone = vm.pr_fit_room(dict(self.config, ci_slot=1), 0, dict(self.caps, memory_available=40 * GIB))
+        self.assertEqual(room["ceiling_now"], alone["ceiling_now"])
+        self.assertGreaterEqual(room["ceiling_now"], vm.PR_MIN_MEMORY_GIB)
+        # The projected fit still counts the guest's growth.
+        self.assertEqual(room["ceiling"], alone["ceiling"] - 8)
 
     def test_every_fit_in_a_controller_pass_shares_one_scan_budget(self):
         for index in range(2, 22):

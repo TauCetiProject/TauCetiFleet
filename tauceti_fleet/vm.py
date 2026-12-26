@@ -809,10 +809,12 @@ def pr_fit_room(config, reserved, caps=None):
         total, headroom = measured
         # A ceiling of 0 is a measured ceiling with no room.
         margin = int(total * (1 - lean_pressure.memory_limit(total) / 100)) if total > 0 else 0
-        now = headroom - reserved - margin
+        now = headroom - margin
         room["ceiling_cap"] = int((total - margin) // GIB) - PR_QEMU_OVERHEAD_GIB
+        # Room now leaves booting control guests' growth out too, like the other guests':
+        # it is part of the overcommit, and start_memory_ok already holds their reservation.
         room["ceiling_now"] = int(now // GIB) - PR_QEMU_OVERHEAD_GIB
-        room["ceiling"] = int((now - untouched) // GIB) - PR_QEMU_OVERHEAD_GIB
+        room["ceiling"] = int((now - reserved - untouched) // GIB) - PR_QEMU_OVERHEAD_GIB
     return room
 
 
@@ -828,6 +830,20 @@ def pr_fit_minimum(config, full, room):
     if cap is not None and cap < minimum:
         return max(PR_MIN_MEMORY_FLOOR_GIB, cap), True
     return minimum, False
+
+
+def pr_fit_reservation(config):
+    """Booting control guests' reservation for the fit, within the pass's scan budget.
+
+    Never raises: once the budget is spent, or if the reading fails, it is the start
+    check's figure (start's `_ci_start_boot_reservation`, main's arithmetic), so a slow or
+    failing systemd neither stalls the pass nor backs the slot off from inside the fit.
+    """
+    try:
+        value = control_boot_reservation(budgeted=True)
+    except (FleetError, OSError, ValueError, KeyError):
+        value = None
+    return (config.get("_ci_start_boot_reservation") or 0) if value is None else value
 
 
 def pr_fit_shape(full, memory):
@@ -854,7 +870,7 @@ def pr_guest_fit(config, reserved=None, *, caps=None):
     from .capacity import guest_shape
 
     if reserved is None:
-        reserved = lambda: control_boot_reservation(fit=True)  # noqa: E731
+        reserved = lambda: pr_fit_reservation(config)  # noqa: E731
     room = pr_fit_room(config, reserved, caps)
     # Either measurement alone still bounds the guest: a failed host probe leaves the ceiling.
     terms = [value for value in (room["workers"], room["ceiling"]) if value is not None]
@@ -924,13 +940,8 @@ def pr_guest_refit(config):
         return config
     from .capacity import guest_shape
 
-    def reserved():
-        value = control_boot_reservation(budgeted=True)
-        # Once the budget is spent: the reservation measured before registration, as main uses.
-        return (config.get("_ci_start_boot_reservation") or 0) if value is None else value
-
     try:
-        room = pr_fit_room(config, reserved)
+        room = pr_fit_room(config, lambda: pr_fit_reservation(config))
     except (FleetError, OSError, ValueError, KeyError) as exc:
         # Never abort a registered launch on a failed measurement: it keeps the approved shape.
         print(f"PR guest launch-time check skipped: {exc}", flush=True)
