@@ -27,6 +27,7 @@ from . import (
     drive_io,
     focus,
     github,
+    hostos,
     goal,
     lean_pressure,
     native_runner,
@@ -38,7 +39,7 @@ from . import (
 from .capabilities import (GIB, clean_file_bytes, doctor, fleet_memory_psi, host_memory_psi, memory_pressure, resources, task_observation,
                            worker_memory)
 from .process import executable, run
-from .report import snapshot
+from .report import budget_environment, budget_path, snapshot
 from .store import (
     FleetError,
     atomic,
@@ -92,6 +93,7 @@ def controller_environment():
     return environment
 
 
+@hostos.linux
 def install_service(*, restart=True):
     args = " ".join(unit_argument(a) for a in [Path.home() / ".local/bin/tauceti-fleet", "host-daemon"])
     environment = controller_environment()
@@ -112,6 +114,7 @@ def install_service(*, restart=True):
         run(["systemctl", "--user", "restart", target.name])
 
 
+@hostos.linux
 def install_pressure_service():
     """Provision the publisher on both first install and live controller handover."""
     environment = dict(PATH=os.environ.get("PATH", "/usr/bin:/bin"))
@@ -129,6 +132,11 @@ def install_pressure_service():
     run(["systemctl", "--user", "daemon-reload"])
     run(["systemctl", "--user", "enable", "--now", "tauceti-fleet-pressure.service"])
     run(["systemctl", "--user", "try-restart", "tauceti-fleet-pressure.service"])
+
+
+def require_ci(remedy=""):
+    if "ci" not in hostos.roles():
+        raise FleetError("This host's operating system takes no CI runners" + remedy)
 
 
 # Host settings that only CI guests read. While CI is disabled and no guest or
@@ -155,7 +163,8 @@ def data_dir_in_use(config):
     if config.get("data_dir"):
         return Path(config["data_dir"]).expanduser()
     try:
-        unit = (units() / "tauceti-fleet.service").read_text()
+        # Not units(), which creates the directory: a Mac host has no systemd units to read.
+        unit = (Path.home() / ".config/systemd/user/tauceti-fleet.service").read_text()
     except OSError:
         unit = ""
     for line in unit.splitlines():
@@ -257,6 +266,8 @@ def configure(payload):
             raise FleetError("Unknown credential kind")
         if not isinstance(secret, str) or not secret.strip() or len(secret) > 65536:
             raise FleetError("Invalid credential value")
+    if dict(current, **updates)["ci_allowed"]:
+        require_ci("; repeat add with --no-ci")
     for key, secret in credentials.items():
         path = config_dir() / "secrets" / key
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -419,6 +430,7 @@ def ceiling_available(cg):
     return available
 
 
+@hostos.linux
 def refresh_repair_memory():
     """Give TauCetiWorker's repair slice what the VMs leave under the shared ceiling.
 
@@ -456,6 +468,7 @@ def refresh_repair_memory():
     return dict(high=int((cg / "memory.high").read_text()), pinned=pinned, available=available)
 
 
+@hostos.linux
 def install_ceiling(caps):
     """Write the shared hard ceiling; True when a unit file changed.
 
@@ -498,6 +511,7 @@ def set_tasks_max(name, value):
     return True
 
 
+@hostos.linux
 def write_slices(config, caps):
     reserve = max(4 * GIB, int(caps["memory_total"] * 0.1))
     shared = capacity.shared_memory_bytes(caps)
@@ -1031,6 +1045,7 @@ def worker_path():
     return path if local in path.split(os.pathsep) else local + os.pathsep + path
 
 
+@hostos.linux
 def start_workers():
     root = RUNNING_RELEASE
     argv = " ".join(unit_argument(a) for a in [*command(), "run-workers"])
@@ -1048,6 +1063,13 @@ def start_workers():
     )
     run(["systemctl", "--user", "daemon-reload"])
     run(["systemctl", "--user", "start", target.name])
+
+
+@hostos.linux
+def stop_workers():
+    # A manager-service stop no longer contains all workers. Slice stop
+    # includes scopes, manager survivors, and direct-launch fallback work.
+    run(["systemctl", "--user", "stop", "tauceti-fleet-workers.slice"], timeout=45)
 
 
 def manager_ping():
@@ -1098,7 +1120,7 @@ def run_workers():
     os.environ["GH_CONFIG_DIR"] = str(gh_config)
     # Keep the pre-existing per-user budget location even though fleet workers
     # have separate checkout/state/runtime directories.
-    os.environ.setdefault("TAUCETI_BUDGET_DIR", str(Path.home() / ".local/state/tauceti/budget"))
+    os.environ.setdefault("TAUCETI_BUDGET_DIR", str(budget_path()))
     binary = executable("tauceti")
     if not binary:
         raise FleetError("Pinned worker runtime is unavailable; run prepare")
@@ -1111,6 +1133,12 @@ def token_digest(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+@hostos.linux
+def manager_active():
+    return not run(["systemctl", "--user", "is-active", "--quiet", "tauceti-fleet-workers.service"], check=False, timeout=2).returncode
+
+
+@hostos.linux
 def manager_process():
     """The running manager's argv and environment (None when unreadable), or None when its service
     process cannot be identified."""
@@ -1514,6 +1542,7 @@ def drain():
     return dict(state="draining", detail="Active work finishes; no new worker rounds or CI guests are admitted")
 
 
+@hostos.linux
 def cpu_sample():
     numbers = [int(v) for v in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
     return sum(numbers), numbers[3] + numbers[4]
@@ -2172,6 +2201,7 @@ def worker_footprint(memory, statuses, *, now):
     return min(WORKER_FOOTPRINT_MAX, max(WORKER_FOOTPRINT, pinned // rounds))
 
 
+@hostos.linux
 class Scaler:
     """The worker allowance: the configured maximum, reduced in proportion to a memory shortfall.
 
@@ -2310,8 +2340,9 @@ class Scaler:
         self.psi_cut_at = now
         return max(0, base - max(1, -int(-round(base * share, 6) // 1)))
 
-    def step(self, *, now, enabled, ci_busy, available, reserve, idle, maximum, pause_reason=None, memory_pause=False,
-             footprint=WORKER_FOOTPRINT, psi=None, fleet_psi=None, held=None, hold_growth=0, ramp=None):
+    def step(self, *, now, enabled, ci_busy, available, reserve, idle, maximum, workers=(), pause_reason=None,
+             memory_pause=False, footprint=WORKER_FOOTPRINT, psi=None, fleet_psi=None, held=None, hold_growth=0,
+             ramp=None):
         """`psi` is the host's PSI reading (host_memory_psi), `fleet_psi` Fleet's own slice's
         (fleet_memory_psi); admission_psi picks the one that acts.
         `ramp` is (workers, seconds): growth of at most that many workers in any that many seconds
@@ -3280,6 +3311,7 @@ def daemon():
                     reserve=reserve,
                     idle=idle,
                     maximum=maximum,
+                    workers=ids,
                     pause_reason=pause_reason,
                     memory_pause=bool(hard),
                     footprint=worker_footprint(memory, statuses, now=time.time()),
@@ -3410,7 +3442,7 @@ def daemon():
 
 def status_report(config):
     pressure = read(state_dir() / "lean-host-pressure.json", {})
-    pressure = dict(pressure, healthy=0 <= time.time() - pressure.get("at", 0) <= 10)
+    pressure = dict(pressure, healthy=0 <= time.time() - pressure.get("at", 0) <= 10) if "ci" in hostos.roles() else None
     return dict(
         machine_id=config["machine_id"],
         profile=config["profile"],
@@ -3498,7 +3530,7 @@ def budget(payload):
             except (InvalidOperation, ValueError):
                 raise FleetError("Grants and rates must be finite and nonnegative; balances finite") from None
             args.append("--" + name.replace("_", "-") + "=" + str(amount))  # "=" keeps negatives one argument
-    return json.loads(run(args, timeout=30).stdout)
+    return json.loads(run(args, timeout=30, env=budget_environment()).stdout)
 
 
 def rpc(payload):
@@ -3508,6 +3540,8 @@ def rpc(payload):
     if expected is not None and expected != host_config()["machine_id"]:
         raise FleetError("Host identity differs from inventory; verify the SSH target before re-enrolling")
     action = payload.get("action")
+    if action in ("ci-autoscale", "native-runner", "enroll", "reserve-staging") or (action == "doctor" and payload.get("smoke")):
+        require_ci()
     if action == "ci-autoscale":
         from .ci_autoscale import host_action
 
@@ -3543,9 +3577,7 @@ def rpc(payload):
             w.get("alive") and w.get("state") not in IDLE_STATES for w in worker_statuses()
         ):
             raise FleetError("Active work is still draining; wait before updating")
-        # A manager-service stop no longer contains all workers. Slice stop
-        # includes scopes, manager survivors, and direct-launch fallback work.
-        run(["systemctl", "--user", "stop", "tauceti-fleet-workers.slice"], timeout=45)
+        stop_workers()
         return dict(quiescent=True)
     if action == "doctor":
         result = doctor()

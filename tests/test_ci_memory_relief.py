@@ -10,7 +10,9 @@ from unittest.mock import patch
 
 import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
-from tauceti_fleet import ci_priority, host, lean_host, lean_pressure, lean_statistics, store
+from tauceti_fleet import ci_priority, host, hostos, lean_host, lean_pressure, lean_statistics, store
+
+hostos.MACOS = False
 
 GIB = 1024**3
 TOTAL = 112 * GIB

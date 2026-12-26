@@ -9,6 +9,10 @@ from unittest.mock import patch
 
 import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
+from tauceti_fleet import hostos
+
+hostos.MACOS = False
+
 path = Path(__file__).parents[1] / "services/ci-broker/scripts/setup.py"
 spec = importlib.util.spec_from_file_location("monitoring_setup", path)
 setup = importlib.util.module_from_spec(spec)
