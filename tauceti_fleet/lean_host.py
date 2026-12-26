@@ -127,6 +127,7 @@ class Publisher:
         # Idle relief (Publisher.idle_relief): when it lapses, and its last start.
         self.idle_relief_until = -math.inf
         self.idle_start_at = -math.inf
+        self.idle_start_path = None
         # Per guest: monotonic time its statistics last showed a compiler start or finish,
         # or none running.
         self.remote_progress_at = {}
@@ -246,6 +247,8 @@ class Publisher:
         for path in list(self.remote_statistics):
             if Path(path) not in paths and (path not in owned if owned is not None else not status):
                 self.archive_statistics(path)
+        for path in set(self.remote_progress_at) - {str(p) for p in paths}:
+            self.remote_progress_at.pop(path)
         for path in set(self.clients) - paths:
             self.drop(path)
             if owned is not None and str(path) not in owned:
@@ -290,25 +293,32 @@ class Publisher:
                 credits = max(0, window_starts(available, headroom, floor) - len(self.recent))
                 if not staging and value["cpu_percent"] > lean_pressure.CPU_LIMIT_PERCENT:
                     credits = 0
+                # Starts which fit the two-file margin need no idle relief, and get no more than it allows.
+                held = window_starts(available, ci_priority.headroom(total), floor) - len(self.recent)
+                idle_grant = one_file and idle_relief and held <= 0
                 if one_file and idle_relief:
                     # Idle relief admits one compiler at a time, and only while none runs:
                     # it only has to restart progress.
-                    credits = min(credits, 1) if idle_start else 0
+                    credits = (min(credits, 1) if idle_start else 0) if idle_grant else min(credits, held)
+                # The guest given idle relief's last start keeps the one-file margin while that
+                # compiler re-checks it after its broker grant, whatever decides new grants.
+                recheck = path == self.idle_start_path and now - self.idle_start_at < IDLE_RELIEF_SECONDS
                 unacknowledged = request != self.granted.get(path) or now - self.granted_at.get(path, 0) >= 2
                 permit = request if credits and request and unacknowledged else 0
                 remaining = sum(bool(self.pending.get(p, (0, 0))[0]) for p in ordered[ordered.index(path) :]
                                 if (p in staging_paths) == staging)
                 starts = min(256, waiting, math.ceil(credits / max(1, remaining))) if permit else 0
-                frame = (json.dumps(dict(ci_priority.frame(value, staging=staging, one_file=one_file), permit=permit,
+                frame = (json.dumps(dict(ci_priority.frame(value, staging=staging, one_file=one_file or recheck),
+                                         permit=permit,
                                          starts=starts), allow_nan=False) + "\n").encode()
                 self.clients[path].sendall(frame)
                 if permit:
                     self.granted[path] = permit
                     self.granted_at[path] = now
                     self.recent.extend([now] * starts)
-                    if one_file and idle_relief:
-                        # Keep the one-file margin while the admitted compiler re-checks it.
+                    if idle_grant:
                         self.idle_start_at = now
+                        self.idle_start_path = path
                         idle_start = False
                         self.idle_relief_until = max(self.idle_relief_until, now + IDLE_RELIEF_SECONDS)
             except OSError:
@@ -408,12 +418,18 @@ class Publisher:
             self.clients[path] = client
             client.settimeout(0.001)
             client.connect(str(path))
-        try:
-            chunk = self.clients[path].recv(4096)
-        except TimeoutError:
-            return
-        if not chunk:
-            raise OSError("guest disconnected")
+        # Read what has arrived, so a frame split across reads is whole before decisions use it.
+        # A few reads bound the time a flooding guest takes.
+        for _ in range(4):
+            try:
+                chunk = self.clients[path].recv(4096)
+            except TimeoutError:
+                return
+            if not chunk:
+                raise OSError("guest disconnected")
+            self.parse(path, chunk)
+
+    def parse(self, path, chunk):
         buffer = self.buffers.get(path, b"") + chunk
         if len(buffer) > 8192:
             raise OSError("oversized admission request")
@@ -574,7 +590,6 @@ class Publisher:
     def archive_statistics(self, path):
         previous = self.remote_statistics.pop(path, None)
         self.remote_statistics_times.pop(path, None)
-        self.remote_progress_at.pop(path, None)
         if previous:
             key = f"{path}@{float(previous['since']):.6f}"
             if key in self.archived_keys:
@@ -596,11 +611,14 @@ class Publisher:
                 return
             prior = self.remote_statistics.get(path, {})
             self.observe_admissions("ci", prior, sample)
+            # Only this host's clock and a counter rising within one collector session renew the
+            # trust in a running claim: a new session (or a counter falling) does not.
+            if (path not in self.remote_progress_at or not sample["running_now"]
+                    or (prior.get("since") == sample["since"]
+                        and any(sample[k] > prior.get(k, sample[k]) for k in ("admitted", "completed")))):
+                self.remote_progress_at[path] = time.monotonic()
             if prior.get("since") != sample["since"]:
                 self.archive_statistics(path)
-            if (path not in self.remote_progress_at or not sample["running_now"]
-                    or any(prior.get(k) != sample[k] for k in ("admitted", "completed"))):
-                self.remote_progress_at[path] = time.monotonic()
             self.remote_statistics[path] = sample
             self.remote_statistics_times[path] = time.time()
         except Exception:

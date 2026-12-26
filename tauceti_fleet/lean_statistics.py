@@ -4,6 +4,7 @@ import bisect
 import errno
 import json
 import math
+import os
 import resource
 import selectors
 import socket
@@ -68,15 +69,16 @@ def process_start(pid, proc=Path("/proc")):
     if type(pid) is not int or pid <= 0:
         return None
     try:
-        stat = (proc / str(pid) / "stat").read_text()
+        # Bytes: the command name need not be UTF-8.
+        stat = (proc / str(pid) / "stat").read_bytes()
     except (FileNotFoundError, ProcessLookupError):
         return False
     except OSError:
         return None
     try:
         # Fields after the parenthesised command name start at field 3 (state); starttime is field 22.
-        fields = stat[stat.rindex(")") + 2:].split()
-        return False if fields[0] in ("Z", "X") else int(fields[19])
+        fields = stat[stat.rindex(b")") + 2:].split()
+        return False if fields[0] in (b"Z", b"X") else int(fields[19])
     except (ValueError, IndexError):
         return None
 
@@ -260,14 +262,14 @@ class Collector:
             had_wait=False,
             wait_since=None,
             seen=False,
-            pid=struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0],
         )
         state = self.clients[client]
-        # The peer connected moments ago, so a missing /proc entry means one this process cannot
-        # see (hidepid, another pid namespace): never reap such a connection. A visible zombie
-        # has already exited.
-        start = process_start(state["pid"])
-        if start is False and not Path(f"/proc/{state['pid']}").exists():
+        pid, uid, _ = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+        state["pid"] = pid
+        # A missing /proc entry of another user's process may only be hidden (hidepid): never
+        # reap such a connection. Our own user's (or, as root, any) has exited already.
+        start = process_start(pid)
+        if start is False and uid != os.getuid() and os.getuid() != 0:
             start = None
         state["start"] = start
         self.totals["observed"] += 1
@@ -345,23 +347,26 @@ class Collector:
                             break
                         raise
                 continue
-            client, state = key.fileobj, key.data
-            try:
-                chunk = client.recv(4096)
-                if not chunk:
-                    self.finish(client)
-                    continue
-                state["buffer"] += chunk
-                if len(state["buffer"]) > 8192:
-                    raise ValueError("oversized compiler observation")
-                while b"\n" in state["buffer"]:
-                    line, state["buffer"] = state["buffer"].split(b"\n", 1)
-                    self.event(state, line)
-            except BlockingIOError:
-                pass
-            except (OSError, ValueError, UnicodeError):
-                if client in self.clients:
-                    self.finish(client)
+            self.read(key.fileobj, key.data)
+
+    def read(self, client, state):
+        """Account the observations a client has sent; finish it at EOF or on bad input."""
+        try:
+            chunk = client.recv(4096)
+            if not chunk:
+                self.finish(client)
+                return
+            state["buffer"] += chunk
+            if len(state["buffer"]) > 8192:
+                raise ValueError("oversized compiler observation")
+            while b"\n" in state["buffer"]:
+                line, state["buffer"] = state["buffer"].split(b"\n", 1)
+                self.event(state, line)
+        except BlockingIOError:
+            pass
+        except (OSError, ValueError, UnicodeError):
+            if client in self.clients:
+                self.finish(client)
 
     def reap(self):
         """Finish connections whose compiler has exited.
@@ -377,7 +382,10 @@ class Collector:
                 continue
             current = process_start(state["pid"])
             if current is False or (current is not None and current != state["start"]):
-                self.finish(client)
+                # Account what it sent before it exited, such as its start.
+                self.read(client, state)
+                if client in self.clients:
+                    self.finish(client)
 
     def running(self):
         """Compilers running now."""

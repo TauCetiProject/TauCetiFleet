@@ -222,7 +222,7 @@ class PublisherRelief(unittest.TestCase):
         self.assertEqual(self.starve(dict(nightly=42))["nightly"]["permit"], 0)
         self.assertTrue(self.report()["held_for_workers"])
 
-    def two_sided_wait(self):
+    def two_sided_wait(self, requesting=("pr",)):
         """A starved PR guest and a guest without statistics, with workers waiting long.
 
         Returns ``ask`` and ``running``: ``ask()`` sends a fresh PR request and every guest's
@@ -236,25 +236,26 @@ class PublisherRelief(unittest.TestCase):
         running = dict(workers=0, pr=0, nightly=None)
         self.publisher.worker_compilers_running = lambda: running["workers"]
         # Statistics as a guest's collector reports them: each start counts as admitted.
-        admitted = dict(pr=0, nightly=0)
-        since = lean_statistics.empty()["since"]
+        admitted = self.admitted = dict(pr=0, nightly=0)
+        self.since = lean_statistics.empty()["since"]
 
         def ask():
             self.request += 1
             self.status(relief=True)
             for name, client in self.clients.items():
-                message = f"{self.request}:96\n".encode() if name == "pr" else b"0:0\n"
+                message = f"{self.request}:96\n".encode() if name in requesting else b"0:0\n"
                 if running[name] is not None:
                     admitted[name] = max(admitted[name], running[name])
-                    sample = dict(lean_statistics.empty(), since=since, observed=96 + admitted[name], waited=96,
-                                  admitted=admitted[name], waiting_now=96 if name == "pr" else 0,
+                    sample = dict(lean_statistics.empty(), since=self.since, observed=96 + admitted[name], waited=96,
+                                  admitted=admitted[name], waiting_now=96 if name in requesting else 0,
                                   running_now=running[name])
                     message += b"S" + json.dumps(sample).encode() + b"\n"
                 client.sendall(message)
             self.step()
-            return self.frames()["pr"]
+            self.last_frames = self.frames()
+            return self.last_frames["pr"]
 
-        self.starve(dict(pr=96))
+        self.starve({name: 96 for name in requesting})
         self.worker_wait = lean_pressure.MAX_WAIT_SECONDS / 2
         return ask, running
 
@@ -304,16 +305,52 @@ class PublisherRelief(unittest.TestCase):
         self.assertEqual(ask()["memory_margin"], "two_file")
 
     def test_idle_relief_retries_a_start_which_never_runs(self):
-        ask, running = self.two_sided_wait()
-        self.assertTrue(ask()["permit"])
+        # Both guests are starved: one start between them per window.
+        ask, running = self.two_sided_wait(requesting=("pr", "nightly"))
+        granted_at = self.clock
+        ask()
+        self.assertEqual(sorted(f["starts"] for f in self.last_frames.values()), [0, 1])
         # The admitted compiler never shows up running (its guest-side check refused it).
-        while True:
+        while self.clock < granted_at + lean_host.IDLE_RELIEF_SECONDS:
+            ask()
+            self.assertEqual([f["permit"] for f in self.last_frames.values()], [0, 0])
+            self.assertEqual({f["memory_margin"] for f in self.last_frames.values()}, {"one_file"})
+        ask()
+        self.assertEqual(sorted(f["starts"] for f in self.last_frames.values()), [0, 1])
+
+    def test_the_admitted_compiler_keeps_its_margin_for_its_recheck(self):
+        ask, running = self.two_sided_wait()
+        granted_at = self.clock
+        self.assertTrue(ask()["permit"])
+        # Workers gain room, so new grants follow the hold again, but the compiler just
+        # admitted re-checks the one-file margin after its broker grant.
+        self.workers = (TOTAL, 20 * GIB)
+        while self.clock < granted_at + lean_host.IDLE_RELIEF_SECONDS:
             pr = ask()
-            self.assertEqual(pr["memory_margin"], "one_file")
-            if pr["permit"]:
-                break
-            self.assertLess(self.clock, 1e6)
-        self.assertEqual(pr["starts"], 1)
+            self.assertEqual((pr["permit"], pr["memory_margin"]), (0, "one_file"))
+        self.assertEqual(ask()["memory_margin"], "two_file")
+
+    def test_idle_relief_does_not_pace_starts_the_hold_allows(self):
+        # CI's own (smaller) ceiling has room for a start at its two-file margin, while the
+        # workers' larger margin does not: the hold would admit these, so idle relief must not
+        # slow them to one per window.
+        ask, running = self.two_sided_wait()
+        self.available = 20 * GIB
+        self.assertGreater(self.available, ci_priority.headroom(TOTAL))
+        self.workers = (2 * TOTAL, 20 * GIB)
+        self.assertLess(self.workers[1], ci_priority.headroom(2 * TOTAL))
+        for _ in range(3):
+            self.assertTrue(ask()["permit"])
+
+    def test_idle_relief_reads_a_statistics_frame_split_across_reads(self):
+        ask, running = self.two_sided_wait()
+        sample = dict(lean_statistics.empty(), observed=1, admitted=1, running_now=1)
+        line = b"S" + json.dumps(sample).encode()
+        # Padding makes the first read (4096 bytes) end inside the frame.
+        line = line[:-1] + b" " * (4096 - len(line)) + b"}"
+        self.clients["nightly"].sendall(b"0:0\n" + line[:3000])
+        self.clients["nightly"].sendall(line[3000:] + b"\n")
+        self.assertEqual(ask()["permit"], 0)
 
     def test_idle_relief_reads_this_steps_statistics_first(self):
         # A guest's compiler starting is reported in the same step as the PR's request: the
@@ -347,8 +384,12 @@ class PublisherRelief(unittest.TestCase):
         # reports a running compiler indefinitely; it keeps the hold for a bounded time.
         ask, running = self.two_sided_wait()
         running["nightly"] = 1
+        since = self.since
         target = self.clock + lean_host.GUEST_RUNNING_TRUST_SECONDS
         while self.clock < target - 1:
+            if self.clock > target - lean_host.GUEST_RUNNING_TRUST_SECONDS / 2 and self.since == since:
+                # A new collector session with the same claim does not renew the trust.
+                self.since += 1
             pr = ask()
             self.assertEqual((pr["permit"], pr["memory_margin"]), (0, "two_file"))
             self.clock += 4

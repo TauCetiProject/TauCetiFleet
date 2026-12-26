@@ -215,6 +215,31 @@ p.exec_lean(Path(sys.argv[3]),[])
         self.assertNotIn(a, self.collector.clients)
         self.assertEqual(self.collector.totals["completed"], 1)
 
+    def test_process_start_reads_a_name_which_is_not_utf8(self):
+        proc = self.root / "proc"
+        (proc / "123").mkdir(parents=True)
+        fields = ["S"] + [str(n) for n in range(4, 22)] + ["4242", "0"]
+        (proc / "123" / "stat").write_bytes(b"123 (\xff) x) " + " ".join(fields).encode())
+        self.assertEqual(stats.process_start(123, proc), 4242)
+        (proc / "123" / "stat").write_bytes(b"123 (\xff) Z " + " ".join(fields[1:]).encode())
+        self.assertIs(stats.process_start(123, proc), False)
+
+    def test_reap_accounts_what_an_exited_compiler_sent_first(self):
+        a, b, s = self.connection()
+        # Its start is queued, unread, when the collector notices it has exited.
+        b.sendall(f"run:{self.clock}\n".encode())
+        with patch.object(stats, "process_start", return_value=False):
+            self.assertEqual(self.collector.running(), 0)
+        row = self.collector.snapshot()
+        self.assertEqual((row["admitted"], row["completed"], row["abandoned"]), (1, 1, 0))
+
+    def test_an_own_users_compiler_gone_before_accept_is_reaped(self):
+        with patch.object(stats, "process_start", return_value=False):
+            a, b, s = self.connection()
+            self.assertIs(s["start"], False)
+            self.assertEqual(self.collector.running(), 0)
+        self.assertNotIn(a, self.collector.clients)
+
     def test_observer_failure_does_not_change_compiler_exit_or_output(self):
         trace = lean_pressure.Trace.__new__(lean_pressure.Trace)
         a, b = socket.socketpair()
