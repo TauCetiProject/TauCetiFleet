@@ -559,7 +559,8 @@ def doctor(config=None, *, probe=True):
                 f"Shared PR VM guests are capped at {config['ci_pr_memory_gib']} GiB, vCPUs in proportion",
                 roles=("ci",))
         except FleetError as exc:
-            add("ci-pr-memory-cap", "blocked", str(exc),
+            # A cap no guest of this configuration can use does not block activation.
+            add("ci-pr-memory-cap", "blocked" if "pr" in kinds(config) else "warning", str(exc),
                 "Run enable with --ci-pr-memory-gib set to a whole number of GiB from 16 up to the PR guest's "
                 "shape, or --ci-pr-memory-gib 0 to remove the cap",
                 roles=("ci",))

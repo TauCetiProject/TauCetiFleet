@@ -574,6 +574,12 @@ def main(argv=None, *, _status_results=None, _standalone=False):
                 results[name] = remote.deploy(entry["target"], **options)
                 continue
             try:
+                if action == "enable" and args.ci_pr_memory_gib is not None:
+                    # A host revision without the cap would drop it and report success.
+                    support = remote.call(entry["target"], dict(action="status"), timeout=90,
+                                          expected_machine_id=entry["machine_id"])
+                    if "ci_pr_memory_gib" not in support:
+                        raise FleetError("this host's revision does not support --ci-pr-memory-gib; update it first")
                 if action == "ci-tree" and args.slots is not None:
                     # A host revision without the split ignores `slots` and would then offer the
                     # tree to every slot. Set the split alone first and require the host to echo

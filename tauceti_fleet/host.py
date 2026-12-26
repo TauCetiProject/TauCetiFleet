@@ -1260,9 +1260,19 @@ def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None,
         proposed = capacity.settings(config, ci=ci, maximum=maximum, vcpus=vcpus, memory_gib=memory_gib, disk_gib=disk_gib,
                                      memory_budget_gib=memory_budget_gib, pr_memory_gib=pr_memory_gib)
         # Like a new disk size, a PR guest cap needs no drain: each guest is sized when it
-        # boots, so it reaches every PR slot as its current one-job guest retires.
-        if proposed.get("ci_pr_memory_gib") is not None:
+        # boots, so it reaches every PR slot as its current one-job guest retires. A cap
+        # given here is always checked; a saved one only where PR guests can use it.
+        if proposed.get("ci_pr_memory_gib") is not None and (
+                pr_memory_gib is not None or "pr" in capacity.kinds(proposed)):
             capacity.check_pr_memory_cap(proposed, resources())
+        if (pr_memory_gib is not None and not workers and config["ci_enabled"] and not config.get("draining")
+                and {k: v for k, v in proposed.items() if k != "ci_pr_memory_gib"}
+                == {k: v for k, v in config.items() if k != "ci_pr_memory_gib"}):
+            # Only the cap changes on an enabled host: persist it alone, reinstalling and
+            # restarting nothing (the pressure publisher keeps its wait history).
+            value = update_host(ci_pr_memory_gib=proposed["ci_pr_memory_gib"])
+            event("ci_pr_memory_cap_setting", value=value["ci_pr_memory_gib"])
+            return enable_result(value)
         changed = any(proposed.get(k) != config.get(k) for k in ("ci_kinds", "ci_max_jobs", "ci_vcpus", "ci_memory_gib", "ci_disk_gib"))
         # The controller reads the slot count every iteration and admits added
         # slots independently. Existing guests need neither retirement nor a
@@ -1331,8 +1341,11 @@ def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None,
         # Persist the policy before launch, so crash recovery never loses the
         # admission ceiling or tries to replace these guests with the old shape.
         update_host(validate=capacity.staging_slots,
-                    **{k: config[k] for k in ("ci_kinds", "ci_max_jobs", "ci_vcpus", "ci_memory_gib", "ci_disk_gib", "ci_memory_budget_gib",
-                                              "ci_pr_memory_gib") if k in config})
+                    **{k: config[k] for k in ("ci_kinds", "ci_max_jobs", "ci_vcpus", "ci_memory_gib", "ci_disk_gib", "ci_memory_budget_gib")
+                       if k in config},
+                    # Written only when given, so an overlapping enable cannot restore a cap
+                    # another call has just changed.
+                    **({"ci_pr_memory_gib": config["ci_pr_memory_gib"]} if pr_memory_gib is not None else {}))
         if not config["ci_enabled"] and not vm.outstanding():
             # Verify registration once. The controller admits remaining slots
             # independently, so a later startup error cannot leave a half-enabled role.
@@ -1349,9 +1362,15 @@ def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None,
             install_local()
         except (FleetError, OSError, ValueError):
             print("tauceti-fleet: monitoring setup unavailable; host work remains enabled", file=sys.stderr)
+    return enable_result(value)
+
+
+def enable_result(value):
+    """enable's response, with the persisted PR guest cap (None for none)."""
     return dict(ci_enabled=value["ci_enabled"], workers_enabled=value["workers_enabled"],
                 ci_kinds=capacity.kinds(value), ci_max_jobs=capacity.jobs(value),
-                ci_memory_budget_gib=capacity.memory_budget_gib(value))
+                ci_memory_budget_gib=capacity.memory_budget_gib(value),
+                ci_pr_memory_gib=value.get("ci_pr_memory_gib"))
 
 
 def set_nightly_yield(setting):
@@ -3354,6 +3373,8 @@ def status_report(config):
         ci_staging_memory_gib=config.get("ci_staging_memory_gib"),
         ci_staging_reservation_error=capacity.reservation(config)[1],
         ci_pr_yields_to_nightly=capacity.nightly_yield(config),
+        # Present (None when unset) on every host that supports --ci-pr-memory-gib.
+        ci_pr_memory_gib=config.get("ci_pr_memory_gib"),
         ci_enrolled=bool(config.get("ci_broker_url")),
         workers_enabled=config["workers_enabled"],
         max_workers=config["max_workers"],
