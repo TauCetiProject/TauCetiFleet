@@ -1261,16 +1261,24 @@ def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None,
                                      memory_budget_gib=memory_budget_gib, pr_memory_gib=pr_memory_gib)
         # Like a new disk size, a PR guest cap needs no drain: each guest is sized when it
         # boots, so it reaches every PR slot as its current one-job guest retires. A cap
-        # given here is always checked; a saved one only where PR guests can use it.
-        if proposed.get("ci_pr_memory_gib") is not None and (
-                pr_memory_gib is not None or "pr" in capacity.kinds(proposed)):
-            capacity.check_pr_memory_cap(proposed, resources())
+        # given here is checked, now and again under the host lock against what is then
+        # saved; a saved one never blocks (an invalid one is ignored, and doctor warns).
+        check_cap = (lambda value: None)
+        if pr_memory_gib is not None and proposed.get("ci_pr_memory_gib") is not None:
+            caps = resources()
+            capacity.check_pr_memory_cap(proposed, caps)
+            check_cap = lambda value: capacity.check_pr_memory_cap(value, caps)  # noqa: E731
+
+        def others(value):
+            # Effective classes and job count: settings fills in defaults a host may not store.
+            return ({k: v for k, v in value.items() if k not in ("ci_pr_memory_gib", "ci_kinds", "ci_max_jobs")},
+                    capacity.kinds(value), capacity.jobs(value))
+
         if (pr_memory_gib is not None and not workers and config["ci_enabled"] and not config.get("draining")
-                and {k: v for k, v in proposed.items() if k != "ci_pr_memory_gib"}
-                == {k: v for k, v in config.items() if k != "ci_pr_memory_gib"}):
+                and others(proposed) == others(config)):
             # Only the cap changes on an enabled host: persist it alone, reinstalling and
             # restarting nothing (the pressure publisher keeps its wait history).
-            value = update_host(ci_pr_memory_gib=proposed["ci_pr_memory_gib"])
+            value = update_host(validate=check_cap, ci_pr_memory_gib=proposed["ci_pr_memory_gib"])
             event("ci_pr_memory_cap_setting", value=value["ci_pr_memory_gib"])
             return enable_result(value)
         changed = any(proposed.get(k) != config.get(k) for k in ("ci_kinds", "ci_max_jobs", "ci_vcpus", "ci_memory_gib", "ci_disk_gib"))
@@ -1340,7 +1348,7 @@ def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None,
     if ci:
         # Persist the policy before launch, so crash recovery never loses the
         # admission ceiling or tries to replace these guests with the old shape.
-        update_host(validate=capacity.staging_slots,
+        update_host(validate=lambda value: (capacity.staging_slots(value), check_cap(value)),
                     **{k: config[k] for k in ("ci_kinds", "ci_max_jobs", "ci_vcpus", "ci_memory_gib", "ci_disk_gib", "ci_memory_budget_gib")
                        if k in config},
                     # Written only when given, so an overlapping enable cannot restore a cap

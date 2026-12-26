@@ -556,11 +556,11 @@ def doctor(config=None, *, probe=True):
         try:
             capacity.check_pr_memory_cap(config, caps)
             add("ci-pr-memory-cap", "ok",
-                f"Shared PR VM guests are capped at {config['ci_pr_memory_gib']} GiB, vCPUs in proportion",
+                f"A {config['ci_pr_memory_gib']} GiB cap, vCPUs in proportion, applies to shared PR VM slots",
                 roles=("ci",))
         except FleetError as exc:
-            # A cap no guest of this configuration can use does not block activation.
-            add("ci-pr-memory-cap", "blocked" if "pr" in kinds(config) else "warning", str(exc),
+            # A saved cap never blocks: guests ignore an invalid one and boot uncapped.
+            add("ci-pr-memory-cap", "warning", str(exc) + "; PR guests boot uncapped",
                 "Run enable with --ci-pr-memory-gib set to a whole number of GiB from 16 up to the PR guest's "
                 "shape, or --ci-pr-memory-gib 0 to remove the cap",
                 roles=("ci",))

@@ -91,7 +91,8 @@ class PRMemoryCap(unittest.TestCase):
         self.assertEqual(self.doctor(dict(self.config, ci_pr_memory_gib=32))["ci-pr-memory-cap"]["status"], "ok")
         for value in (8, 200):
             check = self.doctor(dict(self.config, ci_pr_memory_gib=value))["ci-pr-memory-cap"]
-            self.assertEqual((check["status"], check["roles"]), ("blocked", ["ci"]))
+            # A saved cap never blocks: guests ignore an invalid one.
+            self.assertEqual((check["status"], check["roles"]), ("warning", ["ci"]))
 
     def test_a_cap_never_makes_doctors_memory_checks_stricter(self):
         # 128 GiB host, two shared VM slots under a 96 GiB CI budget, 30 GiB free: capping the
@@ -153,21 +154,60 @@ class PRMemoryCap(unittest.TestCase):
         self.assertEqual(enable.call_args.kwargs["pr_memory_gib"], 32)
 
 
-    def test_a_saved_cap_blocks_activation_only_where_pr_guests_can_use_it(self):
-        # A saved 96 GiB cap is above an 80 GiB budget's shape, but staging guests never use it.
+    def test_a_saved_cap_never_blocks_activation(self):
+        # A saved 96 GiB cap is above an 80 GiB budget's shape: activation proceeds, PR guests
+        # boot uncapped and doctor warns. Native PR-only, all-reserved and all-protected hosts
+        # are covered alike, since no saved cap is checked.
         store.update_host(**dict(self.config, ci_pr_memory_gib=96, ci_protected_slots={}))
         store.atomic(store.data_dir() / "images/prepared.json", {"sha256": "a" * 64})
-        doctor = self.doctor(dict(store.host_config(), ci_kinds=["staging"], ci_memory_budget_gib=80))
+        with patch.object(host, "ci_role_idle", return_value=True):  # Class changes need an idle CI role.
+            for ci in ("staging", "both", "pr"):
+                self.enable(ci=ci, memory_budget_gib=80)
+                self.assertEqual(store.host_config()["ci_pr_memory_gib"], 96)
+        doctor = self.doctor(dict(store.host_config(), ci_memory_budget_gib=80))
         self.assertEqual(doctor["ci-pr-memory-cap"]["status"], "warning")
-        self.enable(ci="staging", memory_budget_gib=80)
-        self.assertEqual(store.host_config()["ci_kinds"], ["staging"])
-        # An explicit cap is still checked, and a saved one blocks where PR guests use it.
+        self.assertEqual(capacity.guest_shape(capacity.for_slot(store.host_config(), 1), CAPS)["memory_gib"], 80)
+        # An explicit value is refused only when it is invalid.
         with self.assertRaisesRegex(store.FleetError, "current shape"):
-            self.enable(ci="staging", pr_memory_gib=96)
-        with self.assertRaisesRegex(store.FleetError, "current shape"):
-            self.enable(ci="both")
-        self.assertEqual(self.doctor(dict(store.host_config(), ci_kinds=["pr", "staging"]))["ci-pr-memory-cap"]["status"],
-                         "blocked")
+            self.enable(ci="pr", memory_budget_gib=80, pr_memory_gib=96)
+        self.enable(ci="pr", memory_budget_gib=80, pr_memory_gib=64)
+        self.assertEqual(store.host_config()["ci_pr_memory_gib"], 64)
+
+    def test_a_cap_only_change_counts_default_jobs_and_classes(self):
+        # A one-slot host that never stored ci_max_jobs still takes the cap-only path.
+        config = {k: v for k, v in dict(self.config, ci_enabled=True, ci_max_jobs=1).items() if k != "ci_max_jobs"}
+        path = store.config_dir() / "host.json"
+        store.update_host(ci_enabled=True)
+        store.atomic(path, dict(store.read(path), **config))
+        store.atomic(path, {k: v for k, v in store.read(path).items() if k != "ci_max_jobs"})
+        with (
+            patch.object(host, "resources", return_value=CAPS),
+            patch.object(host, "doctor", side_effect=AssertionError("no readiness pass")),
+            patch.object(host, "install_service", side_effect=AssertionError("no service restart")),
+            patch.object(host, "event"),
+        ):
+            self.assertEqual(host.enable(ci="both", pr_memory_gib=32)["ci_pr_memory_gib"], 32)
+        self.assertNotIn("ci_max_jobs", store.host_config())
+
+    def test_the_cap_is_checked_again_under_the_host_lock(self):
+        # Another enable lowers the CI budget, and so the PR shape, after this one checked its
+        # 96 GiB cap against 112 GiB: the locked write refuses it.
+        store.update_host(**dict(self.config, ci_enabled=True))
+        real = store.update_host
+
+        def overlapping(*, validate=None, **changes):
+            if "ci_pr_memory_gib" in changes:
+                real(ci_memory_budget_gib=80)
+            return real(validate=validate, **changes)
+
+        with (
+            patch.object(host, "resources", return_value=CAPS),
+            patch.object(host, "update_host", side_effect=overlapping),
+            patch.object(host, "event"),
+        ):
+            with self.assertRaisesRegex(store.FleetError, "current shape"):
+                host.enable(ci="both", pr_memory_gib=96)
+        self.assertNotIn("ci_pr_memory_gib", store.host_config())
 
     def test_enable_without_the_flag_never_writes_the_cap(self):
         # Another enable clears the cap while this one runs its checks: this one must not
@@ -204,21 +244,23 @@ class PRMemoryCap(unittest.TestCase):
         from tauceti_fleet import cli, remote
 
         entry = dict(target="t", machine_id="m")
-        for supported in (False, True):
+        for supported, confirmed in ((False, True), (True, True), (True, False)):
             calls = []
 
             def call(target, payload, **kwargs):
                 calls.append(payload["action"])
                 if payload["action"] == "status":
                     return dict(machine_id="m", **({"ci_pr_memory_gib": None} if supported else {}))
+                # Unconfirmed: the host was rolled back after the status check and dropped the cap.
                 return dict(ci_enabled=True, workers_enabled=False, ci_kinds=["pr", "staging"], ci_max_jobs=2,
-                            ci_memory_budget_gib=112, ci_pr_memory_gib=32)
+                            ci_memory_budget_gib=112, **({"ci_pr_memory_gib": 32} if confirmed else {}))
 
             with (patch.object(remote, "inventory", return_value={"t": entry}), patch.object(remote, "resolve", return_value=entry),
                   patch.object(remote, "call", side_effect=call), patch("sys.stdout", new=io.StringIO()),
                   patch("sys.stderr", new=io.StringIO())):
-                cli.main(["enable", "t", "--ci", "both", "--ci-pr-memory-gib", "32", "--json"])
+                code = cli.main(["enable", "t", "--ci", "both", "--ci-pr-memory-gib", "32", "--json"])
             self.assertEqual(calls, ["status", "enable"] if supported else ["status"])
+            self.assertEqual(code == 0, supported and confirmed)
 
 
 if __name__ == "__main__":

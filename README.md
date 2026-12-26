@@ -390,16 +390,16 @@ RAM its build touches until the job ends, so on a host that also runs workers an
 uncapped guest can hold the workers' admission reserve for the whole job (tauchonki,
 26 Dec 2026: a 112 GiB guest touched 42 to 64 GB and kept 60 workers at zero). The
 cap is fixed: it does not follow free memory. N is a whole number of GiB, at least 16
-and at most the uncapped shape; `enable` and `doctor` refuse other values, and a
-guest whose cap is invalid boots at the uncapped shape. Doctor's aggregate CI memory
+and at most the uncapped shape. `enable` refuses another value, checking it again under the host
+lock, but a saved cap never blocks: a guest whose cap is invalid boots at the
+uncapped shape, and `doctor` warns. Doctor's aggregate CI memory
 checks keep using the uncapped shape, so a cap never makes enabling stricter. `0` removes the cap; unset, guests keep the
 uncapped shape. Protected (nightly, docs, control, infra), reserved staging and native
 guests are never capped. The change needs no drain: each guest is sized when it boots,
 so the cap reaches every PR slot as its current one-job guest retires. On an enabled
 host, an `enable` that changes only the cap writes it alone and restarts no service;
-`enable` without the option leaves a saved cap as it is. A saved cap that is invalid
-blocks activation only where PR guests could use it. The CLI refuses the option for
-a host whose revision predates it, and `enable` reports the persisted cap. For example,
+`enable` without the option leaves a saved cap as it is. The CLI refuses the option for
+a host whose revision predates it, and fails unless `enable` reports the cap it set. For example,
 `tauceti-fleet enable local --ci both --ci-pr-memory-gib 32` gives a 96-CPU, 125 GiB
 host 27 vCPU, 32 GiB PR guests. The measured worst TauCeti file needs 8.8 GiB, and the
 guest's compiler check starts a compiler only with room for one such file, so a

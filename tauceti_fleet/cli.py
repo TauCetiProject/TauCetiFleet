@@ -598,6 +598,11 @@ def main(argv=None, *, _status_results=None, _standalone=False):
                     timeout=4500 if action == "prepare" else 2400 if action in ("enable", "reserve-staging", "infra-slots") or (action == "native-runner" and args.prepare) else 90,
                     expected_machine_id=entry["machine_id"],
                 )
+                if action == "enable" and args.ci_pr_memory_gib is not None and (
+                        "ci_pr_memory_gib" not in results[name]
+                        or results[name]["ci_pr_memory_gib"] != (args.ci_pr_memory_gib or None)):
+                    # A host rolled back since the check above dropped the cap.
+                    raise FleetError("the host did not confirm --ci-pr-memory-gib; check its revision and host.json")
             except FleetError as exc:
                 results[name] = dict(error=str(exc))
         fleet = None
