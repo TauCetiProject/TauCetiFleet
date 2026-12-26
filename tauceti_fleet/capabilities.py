@@ -534,7 +534,9 @@ def doctor(config=None, *, probe=True):
     count = jobs(config)
     native_default = native_runner.selected(dict(config, ci_slot=config.get("ci_staging_slots", 0)))
     native_count = count - config.get("ci_staging_slots", 0) if native_default else 0
-    shape = guest_shape(config, caps)
+    # The aggregate checks use the uncapped shape, as before the PR guest cap: a cap only
+    # lowers what guests take, so it must never make readiness stricter.
+    shape = guest_shape(dict(config, ci_pr_memory_gib=None), caps)
     ci_memory = ((count - native_count) * shape["memory_gib"] + native_count * native_runner.MEMORY_GIB) * GIB
     budget = memory_budget_gib(config, caps) * GIB
     overcommit = ci_memory > budget
@@ -550,6 +552,18 @@ def doctor(config=None, *, probe=True):
         "Reduce the aggregate CI memory budget or guest RAM",
         roles=("ci",),
     )
+    if config.get("ci_pr_memory_gib") is not None:
+        try:
+            capacity.check_pr_memory_cap(config, caps)
+            add("ci-pr-memory-cap", "ok",
+                f"A {config['ci_pr_memory_gib']} GiB cap, vCPUs in proportion, applies to shared PR VM slots",
+                roles=("ci",))
+        except FleetError as exc:
+            # A saved cap never blocks: guests ignore an invalid one and boot uncapped.
+            add("ci-pr-memory-cap", "warning", str(exc) + "; PR guests boot uncapped",
+                "Run enable with --ci-pr-memory-gib set to a whole number of GiB from 16 up to the PR guest's "
+                "shape, or --ci-pr-memory-gib 0 to remove the cap",
+                roles=("ci",))
     try:
         used = run(
             ["systemctl", "--user", "show", "tauceti-fleet-ci.slice", "-p", "MemoryCurrent", "--value"], check=False

@@ -381,6 +381,37 @@ use them, and on a mixed host `reserve-staging` keeps the remaining ordinary
 slots native. Choose VMs for PR work only when a host's owner specifically
 requires VM isolation, and then size them by measured guest memory.
 
+`--ci-pr-memory-gib N` (`ci_pr_memory_gib` in `host.json`) caps the RAM of the VM
+guest of every ordinary slot that takes PR jobs, including a slot that also
+advertises staging, at N GiB, with its vCPUs cut in about the same proportion
+(rounded down, at least one) so each Lean process keeps roughly the uncapped shape's
+share of guest memory. A PR guest's QEMU keeps the
+RAM its build touches until the job ends, so on a host that also runs workers an
+uncapped guest can hold the workers' admission reserve for the whole job (tauchonki,
+26 Dec 2026: a 112 GiB guest touched 42 to 64 GB and kept 60 workers at zero). The
+cap is fixed: it does not follow free memory. N is a whole number of GiB, at least 16
+and at most the uncapped shape. `enable` refuses another value, checking it against the saved
+configuration before writing any slice and again under the host lock, but a saved
+cap never blocks: a guest whose cap is invalid boots at the
+uncapped shape, and `doctor` warns. Doctor's aggregate CI memory
+checks keep using the uncapped shape, so a cap never makes enabling stricter. `0` removes the cap; unset, guests keep the
+uncapped shape. Protected (nightly, docs, control, infra), reserved staging and native
+guests are never capped. The change needs no drain: each guest is sized when it boots,
+so the cap reaches every PR slot as its current one-job guest retires. Each start attempt reads
+the saved cap from `host.json` before it takes its slot's lock, so an attempt that
+begins after `enable` returns gets the cap; one already under way may still launch
+at the old size. One `enable` runs at a time on a host, so no other `enable` can
+change the CI budget between a cap's check and the slice write. On an enabled
+host, an `enable` that changes only the cap writes it alone and restarts no service
+(if another call changes the host meanwhile, it takes the ordinary path);
+`enable` without the option leaves a saved cap as it is. The CLI refuses the option for
+a host whose revision predates it, and fails unless `enable` reports, as a whole number, the cap it set. For example,
+`tauceti-fleet enable local --ci both --ci-pr-memory-gib 32` gives a 96-CPU, 125 GiB
+host 27 vCPU, 32 GiB PR guests. The measured worst TauCeti file needs 8.8 GiB, and the
+guest's compiler check starts a compiler only with room for one such file, so a
+smaller guest runs fewer compilers at once; it is slower, and a build needing more
+than the cap holds can still fail. Choose N from measured builds.
+
 Example CI configurations for dedicated volunteer hosts:
 
 ```sh
