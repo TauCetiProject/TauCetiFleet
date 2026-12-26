@@ -46,7 +46,7 @@ RELIEF_WORKER_WAIT_SECONDS = 180
 # free RAM, so holding would stall both sides until lean_pressure.MAX_WAIT_SECONDS (ref-568).
 # The margin stays one-file for the whole window and for this long after each start it
 # admits, because guest compilers poll for it every few seconds and re-check it after their
-# broker grants a start. It admits one compiler start per this many seconds.
+# broker grants a start.
 IDLE_RELIEF_SECONDS = 10
 # A guest reporting running compilers keeps the hold only while it shows progress within this
 # long: a start the host granted it, or a start or finish above its session's high-water marks.
@@ -55,6 +55,15 @@ IDLE_RELIEF_SECONDS = 10
 GUEST_RUNNING_TRUST_SECONDS = 600
 # Idle relief waits this long for a guest's statistics frame which has partly arrived.
 PARTIAL_FRAME_SECONDS = 1
+# A granted start is settled once its guest's statistics show it (admitted rose above the count
+# at the grant), or after GRANT_SETTLE_SECONDS: a broker uses a permit up to 10 s old by its own
+# clock (lean_guest.Broker.grant), 12 s of host time with the 2 s of skew it tolerates, and
+# then reports the start in statistics sent once a second, about 13.2 s in all. A consumption
+# seen (the guest's request id moved past the grant) still waits START_VISIBLE_SECONDS for the
+# start to show. Idle relief admits nothing while any grant is unsettled or was made within
+# GRANT_SETTLE_SECONDS, and no other start is granted while its own start is unsettled.
+GRANT_SETTLE_SECONDS = 15
+START_VISIBLE_SECONDS = 2
 # Compiler starts admitted within this window count against the RAM they will
 # allocate, since a just-started compiler has not allocated yet.
 RAMP_SECONDS = 0.25
@@ -131,12 +140,14 @@ class Publisher:
         self.idle_relief_until = -math.inf
         self.idle_start_at = -math.inf
         self.idle_start_path = None
-        # Last start granted to any guest, and since when each guest's input ends in a partial line.
-        self.last_start_at = -math.inf
+        # Last start granted to any guest; per guest, its unsettled grants (Publisher.settled);
+        # the idle relief grant, until settled; since when each guest's input ends in a partial line.
+        self.last_any_grant_at = -math.inf
+        self.grants = {}
+        self.idle_grant = None
         self.partial_since = {}
         # Per guest: collector session and its highest admitted and completed counts.
         self.remote_high = {}
-        self.legacy_rescan = (-math.inf, 0)
         # Per guest: monotonic time its statistics last showed a compiler start or finish,
         # or none running.
         self.remote_progress_at = {}
@@ -276,6 +287,10 @@ class Publisher:
                 # A slow or hostile guest cannot stall the other guests.
                 self.drop(path)
         now = time.monotonic()
+        for path in list(self.grants):
+            self.grants[path] = [g for g in self.grants[path] if not self.settled(path, g, now)]
+            if not self.grants[path]:
+                del self.grants[path]
         idle_relief, idle_start = (self.idle_relief(now) if workers_waiting_long and worker_wait is not None
                                    else (False, False))
         if idle_relief:
@@ -313,11 +328,20 @@ class Publisher:
                 # The guest given idle relief's last start keeps the one-file margin while that
                 # compiler re-checks it after its broker grant, whatever decides new grants.
                 recheck = path == self.idle_start_path and now - self.idle_start_at < IDLE_RELIEF_SECONDS
+                if self.idle_grant is not None:
+                    # Until idle relief's start shows, any other start could join it on one reading.
+                    if self.settled(*self.idle_grant, now):
+                        self.idle_grant = None
+                    else:
+                        credits = 0
                 unacknowledged = request != self.granted.get(path) or now - self.granted_at.get(path, 0) >= 2
                 permit = request if credits and request and unacknowledged else 0
                 remaining = sum(bool(self.pending.get(p, (0, 0))[0]) for p in ordered[ordered.index(path) :]
                                 if (p in staging_paths) == staging)
                 starts = min(256, waiting, math.ceil(credits / max(1, remaining))) if permit else 0
+                if starts and idle_grant and self.legacy_running():
+                    # A worker compiler too old for the collector may have started since the last scan.
+                    permit = starts = 0
                 frame = (json.dumps(dict(ci_priority.frame(value, staging=staging, one_file=one_file or recheck),
                                          permit=permit,
                                          starts=starts), allow_nan=False) + "\n").encode()
@@ -325,14 +349,21 @@ class Publisher:
                 if permit:
                     self.granted[path] = permit
                     self.granted_at[path] = now
+                if starts:
+                    # A broker refuses a permit for no starts; it starts nothing.
                     self.recent.extend([now] * starts)
-                    # Any start, staging's included, shows in its guest's statistics within
-                    # IDLE_RELIEF_SECONDS; until then idle relief cannot tell it runs.
-                    self.last_start_at = now
+                    self.last_any_grant_at = now
                     idle_start = False
+                    # It shows once the guest's admitted count covers it and its earlier unsettled grants.
+                    high = self.remote_high.get(str(path))
+                    earlier = sum(g["starts"] for g in self.grants.get(path, ()))
+                    self.grants.setdefault(path, []).append(dict(
+                        request=permit, at=now, consumed=None, starts=starts, since=high and high[0],
+                        admitted=high and high[1] + earlier + starts))
                     # A host grant is progress the guest cannot invent.
                     self.remote_progress_at[str(path)] = now
                     if idle_grant:
+                        self.idle_grant = (path, self.grants[path][-1])
                         self.idle_start_at = now
                         self.idle_start_path = path
                         idle_start = False
@@ -449,6 +480,7 @@ class Publisher:
         buffer = self.buffers.get(path, b"") + chunk
         if len(buffer) > 8192:
             raise OSError("oversized admission request")
+        crossed = b"\n" in buffer
         while b"\n" in buffer:
             request, buffer = buffer.split(b"\n", 1)
             if request.startswith(b"S"):
@@ -463,9 +495,16 @@ class Publisher:
             ):
                 raise OSError("invalid admission request")
             self.pending[path] = (int(fields[0]), min(256, int(fields[1])) if len(fields) == 2 else 1)
+            # The broker moves to a new request id once it has used a permit.
+            for grant in self.grants.get(path, ()):
+                if grant["consumed"] is None and int(fields[0]) not in (0, grant["request"]):
+                    grant["consumed"] = time.monotonic()
         self.buffers[path] = buffer
         if not buffer:
             self.partial_since.pop(path, None)
+        elif crossed:
+            # A new frame has begun: it gets its own wait.
+            self.partial_since[path] = time.monotonic()
         else:
             self.partial_since.setdefault(path, time.monotonic())
 
@@ -483,8 +522,8 @@ class Publisher:
 
         The hold lapses while a worker compiler's wrapper sees less RAM than its (two-file)
         margin in the workers' slice and no compiler runs (compilers_idle), and for
-        IDLE_RELIEF_SECONDS after. It admits a start only while no compiler runs, at most one
-        per IDLE_RELIEF_SECONDS, by when the guest's statistics show the last one running.
+        IDLE_RELIEF_SECONDS after. It admits a start only while no compiler runs, every
+        granted start is settled, and none was granted within GRANT_SETTLE_SECONDS.
         """
         workers = self.worker_memory()
         if workers is None or workers[1] >= ci_priority.headroom(workers[0]):
@@ -493,20 +532,26 @@ class Publisher:
         if idle:
             self.idle_relief_until = max(self.idle_relief_until, now + IDLE_RELIEF_SECONDS)
         lapsed = now < self.idle_relief_until
-        start = (lapsed and idle and now - self.last_start_at >= IDLE_RELIEF_SECONDS
+        start = (lapsed and idle and now - self.last_any_grant_at >= GRANT_SETTLE_SECONDS and not self.grants
                  # A statistics frame still arriving may report a compiler running; a guest
                  # trickling one defers starts for at most PARTIAL_FRAME_SECONDS.
                  and not any(self.buffers.get(path) and now - since < PARTIAL_FRAME_SECONDS
                              for path, since in self.partial_since.items()))
-        if start:
-            # The legacy scan runs every five seconds: rescan (at most once a second) before a start.
-            at, running = self.legacy_rescan
-            if not 0 <= now - at < 1:
-                known = {v["pid"] for v in self.statistics.clients.values()} if self.statistics else set()
-                running = legacy_compilers(known)["running"]
-                self.legacy_rescan = (now, running)
-            start = not running
         return lapsed, start
+
+    def settled(self, path, grant, now):
+        """Whether a granted start shows in its guest's statistics, or can no longer start unseen."""
+        high = self.remote_high.get(str(path))
+        if high is not None and grant["since"] == high[0] and grant["admitted"] is not None \
+                and high[1] >= grant["admitted"]:
+            return True
+        return now - grant["at"] >= GRANT_SETTLE_SECONDS and (
+            grant["consumed"] is None or now - grant["consumed"] >= START_VISIBLE_SECONDS)
+
+    def legacy_running(self):
+        """Worker compilers a fresh legacy process scan finds running."""
+        known = {v["pid"] for v in self.statistics.clients.values()} if self.statistics else set()
+        return legacy_compilers(known)["running"]
 
     def worker_memory(self):
         """(total, available) RAM as a worker compiler's wrapper measures it, or None when unknown.
@@ -579,9 +624,9 @@ class Publisher:
     def compilers_idle(self, now):
         """Whether no worker compiler runs and no connected guest's fresh statistics report one running.
 
-        Unknown worker counts (no collector) count as running. A guest without fresh statistics
-        (still booting, stopped, or an old guest) counts as idle: it would only make the
-        hold last until the wait limit, and relief keeps the one-file margin either way.
+        Unknown worker counts (no collector) count as running, and a connected guest without
+        fresh statistics (still booting, or an old guest) keeps the hold, since its starts
+        cannot be seen.
         Guest statistics are the guest's own claim, so a guest whose compilers have neither
         started nor finished for GUEST_RUNNING_TRUST_SECONDS no longer keeps the hold.
         """
@@ -590,8 +635,11 @@ class Publisher:
         for path in self.clients:
             sample = self.remote_statistics.get(str(path))
             at = self.remote_statistics_times.get(str(path))
-            if (isinstance(sample, dict) and type(at) in (int, float) and 0 <= time.time() - at <= TELEMETRY_SECONDS
-                    and sample.get("running_now", 0) > 0
+            if not (isinstance(sample, dict) and type(at) in (int, float)
+                    and 0 <= time.time() - at <= TELEMETRY_SECONDS):
+                # Without fresh statistics a guest's starts cannot be seen.
+                return False
+            if (sample.get("running_now", 0) > 0
                     and now - self.remote_progress_at.get(str(path), now) < GUEST_RUNNING_TRUST_SECONDS):
                 return False
         return True
