@@ -244,7 +244,7 @@ class PRMemoryCap(unittest.TestCase):
         from tauceti_fleet import cli, remote
 
         entry = dict(target="t", machine_id="m")
-        for supported, confirmed in ((False, True), (True, True), (True, False)):
+        for supported, confirmed in ((False, 32), (True, 32), (True, None), (True, 32.0)):
             calls = []
 
             def call(target, payload, **kwargs):
@@ -253,14 +253,83 @@ class PRMemoryCap(unittest.TestCase):
                     return dict(machine_id="m", **({"ci_pr_memory_gib": None} if supported else {}))
                 # Unconfirmed: the host was rolled back after the status check and dropped the cap.
                 return dict(ci_enabled=True, workers_enabled=False, ci_kinds=["pr", "staging"], ci_max_jobs=2,
-                            ci_memory_budget_gib=112, **({"ci_pr_memory_gib": 32} if confirmed else {}))
+                            ci_memory_budget_gib=112, **({"ci_pr_memory_gib": confirmed} if confirmed else {}))
 
             with (patch.object(remote, "inventory", return_value={"t": entry}), patch.object(remote, "resolve", return_value=entry),
                   patch.object(remote, "call", side_effect=call), patch("sys.stdout", new=io.StringIO()),
                   patch("sys.stderr", new=io.StringIO())):
                 code = cli.main(["enable", "t", "--ci", "both", "--ci-pr-memory-gib", "32", "--json"])
             self.assertEqual(calls, ["status", "enable"] if supported else ["status"])
-            self.assertEqual(code == 0, supported and confirmed)
+            # Only an integer reply equal to the request confirms it (32.0 does not).
+            self.assertEqual(code == 0, supported and type(confirmed) is int)
+
+
+    def test_the_full_path_checks_the_cap_before_writing_slices(self):
+        # Another enable saves an 80 GiB budget while this one runs its checks: its 96 GiB cap is
+        # refused before any slice is written.
+        store.update_host(**self.config)
+        store.atomic(store.data_dir() / "images/prepared.json", {"sha256": "a" * 64})
+
+        def overlapping(config):
+            store.update_host(ci_memory_budget_gib=80)
+            return dict(readiness=dict(ci="ready"))
+
+        with (
+            patch.object(host, "doctor", side_effect=overlapping),
+            patch.object(github, "capacity_policy", return_value=dict(kinds=["pr", "staging"])),
+            patch.object(host, "write_slices", side_effect=AssertionError("no slice write")),
+            patch.object(host, "resources", return_value=CAPS),
+            patch.object(host.native_runner, "prepare_for_ci", return_value=None),
+        ):
+            with self.assertRaisesRegex(store.FleetError, "current shape"):
+                host.enable(ci="both", pr_memory_gib=96)
+        self.assertNotIn("ci_pr_memory_gib", store.host_config())
+
+    def test_a_cap_only_change_that_no_longer_qualifies_takes_the_full_path(self):
+        # Another call starts a drain just before this one's locked write: it does not report a
+        # cap-only success, but enables through the full path.
+        store.update_host(**dict(self.config, ci_enabled=True))
+        store.atomic(store.data_dir() / "images/prepared.json", {"sha256": "a" * 64})
+        real = store.update_host
+        raced = []
+
+        def overlapping(*, validate=None, **changes):
+            if not raced:
+                raced.append(True)
+                real(draining=True)
+            return real(validate=validate, **changes)
+
+        with (
+            patch.object(host, "update_host", side_effect=overlapping),
+            patch.object(host, "doctor", return_value=dict(readiness=dict(ci="ready"))) as doctor,
+            patch.object(github, "capacity_policy", return_value=dict(kinds=["pr", "staging"])),
+            patch.object(host, "write_slices") as slices,
+            patch.object(host, "resources", return_value=CAPS),
+            patch.object(host, "worker_config"),
+            patch.object(host, "install_service"),
+            patch.object(host.native_runner, "prepare_for_ci", return_value=None),
+            patch.object(vm, "start", return_value={}),
+        ):
+            self.assertEqual(host.enable(ci="both", pr_memory_gib=32)["ci_pr_memory_gib"], 32)
+        doctor.assert_called_once()
+        slices.assert_called_once()
+        self.assertFalse(store.host_config()["draining"])
+
+    def test_a_guest_takes_the_saved_cap_not_the_callers_snapshot(self):
+        snapshot = dict(self.config, ci_slot=1)
+        store.update_host(**dict(self.config, ci_pr_memory_gib=32))
+        self.assertEqual(vm.saved_pr_memory_cap(snapshot)["ci_pr_memory_gib"], 32)
+        store.update_host(ci_pr_memory_gib=None)
+        self.assertIsNone(vm.saved_pr_memory_cap(dict(snapshot, ci_pr_memory_gib=32))["ci_pr_memory_gib"])
+        (store.config_dir() / "host.json").write_text("{not json")
+        self.assertEqual(vm.saved_pr_memory_cap(dict(snapshot, ci_pr_memory_gib=48))["ci_pr_memory_gib"], 48)
+        # vm.start sizes from it.
+        (store.config_dir() / "host.json").unlink()
+        store.update_host(**dict(self.config, ci_pr_memory_gib=32))
+        with patch("tauceti_fleet.capacity.for_slot", side_effect=StopIteration) as for_slot:
+            with self.assertRaises(StopIteration):
+                vm.start(snapshot)
+        self.assertEqual(for_slot.call_args.args[0]["ci_pr_memory_gib"], 32)
 
 
 if __name__ == "__main__":

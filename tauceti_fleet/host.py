@@ -1250,12 +1250,21 @@ def clear_halt(worker=None):
     return dict(cleared=cleared, detail="Halt records removed and workers restarted; a worker whose account is still wrong halts again")
 
 
+class CapOnlyChanged(Exception):
+    """The saved configuration no longer qualifies a PR guest cap change for enable's cap-only path."""
+
+
+# The CI settings enable persists before launch.
+ENABLE_PERSISTED = ("ci_kinds", "ci_max_jobs", "ci_vcpus", "ci_memory_gib", "ci_disk_gib", "ci_memory_budget_gib")
+
+
 def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None, disk_gib=None, memory_budget_gib=None,
-           pr_memory_gib=None):
+           pr_memory_gib=None, _full=False):
     config = host_config()
     if ci and not config["ci_allowed"]:
         raise FleetError("This host was deployed with --no-ci; reconfigure its role first")
     narrowing = False
+    check_cap = (lambda value: None)
     if ci:
         proposed = capacity.settings(config, ci=ci, maximum=maximum, vcpus=vcpus, memory_gib=memory_gib, disk_gib=disk_gib,
                                      memory_budget_gib=memory_budget_gib, pr_memory_gib=pr_memory_gib)
@@ -1263,7 +1272,6 @@ def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None,
         # boots, so it reaches every PR slot as its current one-job guest retires. A cap
         # given here is checked, now and again under the host lock against what is then
         # saved; a saved one never blocks (an invalid one is ignored, and doctor warns).
-        check_cap = (lambda value: None)
         if pr_memory_gib is not None and proposed.get("ci_pr_memory_gib") is not None:
             caps = resources()
             capacity.check_pr_memory_cap(proposed, caps)
@@ -1274,11 +1282,26 @@ def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None,
             return ({k: v for k, v in value.items() if k not in ("ci_pr_memory_gib", "ci_kinds", "ci_max_jobs")},
                     capacity.kinds(value), capacity.jobs(value))
 
-        if (pr_memory_gib is not None and not workers and config["ci_enabled"] and not config.get("draining")
-                and others(proposed) == others(config)):
+        def cap_only(value):
+            return (pr_memory_gib is not None and not workers and value["ci_enabled"] and not value.get("draining")
+                    and others(proposed) == others(value))
+
+        if not _full and cap_only(config):
             # Only the cap changes on an enabled host: persist it alone, reinstalling and
-            # restarting nothing (the pressure publisher keeps its wait history).
-            value = update_host(validate=check_cap, ci_pr_memory_gib=proposed["ci_pr_memory_gib"])
+            # restarting nothing (the pressure publisher keeps its wait history). Under the
+            # lock the saved configuration must still qualify; if another enable changed it
+            # meanwhile, this one takes the full path below instead.
+            def still_cap_only(value):
+                if not cap_only(value):
+                    raise CapOnlyChanged
+                check_cap(value)
+
+            try:
+                value = update_host(validate=still_cap_only, ci_pr_memory_gib=proposed["ci_pr_memory_gib"])
+            except CapOnlyChanged:
+                return enable(ci=ci, workers=workers, maximum=maximum, vcpus=vcpus, memory_gib=memory_gib,
+                              disk_gib=disk_gib, memory_budget_gib=memory_budget_gib, pr_memory_gib=pr_memory_gib,
+                              _full=True)
             event("ci_pr_memory_cap_setting", value=value["ci_pr_memory_gib"])
             return enable_result(value)
         changed = any(proposed.get(k) != config.get(k) for k in ("ci_kinds", "ci_max_jobs", "ci_vcpus", "ci_memory_gib", "ci_disk_gib"))
@@ -1343,14 +1366,18 @@ def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None,
         if not (data_dir() / "images/prepared.json").exists():
             raise FleetError("CI image missing; run prepare before enable --ci")
         native_runner.prepare_for_ci(config)
+    if ci:
+        # The cap against what enable will save, merged with what another call may have saved
+        # meanwhile, before any slice is written; the locked write below checks it again.
+        check_cap(dict(host_config(), **{k: config[k] for k in ENABLE_PERSISTED if k in config},
+                       ci_pr_memory_gib=config.get("ci_pr_memory_gib")))
     write_slices(dict(config, workers_enabled=config["workers_enabled"] or workers), resources())
     worker_config(config)
     if ci:
         # Persist the policy before launch, so crash recovery never loses the
         # admission ceiling or tries to replace these guests with the old shape.
         update_host(validate=lambda value: (capacity.staging_slots(value), check_cap(value)),
-                    **{k: config[k] for k in ("ci_kinds", "ci_max_jobs", "ci_vcpus", "ci_memory_gib", "ci_disk_gib", "ci_memory_budget_gib")
-                       if k in config},
+                    **{k: config[k] for k in ENABLE_PERSISTED if k in config},
                     # Written only when given, so an overlapping enable cannot restore a cap
                     # another call has just changed.
                     **({"ci_pr_memory_gib": config["ci_pr_memory_gib"]} if pr_memory_gib is not None else {}))

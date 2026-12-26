@@ -14,7 +14,7 @@ from pathlib import Path
 from . import ci_tree, github, lean_pressure, lean_runtime
 from .capabilities import clean_file_bytes
 from .process import executable, run
-from .store import FleetError, atomic, data_dir, event, host_config, locked, read, state_dir, try_lock
+from .store import FleetError, atomic, config_dir, data_dir, event, host_config, locked, read, state_dir, try_lock
 
 NIXPKGS = "github:NixOS/nixpkgs/b6018f87da91d19d0ab4cf979885689b469cdd41"
 UBUNTU_URL = "https://cloud-images.ubuntu.com/noble/20260926/noble-server-cloudimg-amd64.img"
@@ -321,7 +321,7 @@ def control_boot_reservation():
 def start(config):
     from .capacity import for_slot
 
-    config = for_slot(config, config.get("ci_slot", 0))
+    config = for_slot(saved_pr_memory_cap(config), config.get("ci_slot", 0))
     with locked(slot_file(config, "vm.lock")):
         prior = read(slot_file(config, "vm.json"), {})
         if prior.get("unit"):
@@ -394,6 +394,21 @@ def start(config):
 START_MEMORY_BYTES = 20 * 1024**3
 STAGING_START_MEMORY_BYTES = 14 * 1024**3
 _start_memory_deferred = False
+
+
+def saved_pr_memory_cap(config):
+    """`config` with host.json's current PR guest cap, not the cap of the caller's earlier snapshot.
+
+    An `enable` that set the cap has returned by the time a guest starts after it, so that
+    guest gets the cap. With no readable host.json the caller's value stands.
+    """
+    try:
+        saved = read(config_dir() / "host.json")
+    except FleetError:
+        saved = None
+    if not isinstance(saved, dict):
+        return config
+    return dict(config, ci_pr_memory_gib=saved.get("ci_pr_memory_gib"))
 
 
 def start_memory_available():

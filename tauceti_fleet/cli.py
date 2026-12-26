@@ -600,6 +600,8 @@ def main(argv=None, *, _status_results=None, _standalone=False):
                 )
                 if action == "enable" and args.ci_pr_memory_gib is not None and (
                         "ci_pr_memory_gib" not in results[name]
+                        or (results[name]["ci_pr_memory_gib"] is not None
+                            and type(results[name]["ci_pr_memory_gib"]) is not int)
                         or results[name]["ci_pr_memory_gib"] != (args.ci_pr_memory_gib or None)):
                     # A host rolled back since the check above dropped the cap.
                     raise FleetError("the host did not confirm --ci-pr-memory-gib; check its revision and host.json")
