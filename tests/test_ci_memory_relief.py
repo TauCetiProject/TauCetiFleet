@@ -244,12 +244,17 @@ class PublisherRelief(unittest.TestCase):
         admitted = self.admitted = {name: 0 for name, _ in guests}
         self.since = lean_statistics.empty()["since"]
 
+        # As a broker does, each guest keeps its request id until it uses a permit for it.
+        ids = {}
+
         def ask(requests=None):
             requests = requesting if requests is None else requests
-            self.request += 1
             self.status(relief=True)
             for name, client in self.clients.items():
-                message = f"{self.request}:96\n".encode() if name in requests else b"0:0\n"
+                if name not in ids or getattr(self, "last_frames", {}).get(name, {}).get("permit") == ids[name]:
+                    self.request += 1
+                    ids[name] = self.request
+                message = f"{ids[name]}:96\n".encode() if name in requests else b"0:0\n"
                 if running[name] is not None:
                     admitted[name] = max(admitted[name], running[name])
                     sample = dict(lean_statistics.empty(), since=self.since, observed=96 + admitted[name], waited=96,
@@ -267,9 +272,9 @@ class PublisherRelief(unittest.TestCase):
         # show it (a busy CPU admits ordinary CI nothing meanwhile). Then wait out the settling
         # time, as those starts never show in the statistics.
         self.busy_cpu = True
-        self.starve({name: 96 for name in requesting}, seconds=0)
+        ask()
         self.busy_cpu = False
-        self.clock += lean_host.GRANT_SETTLE_SECONDS
+        self.clock += 2 * lean_host.GRANT_SETTLE_SECONDS
         return ask, running
 
     def test_relief_breaks_a_two_sided_wait_when_no_compiler_runs(self):
@@ -411,13 +416,18 @@ class PublisherRelief(unittest.TestCase):
         # that start has not shown. Both would pass their checks on the same RAM reading.
         ask, running = self.two_sided_wait(guests=(("pr", ["pr"]), ("staging", ["staging"])))
         self.assertTrue(ask()["permit"])
+        granted_at = self.clock - 1
         # Its statistics are delayed: three seconds with nothing shown.
         for _ in range(3):
             self.clock -= 0.7
             ask(requests=("pr", "staging"))
             self.assertEqual(self.last_frames["staging"]["permit"], 0)
-        # It shows: staging is admitted as without idle relief.
+        # It shows, but has not allocated yet (a compiler reports its start before it execs):
+        # staging still waits out GRANT_SETTLE_SECONDS, so idle relief adds no overlap.
         running["pr"] = 1
+        while self.clock < granted_at + lean_host.GRANT_SETTLE_SECONDS:
+            ask(requests=("pr", "staging"))
+            self.assertEqual(self.last_frames["staging"]["permit"], 0)
         ask(requests=("pr", "staging"))
         self.assertTrue(self.last_frames["staging"]["permit"])
 
@@ -573,6 +583,107 @@ class PublisherRelief(unittest.TestCase):
         pr = self.frames()["pr"]
         self.assertTrue(pr["permit"])
         self.assertEqual(pr["starts"], 0)
+        self.assertTrue(ask()["permit"])
+
+    def test_a_start_the_two_file_margin_allowed_rechecks_that_margin(self):
+        # CI's own ceiling admits a start at its two-file margin while the workers' does not.
+        # That compiler re-checks the margin after its broker grant; if RAM has fallen by then,
+        # it must still see the two-file margin, as without idle relief.
+        ask, running = self.two_sided_wait()
+        self.workers = (2 * TOTAL, 20 * GIB)
+        self.available = 20 * GIB
+        granted_at = self.clock
+        pr = ask()
+        self.assertTrue(pr["permit"])
+        self.assertEqual(pr["memory_margin"], "two_file")
+        self.available = BETWEEN * GIB
+        while self.clock < granted_at + lean_host.GRANT_SETTLE_SECONDS:
+            pr = ask()
+            self.assertEqual((pr["permit"], pr["memory_margin"]), (0, "two_file"))
+        pr = ask()
+        self.assertEqual((pr["starts"], pr["memory_margin"]), (1, "one_file"))
+
+    def test_a_grant_whose_guest_then_asks_for_nothing_may_have_been_used(self):
+        # The broker reports 0 once a permit served its last waiter: that may be a late use.
+        ask, running = self.two_sided_wait(guests=(("pr", ["pr"]), ("staging", ["staging"])))
+        granted_at = self.clock
+        ask(requests=("staging",))
+        permit = self.last_frames["staging"]["permit"]
+        self.assertTrue(permit)
+        self.available = int(ci_priority.headroom(TOTAL, staging=True))
+        self.clock = granted_at + 1
+        while self.clock < granted_at + 14:
+            ask(requests=("pr", "staging"))
+            self.assertEqual(self.last_frames["staging"]["permit"], 0)
+        # 14 s after the grant the broker has no waiter left.
+        ask(requests=("pr",))
+        self.available = BETWEEN * GIB
+        self.assertGreaterEqual(self.clock, granted_at + lean_host.GRANT_SETTLE_SECONDS)
+        self.assertEqual(ask(requests=("pr",))["permit"], 0)
+        # START_VISIBLE_SECONDS after that possible use, nothing showed: idle relief resumes.
+        self.assertTrue(ask(requests=("pr",))["permit"])
+
+    def test_a_restarted_publisher_keeps_the_block_of_an_idle_start(self):
+        ask, running = self.two_sided_wait(guests=(("pr", ["pr"]), ("staging", ["staging"])))
+        granted_at = self.clock
+        self.assertTrue(ask()["permit"])
+        # The publisher restarts (a live update) a few seconds later.
+        self.clock += 3
+        self.publisher.close()
+        self.start()
+        self.publisher.worker_compilers_running = lambda: running["workers"]
+        self.last_frames = {}
+        while self.clock < granted_at + lean_host.GRANT_SETTLE_SECONDS:
+            ask(requests=("pr", "staging"))
+            self.assertEqual(self.last_frames["staging"]["permit"], 0)
+            self.assertEqual(self.last_frames["pr"]["permit"], 0)
+        ask(requests=("staging",))
+        self.assertTrue(self.last_frames["staging"]["permit"])
+
+    def test_a_restarted_publisher_waits_before_an_idle_start(self):
+        # It cannot see what its predecessor granted.
+        ask, running = self.two_sided_wait()
+        self.publisher.close()
+        self.start()
+        self.publisher.worker_compilers_running = lambda: running["workers"]
+        self.last_frames = {}
+        started = self.clock - 1
+        # Its first step counts as a grant. (Its compilers' backlog, kept only in memory,
+        # would build again over RELIEF_ENGAGE_SECONDS; this test starts with it built.)
+        self.publisher.backlog_since = {p: started - lean_host.RELIEF_ENGAGE_SECONDS for p in self.publisher.clients}
+        self.publisher.backlog_seen = {p: started for p in self.publisher.clients}
+        while self.clock < started + lean_host.GRANT_SETTLE_SECONDS:
+            self.assertEqual(ask()["permit"], 0)
+        self.assertTrue(ask()["permit"])
+
+    def test_the_final_scan_counts_worker_compilers_the_collector_knows(self):
+        # One may have started since the collector was polled.
+        with patch.object(lean_pressure, "cpu_sample", side_effect=self.cpu_sample):
+            publisher = lean_host.Publisher(collect=False)
+        self.addCleanup(publisher.close)
+        seen = []
+        with patch.object(lean_host, "legacy_compilers",
+                          side_effect=lambda known: seen.append(set(known)) or dict(running=1)):
+            self.assertEqual(publisher.legacy_running(), 1)
+        self.assertEqual(seen, [set()])
+
+    def test_statistics_from_a_previous_connection_do_not_count(self):
+        ask, running = self.two_sided_wait()
+        ask(requests=())
+        # The nightly guest's serial link reconnects; it has sent nothing on the new one yet.
+        path = next(p for p in self.publisher.clients if p.parent.name == "nightly")
+        self.publisher.drop(path)
+        self.clients["nightly"].close()
+        self.request += 1
+        self.status(relief=True)
+        self.clients["pr"].sendall(f"{self.request}:96\n".encode())
+        self.step()
+        client, _ = self.listeners["nightly"].accept()
+        self.addCleanup(client.close)
+        client.settimeout(1)
+        self.clients["nightly"] = client
+        self.assertEqual(self.frames()["pr"]["permit"], 0)
+        self.last_frames = {}
         self.assertTrue(ask()["permit"])
 
     def test_worker_compilers_running_reads_the_collector_and_legacy_scan(self):

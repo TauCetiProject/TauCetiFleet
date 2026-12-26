@@ -142,10 +142,14 @@ class Publisher:
         self.idle_start_path = None
         # Last start granted to any guest; per guest, its unsettled grants (Publisher.settled);
         # the idle relief grant, until settled; since when each guest's input ends in a partial line.
-        self.last_any_grant_at = -math.inf
+        # None until the first step, which counts as a grant: a publisher started meanwhile
+        # cannot see what its predecessor granted (Publisher.restore).
+        self.last_any_grant_at = None
         self.grants = {}
         self.idle_grant = None
         self.partial_since = {}
+        self.two_file_until = {}
+        self.connected_at = {}
         # Per guest: collector session and its highest admitted and completed counts.
         self.remote_high = {}
         # Per guest: monotonic time its statistics last showed a compiler start or finish,
@@ -287,6 +291,8 @@ class Publisher:
                 # A slow or hostile guest cannot stall the other guests.
                 self.drop(path)
         now = time.monotonic()
+        if self.last_any_grant_at is None:
+            self.restore(now)
         for path in list(self.grants):
             self.grants[path] = [g for g in self.grants[path] if not self.settled(path, g, now)]
             if not self.grants[path]:
@@ -320,17 +326,23 @@ class Publisher:
                     credits = 0
                 # Starts which fit the two-file margin need no idle relief, and get no more than it allows.
                 held = window_starts(available, ci_priority.headroom(total), floor) - len(self.recent)
-                idle_grant = one_file and idle_relief and held <= 0
+                # A guest granted a start the two-file margin allowed sees that margin for
+                # GRANT_SETTLE_SECONDS, so the compiler re-checks it, as without idle relief.
+                pinned = now < self.two_file_until.get(path, -math.inf)
+                idle_grant = one_file and idle_relief and held <= 0 and not pinned
+                margin_one_file = one_file
                 if one_file and idle_relief:
                     # Idle relief admits one compiler at a time, and only while none runs:
-                    # it only has to restart progress.
+                    # it only has to restart progress. Only then does the guest see the one-file
+                    # margin (its compilers ask for a start only once the margin admits one).
                     credits = (min(credits, 1) if idle_start else 0) if idle_grant else min(credits, held)
+                    margin_one_file = idle_grant
                 # The guest given idle relief's last start keeps the one-file margin while that
                 # compiler re-checks it after its broker grant, whatever decides new grants.
                 recheck = path == self.idle_start_path and now - self.idle_start_at < IDLE_RELIEF_SECONDS
                 if self.idle_grant is not None:
                     # Until idle relief's start shows, any other start could join it on one reading.
-                    if self.settled(*self.idle_grant, now):
+                    if self.settled(*self.idle_grant, now, shown=False):
                         self.idle_grant = None
                     else:
                         credits = 0
@@ -342,7 +354,7 @@ class Publisher:
                 if starts and idle_grant and self.legacy_running():
                     # A worker compiler too old for the collector may have started since the last scan.
                     permit = starts = 0
-                frame = (json.dumps(dict(ci_priority.frame(value, staging=staging, one_file=one_file or recheck),
+                frame = (json.dumps(dict(ci_priority.frame(value, staging=staging, one_file=margin_one_file or recheck),
                                          permit=permit,
                                          starts=starts), allow_nan=False) + "\n").encode()
                 self.clients[path].sendall(frame)
@@ -358,12 +370,16 @@ class Publisher:
                     high = self.remote_high.get(str(path))
                     earlier = sum(g["starts"] for g in self.grants.get(path, ()))
                     self.grants.setdefault(path, []).append(dict(
-                        request=permit, at=now, consumed=None, starts=starts, since=high and high[0],
+                        request=permit, last_id=permit, at=now, consumed=None, starts=starts, since=high and high[0],
                         admitted=high and high[1] + earlier + starts))
                     # A host grant is progress the guest cannot invent.
                     self.remote_progress_at[str(path)] = now
+                    if one_file and idle_relief and not idle_grant:
+                        self.two_file_until[path] = now + GRANT_SETTLE_SECONDS
                     if idle_grant:
                         self.idle_grant = (path, self.grants[path][-1])
+                        # A publisher started meanwhile keeps the block (Publisher.restore).
+                        atomic(state_dir() / "lean-idle-relief.json", dict(granted_at=time.time()))
                         self.idle_start_at = now
                         self.idle_start_path = path
                         idle_start = False
@@ -465,6 +481,7 @@ class Publisher:
             self.clients[path] = client
             client.settimeout(0.001)
             client.connect(str(path))
+            self.connected_at[path] = time.time()
         # Read what has arrived, so a frame split across reads is whole before decisions use it.
         # A few reads bound the time a flooding guest takes.
         for _ in range(4):
@@ -495,10 +512,14 @@ class Publisher:
             ):
                 raise OSError("invalid admission request")
             self.pending[path] = (int(fields[0]), min(256, int(fields[1])) if len(fields) == 2 else 1)
-            # The broker moves to a new request id once it has used a permit.
+            # The broker moves to a new request id once it has used a permit, or to 0 when that
+            # served its last waiter (or its waiters left): either may be a use.
+            request_id = int(fields[0])
             for grant in self.grants.get(path, ()):
-                if grant["consumed"] is None and int(fields[0]) not in (0, grant["request"]):
-                    grant["consumed"] = time.monotonic()
+                if request_id != grant["last_id"]:
+                    if request_id != grant["request"]:
+                        grant["consumed"] = time.monotonic()
+                    grant["last_id"] = request_id
         self.buffers[path] = buffer
         if not buffer:
             self.partial_since.pop(path, None)
@@ -513,7 +534,7 @@ class Publisher:
         if client:
             client.close()
         for state in (self.pending, self.buffers, self.granted, self.granted_at, self.backlog_since, self.backlog_seen,
-                      self.partial_since):
+                      self.partial_since, self.connected_at):
             state.pop(path, None)
 
     def idle_relief(self, now):
@@ -539,19 +560,36 @@ class Publisher:
                              for path, since in self.partial_since.items()))
         return lapsed, start
 
-    def settled(self, path, grant, now):
-        """Whether a granted start shows in its guest's statistics, or can no longer start unseen."""
+    def restore(self, now):
+        """Keep a predecessor's idle relief start blocking other starts, and wait
+        GRANT_SETTLE_SECONDS before an idle start, for starts its predecessor granted."""
+        self.last_any_grant_at = now
+        try:
+            at = read(state_dir() / "lean-idle-relief.json", {}).get("granted_at")
+        except (FleetError, AttributeError):
+            return
+        age = time.time() - at if type(at) in (int, float) else math.inf
+        if 0 <= age < GRANT_SETTLE_SECONDS:
+            self.idle_grant = (None, dict(at=now - age, consumed=None))
+            self.idle_start_at = now - age
+
+    def settled(self, path, grant, now, *, shown=True):
+        """Whether a granted start shows in its guest's statistics (with ``shown``), or can no
+        longer start unseen."""
         high = self.remote_high.get(str(path))
-        if high is not None and grant["since"] == high[0] and grant["admitted"] is not None \
+        if shown and high is not None and grant["since"] == high[0] and grant["admitted"] is not None \
                 and high[1] >= grant["admitted"]:
             return True
+        # A permit is used within a few seconds of the grant or never; possible uses seen later
+        # (waiters coming and going) stop counting once twice GRANT_SETTLE_SECONDS have passed.
         return now - grant["at"] >= GRANT_SETTLE_SECONDS and (
-            grant["consumed"] is None or now - grant["consumed"] >= START_VISIBLE_SECONDS)
+            grant["consumed"] is None or now - grant["consumed"] >= START_VISIBLE_SECONDS
+            or now - grant["at"] >= 2 * GRANT_SETTLE_SECONDS)
 
     def legacy_running(self):
-        """Worker compilers a fresh legacy process scan finds running."""
-        known = {v["pid"] for v in self.statistics.clients.values()} if self.statistics else set()
-        return legacy_compilers(known)["running"]
+        """Worker compilers a fresh process scan finds running, whether or not they report to the
+        collector (one may have started since the collector was polled)."""
+        return legacy_compilers(set())["running"]
 
     def worker_memory(self):
         """(total, available) RAM as a worker compiler's wrapper measures it, or None when unknown.
@@ -636,8 +674,8 @@ class Publisher:
             sample = self.remote_statistics.get(str(path))
             at = self.remote_statistics_times.get(str(path))
             if not (isinstance(sample, dict) and type(at) in (int, float)
-                    and 0 <= time.time() - at <= TELEMETRY_SECONDS):
-                # Without fresh statistics a guest's starts cannot be seen.
+                    and 0 <= time.time() - at <= TELEMETRY_SECONDS and at >= self.connected_at.get(path, math.inf)):
+                # Without fresh statistics on this connection a guest's starts cannot be seen.
                 return False
             if (sample.get("running_now", 0) > 0
                     and now - self.remote_progress_at.get(str(path), now) < GUEST_RUNNING_TRUST_SECONDS):
