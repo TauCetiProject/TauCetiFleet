@@ -139,9 +139,30 @@ library, which the nightly verification runs on these slots. These are **not har
 other writers can exceed a budget between observations. No quota provisioning or
 FUSE is required.
 
+Priority-only PR guests (the runners a host registers while priority PR builds wait, see
+`ci_pool.PRIORITY_CLASS`) get a 192 GiB budget instead. A cold build after a Mathlib bump
+reached 127.8 GiB at about 92% of its 159,599 Lake jobs (26 Dec 2026), so such builds carry
+the project's priority PR label. The host chooses the budget when it stages the guest and
+passes it to the trusted bootstrap, which reads it before the runner starts and drops it from
+the runner's environment, so the job's environment cannot raise it. As for every budget here,
+the watchdog and its `du` run inside the guest, so it bounds ordinary builds, not a job that
+uses its guest root against the watchdog. Every
+other guest keeps 128 GiB: ordinary PR, infra and shared-tree builder guests. A priority-only
+guest gets the larger budget only if the host has 200 GiB free (the budget plus the 8 GiB
+threshold) when it starts; otherwise the slot starts an ordinary guest (a pending priority-only
+registration being replayed keeps its class, with the 128 GiB budget). The check reserves
+nothing, and low host space retires every guest that sees it, not only the one writing.
+Two consequences follow:
+
+- Any PR with the priority label can get the 192 GiB budget, whether or not it needs it.
+- A priority build is not guaranteed 192 GiB. Ordinary PR runners also offer the priority
+  class, so it can land on a 128 GiB guest (unlikely while ordinary builds are waiting), and
+  so can a priority-only guest started without room for the larger budget, or replayed from a
+  pending registration. A cold build that does is stopped at the ordinary budget.
+
 Cheap free-space/inode checks and phase observations run every two seconds.
 Allocated disk is measured by one bounded whole-instance scan at most every
-five minutes, with a two-minute scan deadline; slow scans do not block the cheap
+five minutes, with a three-minute scan deadline; slow scans do not block the cheap
 checks. Scanner diagnostics cannot fill an unread pipe. A failed scan retains
 the last verified value and its original timestamp, with its error and age
 reported explicitly. A scan that reports a total after `du` met vanishing or unreadable files (exit 1)

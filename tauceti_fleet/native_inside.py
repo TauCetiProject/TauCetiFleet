@@ -24,11 +24,22 @@ SHARED_TREE_HOLD_MAX = 3600
 # cache-backed PR builds already peaked at 43 GiB. Host free space and inodes stay
 # checked separately every two seconds.
 DISK_BUDGET_GIB = 128
+# A priority-only PR guest's budget, chosen by the host at launch (never by guest input) and
+# passed to this bootstrap as TAUCETI_NATIVE_DISK_BUDGET_GIB, which the runner's environment omits. A cold build after a Mathlib bump
+# (159,599 Lake jobs) reached 127.8 GiB at about 92% of its jobs on 26 Dec 2026, so such builds
+# run with the priority label, and its guests get room for the whole build.
+PRIORITY_DISK_BUDGET_GIB = 192
+DISK_BUDGETS_GIB = (DISK_BUDGET_GIB, PRIORITY_DISK_BUDGET_GIB)
 # Full roots contain tens of thousands of cache artifacts. A healthy populated
 # runner already takes ~6s to scan; a 10s wall deadline fails under ordinary I/O
-# contention. Space/inode headroom remains checked every two seconds below.
+# contention. A 120 GiB root took 80 to 118 s at host load 220 to 450 and three
+# 120 s timeouts retired a cold build (26 Dec 2026). Each scan starts 300 s
+# after the previous one started, and the two-second poll enforces the deadline, so a scan
+# killed at 180 s usually leaves about two minutes before the next one (less if a
+# poll is delayed); scans never overlap.
+# Space/inode headroom remains checked every two seconds below.
 DISK_SCAN_INTERVAL = 300
-DISK_SCAN_TIMEOUT = 120
+DISK_SCAN_TIMEOUT = 180
 DISK_SCAN_FAILURES = 3
 
 
@@ -135,9 +146,16 @@ def pressure():
         broker.run(int(os.environ['TAUCETI_NATIVE_PRESSURE_FD']), listener)
 
 
+def disk_budget_gib(environment=None):
+    """The host's budget for this instance; anything but a known value is the ordinary one."""
+    value = (os.environ if environment is None else environment).get('TAUCETI_NATIVE_DISK_BUDGET_GIB', '')
+    return int(value) if value in {str(budget) for budget in DISK_BUDGETS_GIB} else DISK_BUDGET_GIB
+
+
 class DiskUsage:
     """One bounded scan at a time; polling never blocks cheap resource checks."""
-    def __init__(self):
+    def __init__(self, budget_gib=DISK_BUDGET_GIB):
+        self.budget_bytes = budget_gib * 1024**3
         self.child = None
         self.lock = threading.Lock()
         self.next_scan = 0
@@ -215,7 +233,7 @@ class DiskUsage:
                     disk_scan_failures=self.failures, disk_scan_seconds=self.scan_seconds,
                     disk_scan_partial_total=self.partial_scans, disk_scan_partial_streak=self.partial_streak,
                     disk_scan_timeout_seconds=DISK_SCAN_TIMEOUT, disk_scan_interval_seconds=DISK_SCAN_INTERVAL,
-                    disk_budget_bytes=DISK_BUDGET_GIB * 1024**3)
+                    disk_budget_bytes=self.budget_bytes)
 
     def close(self):
         with self.lock:
@@ -255,7 +273,7 @@ def measure_progress(stop, usage):
             reason = 'host disk headroom'
         elif disk.f_favail == 0:
             reason = 'host inode exhaustion'
-        elif usage.allocated is not None and usage.allocated > DISK_BUDGET_GIB * 1024**3:
+        elif usage.allocated is not None and usage.allocated > usage.budget_bytes:
             reason = 'native disk budget'
         elif usage.failures >= DISK_SCAN_FAILURES:
             reason = 'disk usage monitor unavailable'
@@ -297,7 +315,7 @@ def boot():
     pressure_fd = int(os.environ['TAUCETI_NATIVE_PRESSURE_FD'])
     receiver = subprocess.Popen([sys.executable, __file__, 'pressure-loop'], pass_fds=(pressure_fd,))
     stop = threading.Event()
-    usage = DiskUsage()
+    usage = DiskUsage(disk_budget_gib())
     sampler = threading.Thread(target=progress, args=(stop, usage), daemon=True)
     sampler.start()
     try:
@@ -307,6 +325,7 @@ def boot():
         # credentials out of the host's world-readable process command lines.
         environment = dict(os.environ, HOME='/home/runner', ACTIONS_RUNNER_INPUT_JITCONFIG=jit)
         environment.pop('TAUCETI_NATIVE_PRESSURE_FD', None)
+        environment.pop('TAUCETI_NATIVE_DISK_BUDGET_GIB', None)
         runner = subprocess.Popen(['/usr/sbin/runuser', '-u', 'runner', '--', './run.sh'],
                                   cwd='/opt/actions-runner', env=environment)
         while runner.poll() is None:

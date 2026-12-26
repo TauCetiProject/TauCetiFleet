@@ -189,6 +189,41 @@ class DiskMonitor(unittest.TestCase):
                 self.assertTrue(stop.is_set())
                 self.assertEqual(json.loads((Path(directory)/'native-resource-error.json').read_text())['reason'], reason)
 
+    def test_the_host_chosen_budget_applies_and_guest_values_cannot_raise_it(self):
+        self.assertEqual(inside.disk_budget_gib({}), inside.DISK_BUDGET_GIB)
+        self.assertEqual(inside.disk_budget_gib(dict(TAUCETI_NATIVE_DISK_BUDGET_GIB="192")), 192)
+        for value in ("1000", "192.0", " 192", "-1", ""):
+            self.assertEqual(inside.disk_budget_gib(dict(TAUCETI_NATIVE_DISK_BUDGET_GIB=value)), inside.DISK_BUDGET_GIB)
+        for budget, stopped in ((inside.DISK_BUDGET_GIB, True), (inside.PRIORITY_DISK_BUDGET_GIB, False)):
+            with self.subTest(budget=budget), tempfile.TemporaryDirectory() as directory, patch.object(inside, 'LINK', Path(directory)), patch.object(inside, 'WORK', Path(directory)):
+                stop = threading.Event()
+                monitor = inside.DiskUsage(budget)
+                # Between the two budgets: a cold Mathlib-bump build reached 127.8 GiB at 92% (26 Dec 2026).
+                monitor.allocated = 140 * GIB
+                disk = SimpleNamespace(f_bavail=100, f_frsize=GIB, f_favail=100)
+                with patch.object(stop, 'wait', side_effect=[False, True]), patch.object(monitor, 'poll'), patch.object(inside.os, 'statvfs', return_value=disk):
+                    inside.measure_progress(stop, monitor)
+                self.assertEqual(stop.is_set(), stopped)
+                self.assertEqual(json.loads((Path(directory)/'native-progress.json').read_text())['disk_budget_bytes'], budget * GIB)
+
+    def test_a_slow_scan_under_heavy_load_is_not_a_failure(self):
+        # A 120 GiB root took up to 118 s at load 220 to 450, and runs past 120 s timed out.
+        child = Mock(pid=42)
+        child.poll.side_effect = [None, 0]
+        child.communicate.return_value = ('12345\t/\n', None)
+        monitor = inside.DiskUsage()
+        with patch.object(inside.subprocess, 'Popen', return_value=child), patch.object(inside.time, 'monotonic', return_value=0) as clock:
+            monitor.poll()
+            clock.return_value = 150
+            monitor.poll()
+            child.kill.assert_not_called()
+            clock.return_value = 170
+            monitor.poll()
+        self.assertEqual((monitor.allocated, monitor.failures), (12345, 0))
+        self.assertEqual(inside.DISK_SCAN_TIMEOUT, 180)
+        # The schedule leaves room after a scan killed at the deadline (nominally two minutes).
+        self.assertGreaterEqual(inside.DISK_SCAN_INTERVAL - inside.DISK_SCAN_TIMEOUT, 120)
+
     def test_native_observation_discounts_only_clean_file_cache(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(native, 'CGROUP_ROOT', Path(directory)):
             group = Path(directory)/'native'

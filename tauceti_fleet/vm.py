@@ -584,7 +584,9 @@ def _start(config):
     # Before the space check, so a leftover staging disk is reclaimed first.
     remove_warm_disk(config)
     startup_disk = native_runner.DISK_START_GIB if config.get("_ci_backend") == native_runner.RUNTIME else disk_startup_gib(config)
-    if shutil.disk_usage(disk_root()).free < startup_disk * 1024**3:
+    # One reading for both this minimum and a priority-only guest's larger budget below.
+    free = shutil.disk_usage(disk_root()).free
+    if free < startup_disk * 1024**3:
         raise FleetError("Insufficient free space on the guest overlay filesystem for another guest")
     registration = slot_file(config, "ci-registration.json")
     intent = read(registration, {}) if config.get("ci_broker_url") else {}
@@ -602,6 +604,16 @@ def _start(config):
     # registration keeps the choice it was requested with, so the broker can replay it.
     priority_only = (bool(intent.get("priority_only")) if intent else bool(config.get("ci_priority_only"))) and (
         "pr" in config["ci_kinds"] and config.get("ci_slot_runner_group_id") is None)
+    # A priority-only native guest gets the larger disk budget when the host has room for it
+    # now. A new registration without the room is an ordinary one; a pending priority-only
+    # registration keeps its class for the broker's replay, with the ordinary budget.
+    large_disk = False
+    if priority_only and config.get("_ci_backend") == native_runner.RUNTIME:
+        large_disk = free >= native_runner.PRIORITY_START_GIB * 1024**3
+        if not large_disk:
+            event("ci_priority_disk_unavailable", slot=config.get("ci_slot", 0), replayed=bool(intent),
+                  required_gib=native_runner.PRIORITY_START_GIB)
+            priority_only = bool(intent)
     config = dict(config, ci_priority_only=priority_only)
     if config.get("ci_broker_url"):
         # Keep the request identity across lost replies and controller restarts.
@@ -625,7 +637,8 @@ def _start(config):
                 except (FleetError, OSError) as exc:
                     # The shared tree is an optimisation: a job without one takes today's path.
                     event("ci_shared_tree_unavailable", reason=str(exc)[:200])
-            runtime_fields = native_runner.stage(directory, jit, infra=infra, shared_tree=shared_tree)
+            runtime_fields = native_runner.stage(directory, jit, infra=infra, shared_tree=shared_tree,
+                                                  large_disk=large_disk)
         else:
             run(
                 [
