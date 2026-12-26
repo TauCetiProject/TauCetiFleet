@@ -44,6 +44,7 @@ class PRGuestFit(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         vm._scan_budget.update(anchor=None, spent=0.0, controller=False)
+        vm._unit_groups.clear()
         # tauchonki: 96 CPUs and 125 GiB, so PR guests get 96 vCPUs and 112 GiB, and the workers'
         # reserve with CI busy is about 20 GiB. Its PR slot is a shared VM slot that also advertises
         # staging (no staging reservation), beside a protected nightly slot.
@@ -459,6 +460,82 @@ class PRGuestFit(unittest.TestCase):
         with patch.object(vm, "pr_fit_room", side_effect=ValueError("worst-file RSS measurement has not been installed")):
             self.assertEqual(vm.pr_guest_refit(config), config)
 
+    def test_the_pre_fit_queries_are_made_once_per_pass(self):
+        # 28 PR slots deferring in one pass on slow but successful systemd: the CI slice and the
+        # booting control guest are each looked up once, not once per slot.
+        self.booting_control_guest()
+        calls = []
+
+        def run(argv, check=False, timeout=30):
+            calls.append(argv[3])
+            return subprocess.CompletedProcess(argv, 0, "/no/such/group\n", "")
+
+        with patch.object(vm, "run", side_effect=run), \
+                patch.object(vm, "control_boot_reservation", REAL_CONTROL_BOOT_RESERVATION):
+            vm.peer_scan_pass()
+            for _ in range(28):
+                vm.start_memory_available()
+                vm.control_boot_reservation()
+                vm.control_boot_reservation(fit=True)
+        self.assertEqual(sorted(calls), ["booting.service", "tauceti-fleet-ci.slice"])
+
+    def test_an_empty_or_missing_ci_slice_is_looked_up_once_per_pass(self):
+        for stdout in ("\n", "/gone\n"):
+            calls = []
+
+            def run(argv, check=False, timeout=30):
+                calls.append(argv[3])
+                return subprocess.CompletedProcess(argv, 0, stdout, "")
+
+            with patch.object(vm, "run", side_effect=run):
+                vm.peer_scan_pass()
+                for _ in range(3):
+                    with self.assertRaises(OSError):
+                        REAL_CI_CEILING()
+                    self.assertIsNone(vm.start_memory_available())
+            self.assertEqual(calls, ["tauceti-fleet-ci.slice"])
+
+    def test_a_timed_out_slice_lookup_still_fails_main_s_start_check(self):
+        with patch.object(vm, "run", side_effect=store.FleetError("systemctl timed out after 30s")):
+            vm.peer_scan_pass()
+            for _ in range(2):
+                with self.assertRaises(store.FleetError):
+                    vm.start_memory_available()
+
+    def test_either_ceiling_read_that_succeeds_is_used(self):
+        config = self.fitted(68)
+        for reads in ([OSError("memory.stat"), ceiling(30)], [ceiling(30), OSError("memory.stat")]):
+            with (patch.object(capabilities, "resources", return_value=dict(self.caps, memory_available=68 * GIB)),
+                  patch.object(vm, "ci_ceiling", side_effect=reads),
+                  patch.object(vm, "untouched_by_peer", side_effect=peers(0))):
+                with self.assertRaisesRegex(store.FleetError, "launch withheld"):
+                    vm.pr_guest_refit(config)
+
+    def test_a_fleet_error_measuring_at_launch_time_keeps_the_approved_shape(self):
+        config = self.fitted(68)
+        with patch.object(vm, "control_boot_reservation", side_effect=store.FleetError("Invalid state file vm.json")):
+            self.assertEqual(vm.pr_guest_refit(config), config)
+        with patch.object(vm, "pr_fit_room", side_effect=store.FleetError("Invalid state file vm.json")):
+            self.assertEqual(vm.pr_guest_refit(config), config)
+
+    def test_the_fit_reserves_booting_control_guests_by_guest_ram(self):
+        # An 8 GiB queue-control guest charged 5 GiB, 2 GiB of it anonymous (1 GiB of that
+        # QEMU's own allowance at most 2 GiB) and 3 GiB of file cache. The shared start check
+        # keeps main's arithmetic (8 - 5); the fit counts guest RAM only (8 - (2 - 2)).
+        self.booting_control_guest()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "boot").mkdir()
+            (root / "boot/memory.current").write_text(str(5 * GIB))
+            (root / "boot/memory.stat").write_text(f"anon {2 * GIB}\nfile {3 * GIB}\n")
+            real = Path
+            with (patch.object(vm, "run", return_value=subprocess.CompletedProcess([], 0, "/boot\n", "")),
+                  patch.object(vm, "control_boot_reservation", REAL_CONTROL_BOOT_RESERVATION),
+                  patch.object(vm, "Path", side_effect=lambda *a: root if a == ("/sys/fs/cgroup",) else real(*a))):
+                vm.peer_scan_pass(controller=False)
+                self.assertEqual(vm.control_boot_reservation(), 3 * GIB)
+                self.assertEqual(vm.control_boot_reservation(fit=True), 8 * GIB)
+
     def test_every_fit_in_a_controller_pass_shares_one_scan_budget(self):
         for index in range(2, 22):
             store.atomic(vm.slot_file(dict(ci_slot=index), "vm.json"),
@@ -500,13 +577,15 @@ class PRGuestFit(unittest.TestCase):
                   patch.object(vm, "Path", side_effect=lambda *a: root if a == ("/sys/fs/cgroup",) else real(*a))):
                 self.assertEqual(REAL_CI_CEILING(), (100 * GIB, 50 * GIB))
                 (parent / "memory.max").write_text("max")
-                self.assertIsNone(REAL_CI_CEILING())
+                self.assertIsNone(REAL_CI_CEILING())  # Counters are read afresh; the lookup is cached.
             for result in (subprocess.CompletedProcess([], 1, "", ""), subprocess.CompletedProcess([], 0, "\n", "")):
                 # A failed query, and a slice with no control group: unreadable, not unbounded.
+                vm.peer_scan_pass(controller=False)  # A new pass looks the slice up again.
                 with patch.object(vm, "run", return_value=result):
                     with self.assertRaises(OSError):
                         REAL_CI_CEILING()
             # A listed slice whose cgroup has gone is unreadable, not unbounded.
+            vm.peer_scan_pass(controller=False)
             with (patch.object(vm, "run", return_value=subprocess.CompletedProcess([], 0, "/a/gone\n", "")),
                   patch.object(vm, "Path", side_effect=lambda *a: root if a == ("/sys/fs/cgroup",) else real(*a))):
                 with self.assertRaises(OSError):
@@ -668,6 +747,7 @@ class PRGuestFit(unittest.TestCase):
                     raise store.FleetError("systemctl timed out after 5s")
                 return show(argv, check)
 
+            vm.peer_scan_pass(controller=False)  # In a later pass.
             with patch.object(vm, "run", side_effect=slow):
                 self.assertEqual(vm.untouched_guest_bytes(1), (64 + 8 + 16) * GIB)
 
