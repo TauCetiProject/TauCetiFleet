@@ -7,7 +7,7 @@ import re
 import signal
 import socket
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from . import ci_priority, lean_pressure, lean_statistics
 from .store import FleetError, atomic, read, state_dir
@@ -41,12 +41,17 @@ RELIEF_GAP_SECONDS = 60
 # worker and CI compilers compete on equal terms again, as without relief, and CI no
 # longer takes every freed GiB first while a round's build waits.
 RELIEF_WORKER_WAIT_SECONDS = 180
-# The hold lapses for this long whenever RAM is below the workers' (two-file) margin and no
-# compiler runs on the host or in any guest: then no worker can start and nothing will free
-# RAM, so holding would stall both sides until lean_pressure.MAX_WAIT_SECONDS (ref-568).
-# The margin stays one-file for the whole window, because guest compilers poll for it every
-# few seconds and re-check it after their broker grants a start.
+# The hold lapses for this long whenever the workers' RAM is below their (two-file) margin
+# and no compiler runs on the host or in any guest: then no worker can start and nothing will
+# free RAM, so holding would stall both sides until lean_pressure.MAX_WAIT_SECONDS (ref-568).
+# The margin stays one-file for the whole window and for this long after each start it
+# admits, because guest compilers poll for it every few seconds and re-check it after their
+# broker grants a start. It admits one compiler start per this many seconds.
 IDLE_RELIEF_SECONDS = 10
+# A guest reporting running compilers keeps the hold only while its compilers show progress
+# (a start or finish) within this long. Its statistics are its own claim, and a descendant
+# holding an exited compiler's socket would otherwise keep the hold until the wait limit.
+GUEST_RUNNING_TRUST_SECONDS = 600
 # Compiler starts admitted within this window count against the RAM they will
 # allocate, since a just-started compiler has not allocated yet.
 RAMP_SECONDS = 0.25
@@ -119,6 +124,12 @@ class Publisher:
         # Per guest: monotonic start and last sighting of its unbroken compiler backlog.
         self.backlog_since = {}
         self.backlog_seen = {}
+        # Idle relief (Publisher.idle_relief): when it lapses, and its last start.
+        self.idle_relief_until = -math.inf
+        self.idle_start_at = -math.inf
+        # Per guest: monotonic time its statistics last showed a compiler start or finish,
+        # or none running.
+        self.remote_progress_at = {}
         try:
             saved = read(state_dir() / "lean-statistics.json", {})
             if not isinstance(saved, dict):
@@ -230,24 +241,13 @@ class Publisher:
         worker_wait = self.worker_oldest_wait()
         # Unknown worker waits (no collector) also suspend relief.
         workers_waiting_long = worker_wait is None or worker_wait >= RELIEF_WORKER_WAIT_SECONDS
-        if workers_waiting_long and worker_wait is not None and available < ci_priority.headroom(total):
-            if self.compilers_idle():
-                self.idle_relief_until = time.monotonic() + IDLE_RELIEF_SECONDS
-            if time.monotonic() < getattr(self, "idle_relief_until", -math.inf):
-                workers_waiting_long = False
         relieved = 0
         starved = 0
         for path in list(self.remote_statistics):
             if Path(path) not in paths and (path not in owned if owned is not None else not status):
                 self.archive_statistics(path)
         for path in set(self.clients) - paths:
-            self.clients.pop(path).close()
-            self.pending.pop(path, None)
-            self.buffers.pop(path, None)
-            self.granted.pop(path, None)
-            self.granted_at.pop(path, None)
-            self.backlog_since.pop(path, None)
-            self.backlog_seen.pop(path, None)
+            self.drop(path)
             if owned is not None and str(path) not in owned:
                 self.archive_statistics(str(path))
         ordered = sorted(paths)
@@ -255,42 +255,26 @@ class Publisher:
             self.turn = (self.turn + 1) % len(ordered)
             ordered = ordered[self.turn :] + ordered[: self.turn]
         ordered.sort(key=lambda path: path not in staging_paths)
+        # Read every guest's requests and statistics before deciding anything from them.
+        for path in ordered:
+            try:
+                self.receive(path)
+            except OSError:
+                # A slow or hostile guest cannot stall the other guests.
+                self.drop(path)
         now = time.monotonic()
+        idle_relief, idle_start = (self.idle_relief(now) if workers_waiting_long and worker_wait is not None
+                                   else (False, False))
+        if idle_relief:
+            workers_waiting_long = False
         # A brief ramp allowance covers compilers which were just admitted but
         # have not allocated yet. It reserves no physical CPUs or guest RAM.
         self.recent = [at for at in self.recent if now - at < RAMP_SECONDS]
         floor = ci_priority.headroom(total, staging=True)
         for path in ordered:
+            if path not in self.clients:
+                continue
             try:
-                if path not in self.clients:
-                    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                    self.clients[path] = client
-                    client.settimeout(0.001)
-                    client.connect(str(path))
-                try:
-                    chunk = self.clients[path].recv(4096)
-                    if not chunk:
-                        raise OSError("guest disconnected")
-                    buffer = self.buffers.get(path, b"") + chunk
-                    if len(buffer) > 8192:
-                        raise OSError("oversized admission request")
-                    while b"\n" in buffer:
-                        request, buffer = buffer.split(b"\n", 1)
-                        if request.startswith(b"S"):
-                            self.observe_statistics(str(path), request[1:])
-                            continue
-                        fields = request.split(b":")
-                        if (
-                            len(fields) not in (1, 2)
-                            or any(not f.isdigit() for f in fields)
-                            or len(fields[0]) > 18
-                            or len(fields[-1]) > 18
-                        ):
-                            raise OSError("invalid admission request")
-                        self.pending[path] = (int(fields[0]), min(256, int(fields[1])) if len(fields) == 2 else 1)
-                    self.buffers[path] = buffer
-                except TimeoutError:
-                    pass
                 request, waiting = self.pending.get(path, (0, 0))
                 staging = path in staging_paths
                 backlog = self.backlog(path, request or self.reported_waiting(path), now)
@@ -306,6 +290,10 @@ class Publisher:
                 credits = max(0, window_starts(available, headroom, floor) - len(self.recent))
                 if not staging and value["cpu_percent"] > lean_pressure.CPU_LIMIT_PERCENT:
                     credits = 0
+                if one_file and idle_relief:
+                    # Idle relief admits one compiler at a time, and only while none runs:
+                    # it only has to restart progress.
+                    credits = min(credits, 1) if idle_start else 0
                 unacknowledged = request != self.granted.get(path) or now - self.granted_at.get(path, 0) >= 2
                 permit = request if credits and request and unacknowledged else 0
                 remaining = sum(bool(self.pending.get(p, (0, 0))[0]) for p in ordered[ordered.index(path) :]
@@ -318,18 +306,14 @@ class Publisher:
                     self.granted[path] = permit
                     self.granted_at[path] = now
                     self.recent.extend([now] * starts)
+                    if one_file and idle_relief:
+                        # Keep the one-file margin while the admitted compiler re-checks it.
+                        self.idle_start_at = now
+                        idle_start = False
+                        self.idle_relief_until = max(self.idle_relief_until, now + IDLE_RELIEF_SECONDS)
             except OSError:
-                # A slow or hostile guest cannot stall the other guests. Close
-                # after a partial frame too; the receiver discards that frame.
-                client = self.clients.pop(path, None)
-                if client:
-                    client.close()
-                self.buffers.pop(path, None)
-                self.pending.pop(path, None)
-                self.granted.pop(path, None)
-                self.granted_at.pop(path, None)
-                self.backlog_since.pop(path, None)
-                self.backlog_seen.pop(path, None)
+                # Close after a partial frame too; the receiver discards that frame.
+                self.drop(path)
         if time.time() - getattr(self, "reported_at", 0) >= 1:
             atomic(
                 state_dir() / "lean-host-pressure.json",
@@ -417,6 +401,82 @@ class Publisher:
             }
             atomic(state_dir() / "lean-statistics-report.json", report)
 
+    def receive(self, path):
+        """Connect to a guest and read its pending admission request and statistics."""
+        if path not in self.clients:
+            client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.clients[path] = client
+            client.settimeout(0.001)
+            client.connect(str(path))
+        try:
+            chunk = self.clients[path].recv(4096)
+        except TimeoutError:
+            return
+        if not chunk:
+            raise OSError("guest disconnected")
+        buffer = self.buffers.get(path, b"") + chunk
+        if len(buffer) > 8192:
+            raise OSError("oversized admission request")
+        while b"\n" in buffer:
+            request, buffer = buffer.split(b"\n", 1)
+            if request.startswith(b"S"):
+                self.observe_statistics(str(path), request[1:])
+                continue
+            fields = request.split(b":")
+            if (
+                len(fields) not in (1, 2)
+                or any(not f.isdigit() for f in fields)
+                or len(fields[0]) > 18
+                or len(fields[-1]) > 18
+            ):
+                raise OSError("invalid admission request")
+            self.pending[path] = (int(fields[0]), min(256, int(fields[1])) if len(fields) == 2 else 1)
+        self.buffers[path] = buffer
+
+    def drop(self, path):
+        client = self.clients.pop(path, None)
+        if client:
+            client.close()
+        for state in (self.pending, self.buffers, self.granted, self.granted_at, self.backlog_since, self.backlog_seen):
+            state.pop(path, None)
+
+    def idle_relief(self, now):
+        """Whether the hold for waiting workers lapses because no compiler can start or will free RAM,
+        and whether it may admit a compiler now.
+
+        The hold lapses while a worker compiler's wrapper sees less RAM than its (two-file)
+        margin in the workers' slice and no compiler runs (compilers_idle), and for
+        IDLE_RELIEF_SECONDS after. It admits a start only while no compiler runs, at most one
+        per IDLE_RELIEF_SECONDS, by when the guest's statistics show the last one running.
+        """
+        workers = self.worker_memory()
+        if workers is None or workers[1] >= ci_priority.headroom(workers[0]):
+            return False, False
+        idle = self.compilers_idle(now)
+        if idle:
+            self.idle_relief_until = max(self.idle_relief_until, now + IDLE_RELIEF_SECONDS)
+        lapsed = now < self.idle_relief_until
+        return lapsed, lapsed and idle and now - self.idle_start_at >= IDLE_RELIEF_SECONDS
+
+    def worker_memory(self):
+        """(total, available) RAM as a worker compiler's wrapper measures it, or None when unknown.
+
+        This publisher runs in the CI slice, whose own MemoryMax can bind before the ceiling
+        the slices share; the wrappers measure the workers' slice and its ancestors.
+        """
+        try:
+            relative = next(
+                line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines() if line.startswith("0::")
+            )
+            group = PurePosixPath(relative)
+            parent = next(p for p in (group, *group.parents) if p.name == "tauceti-fleet.slice")
+            workers = parent / "tauceti-fleet-workers.slice"
+            if not (Path("/sys/fs/cgroup") / str(workers).lstrip("/") / "memory.current").is_file():
+                return None
+            return lean_pressure.memory(str(workers))
+        except (OSError, ValueError, StopIteration, KeyError):
+            return None
+
     def reported_waiting(self, path):
         """Whether the guest's fresh statistics report compilers waiting to start.
 
@@ -460,18 +520,20 @@ class Publisher:
         return max(values, default=0.0)
 
     def worker_compilers_running(self):
-        """Worker compilers running now, from the last collector snapshot and legacy scan, or None when unknown."""
+        """Worker compilers running now, from the collector and the legacy scan, or None when unknown."""
         if not self.statistics:
             return None
-        values = [self.last_workers.get("running_now", 0), getattr(self, "legacy", {}).get("running", 0)]
+        values = [self.statistics.running(), getattr(self, "legacy", {}).get("running", 0)]
         return sum(v for v in values if type(v) is int and v > 0)
 
-    def compilers_idle(self):
+    def compilers_idle(self, now):
         """Whether no worker compiler runs and no connected guest's fresh statistics report one running.
 
         Unknown worker counts (no collector) count as running. A guest without fresh statistics
         (still booting, stopped, or an old guest) counts as idle: it would only make the
         hold last until the wait limit, and relief keeps the one-file margin either way.
+        Guest statistics are the guest's own claim, so a guest whose compilers have neither
+        started nor finished for GUEST_RUNNING_TRUST_SECONDS no longer keeps the hold.
         """
         if self.worker_compilers_running() != 0:
             return False
@@ -479,7 +541,8 @@ class Publisher:
             sample = self.remote_statistics.get(str(path))
             at = self.remote_statistics_times.get(str(path))
             if (isinstance(sample, dict) and type(at) in (int, float) and 0 <= time.time() - at <= TELEMETRY_SECONDS
-                    and sample.get("running_now", 0) > 0):
+                    and sample.get("running_now", 0) > 0
+                    and now - self.remote_progress_at.get(str(path), now) < GUEST_RUNNING_TRUST_SECONDS):
                 return False
         return True
 
@@ -511,6 +574,7 @@ class Publisher:
     def archive_statistics(self, path):
         previous = self.remote_statistics.pop(path, None)
         self.remote_statistics_times.pop(path, None)
+        self.remote_progress_at.pop(path, None)
         if previous:
             key = f"{path}@{float(previous['since']):.6f}"
             if key in self.archived_keys:
@@ -534,6 +598,9 @@ class Publisher:
             self.observe_admissions("ci", prior, sample)
             if prior.get("since") != sample["since"]:
                 self.archive_statistics(path)
+            if (path not in self.remote_progress_at or not sample["running_now"]
+                    or any(prior.get(k) != sample[k] for k in ("admitted", "completed"))):
+                self.remote_progress_at[path] = time.monotonic()
             self.remote_statistics[path] = sample
             self.remote_statistics_times[path] = time.time()
         except Exception:

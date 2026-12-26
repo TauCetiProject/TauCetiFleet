@@ -57,6 +57,28 @@ BINS = (
     86400,
 )
 REASONS = ("cpu", "ram", "cpu+ram", "signal", "admission")
+# How often the collector checks that each connection's process still runs.
+REAP_SECONDS = 1
+
+
+def process_start(pid, proc=Path("/proc")):
+    """Start time (clock ticks after boot) of the live process ``pid``; False once it has exited
+    or is a zombie; None when this process cannot tell (no visible /proc entry, another pid namespace).
+    """
+    if type(pid) is not int or pid <= 0:
+        return None
+    try:
+        stat = (proc / str(pid) / "stat").read_text()
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    except OSError:
+        return None
+    try:
+        # Fields after the parenthesised command name start at field 3 (state); starttime is field 22.
+        fields = stat[stat.rindex(")") + 2:].split()
+        return False if fields[0] in ("Z", "X") else int(fields[19])
+    except (ValueError, IndexError):
+        return None
 
 
 def empty():
@@ -210,6 +232,7 @@ class Collector:
         self.totals["oldest_wait"] = 0.0
         self.listener = None
         self.accept_after = 0.0
+        self.reaped_at = -math.inf
         self.listener_registered = False
 
     def listen(self):
@@ -239,6 +262,14 @@ class Collector:
             seen=False,
             pid=struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[0],
         )
+        state = self.clients[client]
+        # The peer connected moments ago, so a missing /proc entry means one this process cannot
+        # see (hidepid, another pid namespace): never reap such a connection. A visible zombie
+        # has already exited.
+        start = process_start(state["pid"])
+        if start is False and not Path(f"/proc/{state['pid']}").exists():
+            start = None
+        state["start"] = start
         self.totals["observed"] += 1
         self.selector.register(client, selectors.EVENT_READ, self.clients[client])
 
@@ -332,7 +363,29 @@ class Collector:
                 if client in self.clients:
                     self.finish(client)
 
+    def reap(self):
+        """Finish connections whose compiler has exited.
+
+        The socket is inherited across exec, so a descendant of an exited compiler can keep it
+        open, and EOF alone would count that compiler as running until the descendant exits.
+        """
+        if 0 <= self.now() - self.reaped_at < REAP_SECONDS:
+            return
+        self.reaped_at = self.now()
+        for client, state in list(self.clients.items()):
+            if state.get("start") is None:
+                continue
+            current = process_start(state["pid"])
+            if current is False or (current is not None and current != state["start"]):
+                self.finish(client)
+
+    def running(self):
+        """Compilers running now."""
+        self.reap()
+        return sum(s["phase"] == "run" for s in self.clients.values())
+
     def snapshot(self):
+        self.reap()
         now = self.now()
         value = json.loads(json.dumps(self.totals))
         for state in self.clients.values():

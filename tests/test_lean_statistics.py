@@ -143,6 +143,78 @@ p.exec_lean(Path(sys.argv[3]),[])
         self.assertGreaterEqual(row["wait_seconds"], 0.04)
         self.assertGreaterEqual(row["run_seconds"], 0.07)
 
+    def test_an_exited_compiler_stops_counting_while_a_descendant_holds_its_socket(self):
+        self.collector.listen()
+        holder = self.root / "holder.pid"
+        helper = self.root / "compiler"
+        # The compiler leaves a background descendant holding the inherited socket, and exits.
+        helper.write_text(f"#!/bin/sh\nsleep 30 &\necho $! > {holder}\nexit 0\n")
+        helper.chmod(0o755)
+        code = """import sys
+from pathlib import Path
+from tauceti_fleet import lean_pressure as p
+p.HOST_REQUIRED=Path(sys.argv[1])
+original=p.Path
+def paths(path):
+ if str(path)=='/usr/local/share/tauceti/lean-statistics.sock':return original(sys.argv[2])
+ return original(path)
+p.Path=paths
+p._TRACE=p.Trace()
+p._TRACE.event('run')
+p.exec_lean(Path(sys.argv[3]),[])
+"""
+        required = self.root / "required"
+        required.touch()
+        process = subprocess.Popen(["python3", "-c", code, str(required), str(self.collector.path), str(helper)])
+        self.collector.now = time.monotonic
+        try:
+            deadline = time.monotonic() + 10
+            seen = False
+            while time.monotonic() < deadline:
+                self.collector.poll()
+                running = self.collector.snapshot()["running_now"]
+                seen = seen or running == 1
+                if seen and process.poll() is not None and holder.exists() and holder.read_text().strip() \
+                        and running == 0:
+                    break
+                time.sleep(0.01)
+            self.assertTrue(seen)
+            row = self.collector.snapshot()
+            self.assertEqual((row["running_now"], row["admitted"], row["completed"]), (0, 1, 1))
+        finally:
+            process.wait(timeout=5)
+            if holder.exists() and holder.read_text().strip():
+                with contextlib.suppress(OSError):
+                    os.kill(int(holder.read_text()), 9)
+
+    def test_process_start_identifies_live_processes(self):
+        own = stats.process_start(os.getpid())
+        self.assertIsInstance(own, int)
+        self.assertEqual(stats.process_start(os.getpid()), own)
+        self.assertIsNone(stats.process_start(0))
+        child = subprocess.Popen(["true"])
+        # Exited but not yet waited for: a zombie, which holds no memory.
+        deadline = time.monotonic() + 5
+        while stats.process_start(child.pid) is not False and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertIs(stats.process_start(child.pid), False)
+        child.wait()
+        self.assertIs(stats.process_start(child.pid), False)
+
+    def test_reap_keeps_connections_it_cannot_identify_and_finishes_reused_pids(self):
+        a, b, s = self.connection()
+        self.phase(s, "run", 100)
+        self.assertIsInstance(s["start"], int)
+        c, d, unknown = self.connection()
+        self.phase(unknown, "run", 100)
+        unknown["start"] = None
+        unknown["pid"] = 2**22 + 1
+        # The connected process exited and its pid now names another process.
+        s["start"] -= 1
+        self.assertEqual(self.collector.running(), 1)
+        self.assertNotIn(a, self.collector.clients)
+        self.assertEqual(self.collector.totals["completed"], 1)
+
     def test_observer_failure_does_not_change_compiler_exit_or_output(self):
         trace = lean_pressure.Trace.__new__(lean_pressure.Trace)
         a, b = socket.socketpair()
