@@ -21,6 +21,11 @@ def ceiling(available_gib):
     return (CEILING_TOTAL, available_gib * GIB)
 
 
+def peers(untouched):
+    """A stand-in for vm.untouched_by_peer: one other guest with `untouched` bytes left to touch."""
+    return lambda slot, deadline=None: {0: untouched} if untouched else {}
+
+
 class PRGuestFit(unittest.TestCase):
     """A PR guest must not take the RAM the workers' admission reserve needs (ref-568, ref-569)."""
 
@@ -67,13 +72,15 @@ class PRGuestFit(unittest.TestCase):
             patch.object(vm.time, "monotonic", return_value=self.clock),
             patch.object(vm.time, "time", return_value=self.clock),
             patch.object(vm, "_start", side_effect=launch),
-            patch.object(vm, "untouched_guest_bytes", return_value=self.untouched),
+            patch.object(vm, "untouched_by_peer", side_effect=peers(self.untouched)),
             patch.object(vm, "event") as event,
         ):
             try:
                 value = vm.start(dict(config or self.config, ci_slot=1))
             finally:
                 self.events = [call.args[0] for call in event.call_args_list]
+                self.fitted_event = next((call.kwargs for call in event.call_args_list
+                                          if call.args[0] == "ci_pr_guest_fitted"), None)
                 self.clock += vm.CI_START_GAP_SECONDS  # The next call is past the start pacing interval.
         return launched[0] if value else None
 
@@ -221,7 +228,7 @@ class PRGuestFit(unittest.TestCase):
 
     def test_fitting_ignores_an_earlier_fit(self):
         config = dict(self.config, ci_slot=1, _ci_shape=dict(vcpus=27, memory_gib=32), _ci_fit={})
-        with patch.object(vm, "untouched_guest_bytes", return_value=0):
+        with patch.object(vm, "untouched_by_peer", side_effect=peers(0)):
             value = vm.pr_guest_fit(config, caps=dict(self.caps, memory_available=140 * GIB))
         self.assertNotIn("_ci_shape", value)
         self.assertEqual(value["_ci_fit"]["full_memory_gib"], 112)
@@ -230,12 +237,12 @@ class PRGuestFit(unittest.TestCase):
         with (
             patch.object(capabilities, "resources", return_value=dict(self.caps, memory_available=int(available * GIB))),
             patch.object(vm, "ci_ceiling", return_value=ceiling),
-            patch.object(vm, "untouched_guest_bytes", return_value=self.untouched),
+            patch.object(vm, "untouched_by_peer", side_effect=peers(self.untouched)),
         ):
             return capacity.guest_shape(vm.pr_guest_refit(config), self.caps)
 
     def fitted(self, available):
-        with patch.object(vm, "untouched_guest_bytes", return_value=0):
+        with patch.object(vm, "untouched_by_peer", side_effect=peers(0)):
             return vm.pr_guest_fit(dict(self.config, ci_slot=1), caps=dict(self.caps, memory_available=available * GIB))
 
     def test_refit_shrinks_to_memory_taken_during_registration(self):
@@ -275,7 +282,7 @@ class PRGuestFit(unittest.TestCase):
             patch.object(vm, "event"),
             patch.object(capabilities, "resources", return_value=dict(self.caps, memory_available=58 * GIB)),
             patch.object(vm, "ci_ceiling", return_value=UNBOUNDED),
-            patch.object(vm, "untouched_guest_bytes", return_value=0),
+            patch.object(vm, "untouched_by_peer", side_effect=peers(0)),
         ):
             value = vm._start(config)
         self.assertEqual((value["vcpus"], value["memory_gib"]), (29, 34))
@@ -284,18 +291,53 @@ class PRGuestFit(unittest.TestCase):
         argv = launches[0]
         self.assertEqual(argv[argv.index("-m") + 1], str(34 * 1024))
 
+    def test_a_withheld_launch_through_start_retires_its_registration_and_keeps_the_wait(self):
+        config = dict(self.fitted(68), ci_slot=1, machine_id="0123456789abcdef", ci_disk_gib=200,
+                      _ci_backend="vm")
+        (store.data_dir() / "images").mkdir(parents=True, exist_ok=True)
+        store.atomic(store.data_dir() / "images/prepared.json", {})
+        wait = vm.slot_file(config, "pr-fit-wait.json")
+        store.atomic(wait, dict(since=1.0, seen=2.0, ceiling=False))
+        launches = []
+
+        def run(argv, **kwargs):
+            if argv[:1] == ["systemd-run"]:
+                launches.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with (
+            patch.object(vm.shutil, "disk_usage", return_value=Mock(free=1024 * GIB)),
+            patch.object(github, "jit_config", return_value=(7, "jit")),
+            patch.object(github, "retire_runner") as retire,
+            patch.object(vm, "run", side_effect=run),
+            patch.object(vm, "executable", side_effect=lambda name: name),
+            patch.object(vm, "cloud_seed", return_value=Path("/no/seed")),
+            patch.object(vm, "event"),
+            patch.object(capabilities, "resources", return_value=dict(self.caps, memory_available=68 * GIB)),
+            # During registration the ceilings' headroom fell to 30 GiB.
+            patch.object(vm, "ci_ceiling", return_value=ceiling(30)),
+            patch.object(vm, "untouched_by_peer", side_effect=peers(0)),
+        ):
+            with self.assertRaisesRegex(store.FleetError, "launch withheld"):
+                vm._start(config)
+        self.assertEqual(launches, [])
+        retire.assert_called_once()
+        self.assertEqual(retire.call_args.args[1], 7)
+        self.assertIsNone(store.read(vm.slot_file(config, "vm.json")))
+        self.assertEqual(store.read(wait)["since"], 1.0)
+
     def test_refit_withholds_a_launch_the_ci_ceiling_cannot_hold(self):
         config = self.fitted(68)
         with self.assertRaisesRegex(store.FleetError, "launch withheld"):
             self.refit(config, 68, ceiling=ceiling(30))
 
     def test_refit_withholds_a_launch_whose_measured_ceiling_cannot_be_read_again(self):
-        with patch.object(vm, "untouched_guest_bytes", return_value=0), \
+        with patch.object(vm, "untouched_by_peer", side_effect=peers(0)), \
                 patch.object(vm, "ci_ceiling", return_value=ceiling(80)):
             config = vm.pr_guest_fit(dict(self.config, ci_slot=1), caps=dict(self.caps, memory_available=68 * GIB))
         with (patch.object(capabilities, "resources", return_value=dict(self.caps, memory_available=140 * GIB)),
               patch.object(vm, "ci_ceiling", side_effect=OSError("memory.stat: No such device")),
-              patch.object(vm, "untouched_guest_bytes", return_value=0)):
+              patch.object(vm, "untouched_by_peer", side_effect=peers(0))):
             with self.assertRaisesRegex(store.FleetError, "could not be measured"):
                 vm.pr_guest_refit(config)
 
@@ -322,15 +364,15 @@ class PRGuestFit(unittest.TestCase):
         # A peer that grows between the reads is then counted twice, not missed.
         order = []
 
-        def untouched(slot):
+        def untouched(slot, deadline=None):
             order.append("peers")
-            return 0
+            return {}
 
         def resources():
             order.append("free")
             return dict(self.caps, memory_available=120 * GIB)
 
-        with (patch.object(vm, "untouched_guest_bytes", side_effect=untouched),
+        with (patch.object(vm, "untouched_by_peer", side_effect=untouched),
               patch.object(capabilities, "resources", side_effect=resources),
               patch.object(vm, "ci_ceiling", side_effect=lambda: order.append("ceiling"))):
             vm.pr_guest_fit(dict(self.config, ci_slot=1))
@@ -339,13 +381,78 @@ class PRGuestFit(unittest.TestCase):
     def test_a_peer_returning_ram_between_the_reads_does_not_enlarge_the_fit(self):
         # A 48 GiB peer has 20 GiB left to touch, then free-page reporting returns 10 GiB of it
         # just before free memory is read: 30 GiB left to touch, as the second peer read shows.
-        with (patch.object(vm, "untouched_guest_bytes", side_effect=[20 * GIB, 30 * GIB]),
+        with (patch.object(vm, "untouched_by_peer", side_effect=[{0: 20 * GIB}, {0: 30 * GIB}]),
               patch.object(vm, "ci_ceiling", return_value=None)):
             room = vm.pr_fit_room(dict(self.config, ci_slot=1), 0, dict(self.caps, memory_available=88 * GIB))
-        with patch.object(vm, "untouched_guest_bytes", return_value=30 * GIB), \
+        with patch.object(vm, "untouched_by_peer", side_effect=peers(30 * GIB)), \
                 patch.object(vm, "ci_ceiling", return_value=None):
             settled = vm.pr_fit_room(dict(self.config, ci_slot=1), 0, dict(self.caps, memory_available=88 * GIB))
         self.assertEqual(room["workers"], settled["workers"])
+
+    def test_peers_are_bracketed_one_by_one(self):
+        # Peer 2 returns 20 GiB before free memory is read, and peer 3 touches 20 GiB after it:
+        # both scans total 20 GiB, but 40 GiB was still to be touched when free memory was read.
+        scans = [{2: 0, 3: 20 * GIB}, {2: 20 * GIB, 3: 0}]
+        with (patch.object(vm, "untouched_by_peer", side_effect=scans),
+              patch.object(vm, "ci_ceiling", return_value=None)):
+            room = vm.pr_fit_room(dict(self.config, ci_slot=1), 0, dict(self.caps, memory_available=100 * GIB))
+        with patch.object(vm, "untouched_by_peer", side_effect=peers(40 * GIB)), \
+                patch.object(vm, "ci_ceiling", return_value=None):
+            settled = vm.pr_fit_room(dict(self.config, ci_slot=1), 0, dict(self.caps, memory_available=100 * GIB))
+        self.assertEqual(room["workers"], settled["workers"])
+
+    def test_peer_scans_are_bounded_together(self):
+        guests = {index: dict(unit=f"g{index}.service", memory_gib=16, ci_kinds=["pr"]) for index in range(2, 12)}
+        for index, value in guests.items():
+            store.atomic(vm.slot_file(dict(ci_slot=index), "vm.json"), value)
+        clock = [0.0]
+        timeouts = []
+
+        def slow(argv, check=False, timeout=30):
+            # Every query hangs until its timeout.
+            timeouts.append(timeout)
+            clock[0] += timeout
+            raise store.FleetError("systemctl timed out")
+
+        with (patch.object(vm, "run", side_effect=slow), patch.object(vm.time, "monotonic", side_effect=lambda: clock[0]),
+              patch.object(vm, "ci_ceiling", return_value=None)):
+            room = vm.pr_fit_room(dict(self.config, ci_slot=1), 0, dict(self.caps, memory_available=400 * GIB))
+        self.assertLessEqual(sum(timeouts), vm.PR_PEER_SCAN_SECONDS)
+        # Peers left unread count their whole shape.
+        with patch.object(vm, "untouched_by_peer", side_effect=peers(10 * 16 * GIB)), \
+                patch.object(vm, "ci_ceiling", return_value=None):
+            whole = vm.pr_fit_room(dict(self.config, ci_slot=1), 0, dict(self.caps, memory_available=400 * GIB))
+        self.assertEqual(room["workers"], whole["workers"])
+
+    def test_a_ceiling_too_small_for_the_minimum_caps_it(self):
+        # A 48 GiB ceiling holds at most about 27 GiB of guest after its compiler margin and QEMU,
+        # even idle: the minimum is capped there instead of waiting for ever.
+        small = (48 * GIB, 48 * GIB)
+        self.assertIsNone(self.start(40, ceiling=small))
+        self.wait(40, vm.PR_MEMORY_DEFER_SECONDS - vm.CI_START_GAP_SECONDS, ceiling=small)
+        shape = self.start(40, ceiling=small)
+        self.assertEqual(shape["memory_gib"], 27)
+        self.assertLessEqual(shape["memory_gib"], vm.PR_MIN_MEMORY_GIB)
+        # The fitted event says the ceiling capped the minimum.
+        self.assertEqual(self.fitted_event["minimum_capped_by_ceiling"], True)
+        self.assertEqual(self.fitted_event["minimum_gib"], 27)
+        # Not below the floor, and no cap where the ceiling can hold the setting.
+        self.assertEqual(vm.pr_fit_minimum(self.config, dict(vcpus=96, memory_gib=112), dict(ceiling_cap=3)),
+                         (vm.PR_MIN_MEMORY_FLOOR_GIB, True))
+        self.assertEqual(vm.pr_fit_minimum(self.config, dict(vcpus=96, memory_gib=112), dict(ceiling_cap=90)),
+                         (vm.PR_MIN_MEMORY_GIB, False))
+
+    def test_refit_keeps_the_ceiling_when_the_host_probe_fails(self):
+        with patch.object(vm, "untouched_by_peer", side_effect=peers(0)), \
+                patch.object(vm, "ci_ceiling", return_value=ceiling(90)):
+            config = vm.pr_guest_fit(dict(self.config, ci_slot=1), caps=dict(self.caps, memory_available=68 * GIB))
+        self.assertEqual(capacity.guest_shape(config, self.caps)["memory_gib"], 44)
+        failed = dict(cpus=0, memory_total=0, memory_available=0, cgroup=None)
+        with (patch.object(capabilities, "resources", return_value=failed),
+              patch.object(vm, "ci_ceiling", return_value=ceiling(30)),
+              patch.object(vm, "untouched_by_peer", side_effect=peers(0))):
+            with self.assertRaisesRegex(store.FleetError, "launch withheld"):
+                vm.pr_guest_refit(config)
 
     def test_retries_that_fit_keep_a_due_wait_from_going_stale(self):
         self.assertIsNone(self.start(40))

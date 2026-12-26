@@ -203,11 +203,15 @@ class StartPacing(unittest.TestCase):
         self.assertEqual(vm.control_boot_reservation(), 0)
 
     def test_already_charged_ram_is_not_reserved_twice(self):
+        # 2 GiB of guest RAM touched and 3 GiB of qcow2 file cache charged: only the guest RAM
+        # counts as taken, so 6 GiB of the 8 GiB shape stays reserved.
         guest = dict(ci_kinds=["queue-control"], memory_gib=8, started_at=1, unit="booting.service")
         store.atomic(vm.slot_file(dict(ci_slot=1), "vm.json"), guest)
         original = Path.read_text
+        files = {"/sys/fs/cgroup/test-boot/memory.current": str(5 * 1024**3),
+                 "/sys/fs/cgroup/test-boot/memory.stat": f"anon {2 * 1024**3}\nfile {3 * 1024**3}\n"}
         def read_text(path, *args, **kwargs):
-            return str(2 * 1024**3) if str(path) == "/sys/fs/cgroup/test-boot/memory.current" else original(path, *args, **kwargs)
+            return files[str(path)] if str(path) in files else original(path, *args, **kwargs)
         with patch.object(vm, "run", return_value=subprocess.CompletedProcess([], 0, stdout="/test-boot\n")), patch.object(Path, "read_text", read_text):
             self.assertEqual(vm.control_boot_reservation(), 6 * 1024**3)
 

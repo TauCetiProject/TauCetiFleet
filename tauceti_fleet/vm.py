@@ -297,7 +297,9 @@ def control_boot_reservation():
 
     Their measured RSS can still be tiny immediately after launch. Counting
     their remaining shape prevents faster starts from overfilling the slice.
-    Already charged cgroup RAM is present in the measured slice usage.
+    Guest RAM already touched (QEMU's anonymous memory) is present in the measured
+    slice usage; host file cache charged to the guest is not guest RAM, and the slice's
+    measurement already counts its clean part as reclaimable.
     """
     reserved = 0
     for index in slots_in_use():
@@ -310,10 +312,8 @@ def control_boot_reservation():
             result = run(["systemctl", "--user", "show", value["unit"], "-p", "ControlGroup", "--value"], check=False)
             relative = (result.stdout or "").strip() if result.returncode == 0 else ""
             if relative:
-                try:
-                    charged = max(0, int((Path("/sys/fs/cgroup") / relative.lstrip("/") / "memory.current").read_text()))
-                except (OSError, ValueError):
-                    pass  # Unknown usage retains the full conservative reservation.
+                # Unknown usage (0) retains the full conservative reservation.
+                charged = guest_held_bytes(Path("/sys/fs/cgroup") / relative.lstrip("/"))
         reserved += max(0, value.get("memory_gib", 8) * 1024**3 - charged)
     return reserved
 
@@ -517,7 +517,9 @@ def start_memory_ok(config=None):
 # could not go to a busy host's runner instead. That check leaves out the other
 # guests' growth (the overcommit CI's guests already share): on tauchonki a warm idle
 # nightly guest's 62 GiB of untouched shape would otherwise keep the PR slot empty for
-# as long as it stays warm (112 GiB ceiling, 19 GiB compiler margin). The size is chosen at boot; an idle guest keeps it until its
+# as long as it stays warm (112 GiB ceiling, 19 GiB compiler margin). A ceiling too
+# small to hold the minimum even with nothing else running caps it at what it could
+# hold, at least PR_MIN_MEMORY_FLOOR_GIB (pr_fit_minimum), and the fitted event says so. The size is chosen at boot; an idle guest keeps it until its
 # job ends. Protected and reserved staging slots keep their shape. host.json
 # `ci_pr_min_memory_gib` (0 turns this off; otherwise at least PR_MIN_MEMORY_FLOOR_GIB)
 # and `ci_pr_memory_defer_seconds` override the defaults.
@@ -551,19 +553,30 @@ def pr_fit_scope(config):
                 and config.get("workers_enabled") and config.get("max_workers"))
 
 
-def untouched_guest_bytes(slot):
-    """RAM the other slots' live VM guests may still take: each shape less what its QEMU holds.
+def untouched_guest_bytes(slot, deadline=None):
+    """RAM the other slots' live VM guests may still take: see untouched_by_peer."""
+    return sum(untouched_by_peer(slot, deadline).values())
 
-    What a guest holds is its cgroup's charge less clean file cache, which MemAvailable
-    already counts as free. A small control guest still booting is left out, because
-    control_boot_reservation counts it; once online or busy it counts here. A guest whose
-    unit cannot be queried, or whose usage cannot be read, counts its whole shape: only a
-    unit with no control group has stopped. Up to PR_QEMU_OVERHEAD_GIB of the charge is
-    taken as QEMU's own, not guest RAM.
+
+# The longest the peer reads of one fit may take together (pr_fit_room reads every peer
+# twice). The controller pass waits on them under the start lock, and its worker
+# admission decision stands for at most host.ADMISSION_HOLD (180 s) after the last pass.
+PR_PEER_SCAN_SECONDS = 20
+
+
+def untouched_by_peer(slot, deadline=None):
+    """{slot: RAM its live VM guest may still take}: each shape less what its QEMU holds.
+
+    What a guest holds is its QEMU's anonymous memory (guest_held_bytes), less up to
+    PR_QEMU_OVERHEAD_GIB taken as QEMU's own. A small control guest still booting is
+    left out, because control_boot_reservation counts it; once online or busy it counts
+    here. A guest whose unit cannot be queried, or whose usage cannot be read, counts its
+    whole shape: only a unit with no control group has stopped. Past `deadline` (a
+    time.monotonic value) no more units are queried and the rest count whole shapes.
     """
     from . import native_runner
 
-    untouched = 0
+    untouched = {}
     for index in slots_in_use():
         if index == slot:
             continue
@@ -572,11 +585,14 @@ def untouched_guest_bytes(slot):
             continue
         if value.get("ci_kinds") in SMALL_CONTROL_KINDS and not (value.get("online_observed_at") or value.get("busy")):
             continue
-        try:
-            result = run(["systemctl", "--user", "show", value["unit"], "-p", "ControlGroup", "--value"],
-                         check=False, timeout=5)
-        except FleetError:
-            result = None  # Timed out: unknown, like a failed query.
+        remaining = 5 if deadline is None else min(5, deadline - time.monotonic())
+        result = None
+        if remaining > 0:
+            try:
+                result = run(["systemctl", "--user", "show", value["unit"], "-p", "ControlGroup", "--value"],
+                             check=False, timeout=remaining)
+            except FleetError:
+                result = None  # Timed out: unknown, like a failed query.
         relative = (result.stdout or "").strip() if result else ""
         if result and result.returncode == 0 and not relative:
             continue  # Not running: it holds nothing and will touch nothing.
@@ -584,7 +600,7 @@ def untouched_guest_bytes(slot):
         held = (guest_held_bytes(Path("/sys/fs/cgroup") / relative.lstrip("/"))
                 if result and result.returncode == 0 else 0)
         held = max(0, held - PR_QEMU_OVERHEAD_GIB * 1024**3)
-        untouched += max(0, value["memory_gib"] * 1024**3 - held)
+        untouched[index] = max(0, value["memory_gib"] * 1024**3 - held)
     return untouched
 
 
@@ -638,38 +654,57 @@ def ci_ceiling():
 def pr_fit_room(config, reserved, caps=None):
     """The room for a PR guest, in GiB of its RAM (see PR_MIN_MEMORY_GIB), as a dict.
 
-    `workers`: what fits beside the workers if every live VM guest touched all of its RAM.
-    `ceiling`: what fits under CI's hard memory ceilings on the same assumption, and
-    `ceiling_now`: what fits under them now, leaving the other guests' growth out (the
-    overcommit CI's guests already share); both None without a measurable ceiling, and
-    `ceiling_unreadable` True when a ceiling could not be read. `workers` is None when host
-    memory is unmeasurable. `reserved` is RAM promised to booting control guests. The other
-    guests are read before and after the free memory and the larger growth is taken, so a
-    guest growing or returning RAM between the reads never makes the room look bigger.
+    `workers`: what fits beside the workers if every live VM guest touched all of its RAM;
+    None when host memory is unmeasurable. `ceiling`: what fits under CI's hard memory
+    ceilings on the same assumption, and `ceiling_now`: what fits under them now, leaving
+    the other guests' growth out (the overcommit CI's guests already share).
+    `ceiling_cap`: what fits under them with nothing else running, the most a minimum can
+    be. All three None without a measurable ceiling; `ceiling_unreadable` True when one
+    could not be read. `reserved` is RAM promised to booting control guests. Each other
+    guest is read before and after the free memory and its larger growth taken, so a guest
+    growing or returning RAM between the reads never makes the room look bigger.
     """
     from .capabilities import GIB, resources
     from .host import WORKER_FOOTPRINT, worker_headroom
 
     slot = config.get("ci_slot", 0)
-    before = untouched_guest_bytes(slot)
+    deadline = time.monotonic() + PR_PEER_SCAN_SECONDS
+    before = untouched_by_peer(slot, deadline)
     caps = caps or resources()
     try:
         measured, unreadable = ci_ceiling(), False
     except (OSError, ValueError, KeyError):
         measured, unreadable = None, True
-    untouched = max(before, untouched_guest_bytes(slot))
-    room = dict(caps=caps, workers=None, ceiling=None, ceiling_now=None, ceiling_unreadable=unreadable)
-    if not caps.get("memory_total"):
-        return room
-    room["workers"] = int((caps["memory_available"] - reserved - untouched - worker_headroom(caps, ci_busy=True)
-                           - WORKER_FOOTPRINT) // GIB) - PR_QEMU_OVERHEAD_GIB
+    after = untouched_by_peer(slot, deadline)
+    untouched = sum(max(before.get(index, 0), after.get(index, 0)) for index in {*before, *after})
+    room = dict(caps=caps, workers=None, ceiling=None, ceiling_now=None, ceiling_cap=None,
+                ceiling_unreadable=unreadable)
+    if caps.get("memory_total"):
+        room["workers"] = int((caps["memory_available"] - reserved - untouched - worker_headroom(caps, ci_busy=True)
+                               - WORKER_FOOTPRINT) // GIB) - PR_QEMU_OVERHEAD_GIB
     if measured is not None:
         # CI's compiler gate under the ceilings: two worst-case files of the ceilings' own total.
         total, headroom = measured
-        now = headroom - reserved - int(total * (1 - lean_pressure.memory_limit(total) / 100))
+        margin = int(total * (1 - lean_pressure.memory_limit(total) / 100))
+        now = headroom - reserved - margin
+        room["ceiling_cap"] = int((total - margin) // GIB) - PR_QEMU_OVERHEAD_GIB
         room["ceiling_now"] = int(now // GIB) - PR_QEMU_OVERHEAD_GIB
         room["ceiling"] = int((now - untouched) // GIB) - PR_QEMU_OVERHEAD_GIB
     return room
+
+
+def pr_fit_minimum(config, full, room):
+    """(the least a PR guest gets, whether CI's ceilings capped it below the setting).
+
+    A ceiling too small to ever hold the configured minimum, even with nothing else
+    running, caps it at what it could hold (at least PR_MIN_MEMORY_FLOOR_GIB), so the slot
+    stays usable without booting a guest past the ceiling.
+    """
+    minimum = min(pr_fit_settings(config)[0], full["memory_gib"])
+    cap = room["ceiling_cap"]
+    if cap is not None and cap < minimum:
+        return max(PR_MIN_MEMORY_FLOOR_GIB, cap), True
+    return minimum, False
 
 
 def pr_fit_shape(full, memory):
@@ -698,14 +733,14 @@ def pr_guest_fit(config, reserved=0, *, caps=None):
     if room["workers"] is None:
         pr_fit_wait_clear(config)
         return config  # Unmeasurable memory does not change CI.
-    minimum, defer = pr_fit_settings(config)
+    defer = pr_fit_settings(config)[1]
     full = guest_shape(config, room["caps"])
     fits = room["workers"] if room["ceiling"] is None else min(room["workers"], room["ceiling"])
-    fit = pr_fit_record(full, room)
+    minimum, capped = pr_fit_minimum(config, full, room)
+    fit = pr_fit_record(full, room, minimum, capped)
     if fits >= full["memory_gib"]:
         pr_fit_wait_clear(config)
         return dict(config, _ci_fit=fit)
-    minimum = min(minimum, full["memory_gib"])
     memory = fits
     path = slot_file(config, "pr-fit-wait.json")
     wait = read(path, {})
@@ -760,27 +795,31 @@ def pr_guest_refit(config):
     room = pr_fit_room(config, control_boot_reservation())
     if room["ceiling_unreadable"] and fit.get("ceiling_spare_gib") is not None:
         raise FleetError("PR guest launch withheld: CI's memory ceiling could not be measured again")
-    if room["workers"] is None:
+    # Either measurement alone still bounds the guest: a failed host probe does not skip the ceiling.
+    terms = [value for value in (room["workers"], room["ceiling"]) if value is not None]
+    if not terms:
         return config
-    fits = room["workers"] if room["ceiling"] is None else min(room["workers"], room["ceiling"])
+    fits = min(terms)
     full = dict(vcpus=fit["full_vcpus"], memory_gib=fit["full_memory_gib"])
-    memory = min(guest_shape(config, room["caps"])["memory_gib"],
-                 max(min(pr_fit_settings(config)[0], full["memory_gib"]), fits))
+    minimum, capped = pr_fit_minimum(config, full, room)
+    current = guest_shape(config, room["caps"])["memory_gib"] if config.get("_ci_shape") else full["memory_gib"]
+    memory = min(current, max(minimum, fits))
     if room["ceiling_now"] is not None and room["ceiling_now"] < memory:
         # Where pr_guest_fit would defer: _start's failure path retires the registration,
         # and the slot's wait is kept for the retry.
         raise FleetError(f"PR guest launch withheld: {max(0, room['ceiling_now'])} GiB fits under CI's memory "
                          f"ceiling, the guest needs {memory} GiB")
-    if memory >= guest_shape(config, room["caps"])["memory_gib"]:
+    if memory >= current:
         return config
     print(f"PR guest refitted to {memory} GiB: {max(0, fits)} GiB fits now", flush=True)
-    return dict(config, _ci_shape=pr_fit_shape(full, memory), _ci_fit=pr_fit_record(full, room))
+    return dict(config, _ci_shape=pr_fit_shape(full, memory), _ci_fit=pr_fit_record(full, room, minimum, capped))
 
 
-def pr_fit_record(full, room):
+def pr_fit_record(full, room, minimum, capped):
     """The fit's figures, kept with the guest and its ci_pr_guest_fitted event."""
     return dict(full_vcpus=full["vcpus"], full_memory_gib=full["memory_gib"], spare_gib=room["workers"],
-                ceiling_spare_gib=room["ceiling"], ceiling_now_gib=room["ceiling_now"])
+                ceiling_spare_gib=room["ceiling"], ceiling_now_gib=room["ceiling_now"], minimum_gib=minimum,
+                minimum_capped_by_ceiling=capped)
 
 
 def pr_guest_launched(config, value):
