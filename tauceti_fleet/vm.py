@@ -371,14 +371,11 @@ def start(config):
                     atomic(path, dict(boot_id=boot, next_start_monotonic=now + remaining))
                     return {}
             from . import native_runner
-            # Only slots the fit could defer are paced after a deferral; the others measure
-            # as on main.
-            _shared_check["active"] = pr_fit_scope(config)
+            # Within a controller pass the slots share these lookups' outcomes (_shared_outcomes).
+            _shared_check["active"] = True
             try:
                 available = start_memory_available()
                 boot_reservation = control_boot_reservation()
-            except StartPaced:
-                return {}  # Paced: the slot retries next pass, as after a launch.
             finally:
                 _shared_check["active"] = False
             small_control = config.get("ci_kinds") in SMALL_CONTROL_KINDS
@@ -393,11 +390,9 @@ def start(config):
                           _ci_start_measured_available=measured_available, _ci_start_boot_reservation=boot_reservation)
             if native and config.get("ci_kinds") != ["infra"]:
                 config["ci_kinds"] = ["pr"]
-            _shared_check["active"] = pr_fit_scope(config)
+            _shared_check["active"] = True
             try:
                 memory_ok = start_memory_ok(config)
-            except StartPaced:
-                return {}
             finally:
                 _shared_check["active"] = False
             if not memory_ok:
@@ -405,10 +400,8 @@ def start(config):
                 return {}
             fitted = config if native else pr_guest_fit(config)
             if fitted is None:
-                # Also deferred without consuming the startup interval, but later slots in
-                # this pass make no new systemd queries for the shared check (StartPaced).
-                if _scan_budget.get("controller"):
-                    _scan_budget["deferred"] = True
+                # Also deferred without consuming the startup interval; later slots in this
+                # pass reuse the shared check's lookups (_shared_outcomes).
                 return {}
             config = fitted
 
@@ -626,18 +619,14 @@ UNQUERIED = "unqueried"
 PR_PEER_SCAN_PASS_DEADLINE_SECONDS = 120
 
 
-class StartPaced(Exception):
-    """The shared start check would query systemd after a PR fit deferred in this pass.
-
-    On main the first eligible slot launches and the start pacing then holds every later
-    slot in the pass before it measures anything. A fit deferral does not arm that pacing,
-    so without this each later slot would repeat the shared check's queries. start()
-    turns it into a paced return: the slot retries next pass, as after a launch.
-    """
-
-
-# Whether the shared start check is measuring (start sets it), so unit_group may pace it.
+# Whether the shared start check (every guest's, before the fit) is measuring: start sets it.
 _shared_check = dict(active=False)
+# The shared start check's lookups in this controller pass, failures and timeouts included.
+# On main the first eligible slot launches and the start pacing then holds the others
+# before they measure anything; a PR fit deferral does not arm that pacing, so every later
+# slot reuses these outcomes, applied as main applies them, rather than asking again.
+# No slot is skipped, and the pass makes no more lookups than main's.
+_shared_outcomes = {}
 
 
 def peer_scan_pass(*, controller=True):
@@ -648,8 +637,9 @@ def peer_scan_pass(*, controller=True):
     budget older than PR_PEER_SCAN_WINDOW_SECONDS restarts by itself. Starting a budget
     forgets every cached unit lookup.
     """
-    _scan_budget.update(anchor=time.monotonic(), spent=0.0, controller=controller, deferred=False)
+    _scan_budget.update(anchor=time.monotonic(), spent=0.0, controller=controller)
     _unit_groups.clear()
+    _shared_outcomes.clear()
     # Forget retired guests' paths: keep the slices' and the units slots still record.
     live = {CI_SLICE, REPAIR_SLICE}
     for index in slots_in_use():
@@ -688,6 +678,9 @@ def unit_group(unit, *, timeout=30, budgeted=False):
     to what is left; an unbudgeted one (main's start check) is always answered.
     """
     left = scan_budget_left()
+    shared = _shared_check["active"] and not budgeted and _scan_budget.get("controller")
+    if shared and unit in _shared_outcomes:
+        return _shared_outcomes[unit]
     if unit in _unit_groups:
         cached = _unit_groups[unit]
         if cached:
@@ -699,8 +692,6 @@ def unit_group(unit, *, timeout=30, budgeted=False):
                 return known
             return ""  # Still absent.
         # Never seen with a control group, so its absence cannot be checked: ask again.
-    if _shared_check["active"] and _scan_budget.get("deferred"):
-        raise StartPaced(unit)
     if budgeted:
         if left <= 0:
             return UNQUERIED
@@ -713,9 +704,13 @@ def unit_group(unit, *, timeout=30, budgeted=False):
     except FleetError:
         outcome = TIMED_OUT
     except OSError:
-        outcome = None  # systemctl could not be started (EAGAIN): a failed lookup.
+        if not budgeted:
+            raise  # The shared start check's error stands, as on main.
+        outcome = None  # systemctl could not be started (EAGAIN): a failed fit lookup.
     finally:
         _scan_budget["spent"] += max(0.0, time.monotonic() - now)
+    if shared:
+        _shared_outcomes[unit] = outcome
     if outcome not in (None, TIMED_OUT):
         _unit_groups[unit] = outcome
         if outcome:
@@ -945,7 +940,10 @@ def pr_guest_fit(config, reserved=None, *, caps=None):
     fit = pr_fit_record(full, room, minimum, capped)
     memory = fits
     path = slot_file(config, "pr-fit-wait.json")
-    wait = read(path, {})
+    try:
+        wait = read(path, {})
+    except FleetError:
+        wait = {}  # An unreadable wait is no wait: it never stops the start, and is rewritten.
     now = time.time()
     since, seen = wait.get("since"), wait.get("seen")
     fresh = not (type(since) in (int, float) and type(seen) in (int, float)
@@ -983,6 +981,10 @@ def pr_guest_fit(config, reserved=None, *, caps=None):
     return dict(config, _ci_shape=pr_fit_shape(full, min(memory, full["memory_gib"])), _ci_fit=fit)
 
 
+class LaunchWithheld(FleetError):
+    """pr_guest_refit's veto: _start retires the registration and defers, as the fit would."""
+
+
 def pr_guest_refit(config):
     """Shrink, never grow, a fitted PR guest to fresh measurements just before QEMU starts.
 
@@ -990,7 +992,7 @@ def pr_guest_refit(config):
     running guests and worker rounds keep allocating. The registration is made by then,
     so beside the workers this never defers: a guest that now fits less than the minimum
     starts at it, as does one whose ceilings cannot be read now. One CI's ceilings cannot
-    hold now raises, where the first fit would defer.
+    hold now raises LaunchWithheld, and _start defers as the first fit would.
     """
     fit = config.get("_ci_fit")
     if not fit:
@@ -1016,9 +1018,9 @@ def pr_guest_refit(config):
     current = guest_shape(config, room["caps"])["memory_gib"] if config.get("_ci_shape") else full["memory_gib"]
     memory = min(current, max(minimum, fits))
     if room["ceiling_now"] is not None and room["ceiling_now"] < memory:
-        # Where pr_guest_fit would defer: _start's failure path retires the registration,
-        # and the slot's wait is kept for the retry.
-        raise FleetError(f"PR guest launch withheld: {max(0, room['ceiling_now'])} GiB fits under CI's memory "
+        # Where pr_guest_fit would defer: _start's failure path retires the registration
+        # and returns a deferral, and the slot's wait is kept for the retry.
+        raise LaunchWithheld(f"PR guest launch withheld: {max(0, room['ceiling_now'])} GiB fits under CI's memory "
                          f"ceiling, the guest needs {memory} GiB")
     if memory >= current:
         return config
@@ -1259,7 +1261,8 @@ def _start(config):
         event("ci_vm_started", runner_id=runner_id)
         registration.unlink(missing_ok=True)
         return value
-    except Exception:
+    except Exception as exc:
+        withheld = isinstance(exc, LaunchWithheld)
         if launched:
             # A unit never launched (a withheld launch, a failed disk) has nothing to stop,
             # and a stop that timed out would skip retiring the registration below.
@@ -1277,6 +1280,9 @@ def _start(config):
             ci_tree.release(instance)
         if read(slot_file(config, "vm.json"), {}).get("instance") == instance:
             slot_file(config, "vm.json").unlink(missing_ok=True)
+        if withheld:
+            print(str(exc), flush=True)
+            return {}  # Deferred: the slot retries at its ordinary interval, not the back-off.
         raise
 
 
