@@ -602,6 +602,16 @@ def _start(config):
     # registration keeps the choice it was requested with, so the broker can replay it.
     priority_only = (bool(intent.get("priority_only")) if intent else bool(config.get("ci_priority_only"))) and (
         "pr" in config["ci_kinds"] and config.get("ci_slot_runner_group_id") is None)
+    # A priority-only native guest gets the larger disk budget when the host has room for it
+    # now. A new registration without the room is an ordinary one; a pending priority-only
+    # registration keeps its class for the broker's replay, with the ordinary budget.
+    large_disk = False
+    if priority_only and config.get("_ci_backend") == native_runner.RUNTIME:
+        large_disk = shutil.disk_usage(disk_root()).free >= native_runner.PRIORITY_START_GIB * 1024**3
+        if not large_disk:
+            event("ci_priority_disk_unavailable", slot=config.get("ci_slot", 0), replayed=bool(intent),
+                  required_gib=native_runner.PRIORITY_START_GIB)
+            priority_only = bool(intent)
     config = dict(config, ci_priority_only=priority_only)
     if config.get("ci_broker_url"):
         # Keep the request identity across lost replies and controller restarts.
@@ -625,7 +635,8 @@ def _start(config):
                 except (FleetError, OSError) as exc:
                     # The shared tree is an optimisation: a job without one takes today's path.
                     event("ci_shared_tree_unavailable", reason=str(exc)[:200])
-            runtime_fields = native_runner.stage(directory, jit, infra=infra, shared_tree=shared_tree)
+            runtime_fields = native_runner.stage(directory, jit, infra=infra, shared_tree=shared_tree,
+                                                  large_disk=large_disk)
         else:
             run(
                 [

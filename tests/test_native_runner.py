@@ -338,6 +338,65 @@ class NativeRunner(unittest.TestCase):
             register.assert_not_called()
         self.assertIsNone(store.read(vm.slot_file(config, "ci-registration.json")))
 
+    def test_priority_only_guest_gets_the_large_budget_only_with_room(self):
+        config = dict(store.host_config(), **self.config, ci_broker_url="https://broker.invalid", _ci_backend=native.RUNTIME)
+        store.atomic(store.data_dir() / "images/prepared.json", {"sha256": "a" * 64})
+        registered, lose = [], []
+
+        def register(config, name):
+            registered.append(config.get("ci_priority_only"))
+            if lose:
+                lose.pop()
+                raise store.FleetError("lost JIT reply")
+            return 7, "private-jit"
+
+        def launch(free, change):
+            with (patch.object(vm.shutil, "disk_usage", return_value=Mock(free=free * GIB)),
+                  patch.object(github, "jit_config", side_effect=register),
+                  patch.object(vm, "run", return_value=subprocess.CompletedProcess([], 0)),
+                  patch.object(native, "stage", return_value=dict(runtime=native.RUNTIME)) as stage):
+                value = vm._start(dict(config, **change))
+            return value, stage.call_args.kwargs["large_disk"]
+
+        value, large = launch(native.PRIORITY_START_GIB, dict(ci_priority_only=True))
+        self.assertTrue(large)
+        self.assertTrue(value["ci_priority_only"])
+        store.atomic(vm.slot_file(config, "vm.json"), {})
+        # Without room for the large budget, a new registration is an ordinary guest.
+        value, large = launch(native.PRIORITY_START_GIB - 1, dict(ci_priority_only=True))
+        self.assertFalse(large)
+        self.assertNotIn("ci_priority_only", value)
+        self.assertEqual(registered, [True, False])
+        store.atomic(vm.slot_file(config, "vm.json"), {})
+        # An ordinary guest never gets it, however much room there is.
+        value, large = launch(10 * native.PRIORITY_START_GIB, {})
+        self.assertFalse(large)
+        # A pending priority-only registration keeps its class for replay, at the ordinary budget.
+        store.atomic(vm.slot_file(config, "vm.json"), {})
+        lose.append(True)
+        with (patch.object(vm.shutil, "disk_usage", return_value=Mock(free=native.PRIORITY_START_GIB * GIB)),
+              patch.object(github, "jit_config", side_effect=register), patch.object(native, "stage")):
+            with self.assertRaises(store.FleetError):
+                vm._start(dict(config, ci_priority_only=True))
+        self.assertTrue(store.read(vm.slot_file(config, "ci-registration.json"))["priority_only"])
+        value, large = launch(native.PRIORITY_START_GIB - 1, {})
+        self.assertFalse(large)
+        self.assertTrue(value["ci_priority_only"])
+        self.assertEqual(registered[-1], True)
+
+    def test_stage_records_the_host_chosen_budget_for_the_bootstrap(self):
+        with patch.object(native, "image", return_value=dict(sha256="a" * 64)):
+            for name, kwargs, budget in (("ordinary", {}, 128), ("large", dict(large_disk=True), 192),
+                                         ("infra", dict(large_disk=True, infra=True), 128)):
+                with self.subTest(name):
+                    directory = self.root / name
+                    directory.mkdir()
+                    value = native.stage(directory, "jit", **kwargs)
+                    self.assertEqual(value["disk_budget_gib"], budget)
+                    self.assertEqual(native.disk_budget_gib(store.read(directory / "native.json")), budget)
+        for recorded in (None, 129, "192", True, 192.0):
+            self.assertEqual(native.disk_budget_gib(dict(disk_budget_gib=recorded)), native_inside.DISK_BUDGET_GIB)
+
     def test_idle_expiry_never_retires_running_or_newly_online_work(self):
         value = dict(runtime=native.RUNTIME, online_observed_at=100, busy=False)
         own = dict(status="online", busy=False)

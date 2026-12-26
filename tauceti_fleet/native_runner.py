@@ -23,6 +23,12 @@ from .store import FleetError, atomic, data_dir, host_config, locked, read, stat
 
 IMAGE_REVISION = 2
 DISK_START_GIB = 48
+# Free space a priority-only guest needs before it gets native_inside.PRIORITY_DISK_BUDGET_GIB:
+# that budget plus the guest's 8 GiB host-headroom threshold. The budget reserves nothing, and
+# low host space retires every guest that sees it, not only the writer; this check keeps a host
+# from starting a large guest it has no room for. Without the room, the slot starts an ordinary
+# guest instead (vm._start).
+PRIORITY_START_GIB = native_inside.PRIORITY_DISK_BUDGET_GIB + 8
 # Whole-job RAM limit (systemd MemoryMax), not a reservation: admission and the
 # Lean gate never set this much aside. A cold Mathlib-bump build at full Lake
 # parallelism peaked at 91.6 GiB, so 96 GiB lets it finish. Every job unit sits
@@ -266,21 +272,24 @@ def remove_root(root):
         raise FleetError("Native filesystem cleanup is incomplete; retain instance ownership")
 
 
-def stage(directory, jit, *, infra=False, shared_tree=None):
+def stage(directory, jit, *, infra=False, shared_tree=None, large_disk=False):
     """Stage a small durable launch intent; allocate OS/workspace inside its unit.
 
     `infra=True` uses the infra image and omits the Lean pressure gate's job
     environment: those jobs are not TauCeti builds, and some of their tests read `LEAN`.
+    `large_disk=True` (a priority-only PR guest the host has room for) records
+    native_inside.PRIORITY_DISK_BUDGET_GIB; every other guest keeps DISK_BUDGET_GIB.
     """
     directory = Path(directory)
     value = image(infra)
+    budget = native_inside.PRIORITY_DISK_BUDGET_GIB if large_disk and not infra else native_inside.DISK_BUDGET_GIB
     (directory / "control").mkdir(mode=0o700)
     (directory / "control/jit").write_text(jit)
     (directory / "control/jit").chmod(0o600)
-    atomic(directory / "native.json", dict(image=value, disk_budget_gib=native_inside.DISK_BUDGET_GIB, memory_gib=MEMORY_GIB,
+    atomic(directory / "native.json", dict(image=value, disk_budget_gib=budget, memory_gib=MEMORY_GIB,
                                            lean_runtime=not infra, **({"shared_tree": shared_tree} if shared_tree else {})))
     return dict(runtime=RUNTIME, native_image_sha256=value["sha256"], workspace_storage="disk",
-                disk_budget_gib=native_inside.DISK_BUDGET_GIB, memory_max_gib=MEMORY_GIB,
+                disk_budget_gib=budget, memory_max_gib=MEMORY_GIB,
                 vcpus=os.cpu_count(), memory_gib=MEMORY_GIB, memory_is_limit=True)
 
 
@@ -861,7 +870,14 @@ def inside(directory):
     os.rmdir("/.oldroot")
     os.execve("/usr/bin/python3", ["python3", "/usr/local/bin/tauceti_native_inside.py"],
               dict(PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", HOME="/root", LANG="C.UTF-8",
-                   TAUCETI_NATIVE_PRESSURE_FD=os.environ["TAUCETI_NATIVE_PRESSURE_FD"]))
+                   TAUCETI_NATIVE_PRESSURE_FD=os.environ["TAUCETI_NATIVE_PRESSURE_FD"],
+                   TAUCETI_NATIVE_DISK_BUDGET_GIB=str(disk_budget_gib(native))))
+
+
+def disk_budget_gib(native):
+    """The budget the host staged in native.json, which the guest cannot write; else the ordinary one."""
+    value = native.get("disk_budget_gib")
+    return value if type(value) is int and value in native_inside.DISK_BUDGETS_GIB else native_inside.DISK_BUDGET_GIB
 
 
 IO_COUNTERS = ("rbytes", "wbytes", "rios", "wios", "dbytes", "dios")
