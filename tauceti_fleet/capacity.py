@@ -70,7 +70,46 @@ def guest_shape(config, caps=None):
         # A reserved staging guest's RAM is set explicitly, which reduces how far
         # it and the other CI on the host can overcommit the host between them.
         return dict(vcpus=vcpus, memory_gib=staging_memory)
-    return dict(vcpus=vcpus, memory_gib=max(config["ci_memory_gib"], math.ceil(memory_budget_gib(config, caps))))
+    shape = dict(vcpus=vcpus, memory_gib=max(config["ci_memory_gib"], math.ceil(memory_budget_gib(config, caps))))
+    if "pr" in (config.get("ci_kinds") or []) and config.get("ci_slot_runner_group_id") is None:
+        try:
+            cap = pr_memory_cap_gib(config)
+        except FleetError:
+            cap = None  # doctor reports it; an invalid cap never stops a start.
+        if cap is not None and cap < shape["memory_gib"]:
+            # vCPUs in the same proportion, so each Lean process keeps the full shape's share.
+            shape = dict(vcpus=max(1, shape["vcpus"] * cap // shape["memory_gib"]), memory_gib=cap)
+    return shape
+
+
+# The least ci_pr_memory_gib accepts: one worst TauCeti file (8.8 GiB, lean_pressure)
+# beside the guest's own system and a few typical compilers.
+PR_MEMORY_CAP_MIN_GIB = 16
+
+
+def pr_memory_cap_gib(config):
+    """The host's optional RAM cap on shared PR VM guests, or None for the uncapped shape.
+
+    It applies to the VM guest of an ordinary slot that takes PR jobs (including one that
+    also advertises staging), never to protected (nightly, docs, control, infra), reserved
+    staging or native guests.
+    """
+    value = config.get("ci_pr_memory_gib")
+    if value is None:
+        return None
+    if type(value) is not int or not PR_MEMORY_CAP_MIN_GIB <= value <= 4096:
+        raise FleetError(f"ci_pr_memory_gib must be an integer between {PR_MEMORY_CAP_MIN_GIB} and 4096")
+    return value
+
+
+def check_pr_memory_cap(config, caps=None):
+    """Refuse a cap that is invalid or above the PR guest's uncapped shape."""
+    cap = pr_memory_cap_gib(config)
+    if cap is None:
+        return
+    full = guest_shape(dict(config, ci_kinds=["pr"], ci_pr_memory_gib=None), caps)["memory_gib"]
+    if cap > full:
+        raise FleetError(f"ci_pr_memory_gib ({cap} GiB) must not exceed the PR guest's current shape ({full} GiB)")
 
 
 def staging_memory_gib(config):
@@ -81,7 +120,8 @@ def staging_memory_gib(config):
     return value
 
 
-def settings(config, *, ci, maximum=None, vcpus=None, memory_gib=None, disk_gib=None, memory_budget_gib=None):
+def settings(config, *, ci, maximum=None, vcpus=None, memory_gib=None, disk_gib=None, memory_budget_gib=None,
+             pr_memory_gib=None):
     if not isinstance(ci, str) or ci not in KINDS:
         raise FleetError("Select CI jobs explicitly: --ci pr, --ci staging, or --ci both")
     result = dict(config, ci_kinds=KINDS[ci], ci_max_jobs=jobs(config))
@@ -93,6 +133,10 @@ def settings(config, *, ci, maximum=None, vcpus=None, memory_gib=None, disk_gib=
         if type(value) is not int or not 1 <= value <= upper:
             raise FleetError(f"{name} must be an integer between 1 and {upper}")
         result[name] = value
+    if pr_memory_gib is not None:
+        # 0 removes the cap.
+        result["ci_pr_memory_gib"] = pr_memory_gib or None
+        pr_memory_cap_gib(result)
     staging_slots(result)
     return result
 

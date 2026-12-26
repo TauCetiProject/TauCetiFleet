@@ -1250,13 +1250,18 @@ def clear_halt(worker=None):
     return dict(cleared=cleared, detail="Halt records removed and workers restarted; a worker whose account is still wrong halts again")
 
 
-def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None, disk_gib=None, memory_budget_gib=None):
+def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None, disk_gib=None, memory_budget_gib=None,
+           pr_memory_gib=None):
     config = host_config()
     if ci and not config["ci_allowed"]:
         raise FleetError("This host was deployed with --no-ci; reconfigure its role first")
     narrowing = False
     if ci:
-        proposed = capacity.settings(config, ci=ci, maximum=maximum, vcpus=vcpus, memory_gib=memory_gib, disk_gib=disk_gib, memory_budget_gib=memory_budget_gib)
+        proposed = capacity.settings(config, ci=ci, maximum=maximum, vcpus=vcpus, memory_gib=memory_gib, disk_gib=disk_gib,
+                                     memory_budget_gib=memory_budget_gib, pr_memory_gib=pr_memory_gib)
+        # Like a new disk size, a PR guest cap needs no drain: each guest is sized when it
+        # boots, so it reaches every PR slot as its current one-job guest retires.
+        capacity.check_pr_memory_cap(proposed, resources())
         changed = any(proposed.get(k) != config.get(k) for k in ("ci_kinds", "ci_max_jobs", "ci_vcpus", "ci_memory_gib", "ci_disk_gib"))
         # The controller reads the slot count every iteration and admits added
         # slots independently. Existing guests need neither retirement nor a
@@ -1325,7 +1330,8 @@ def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None,
         # Persist the policy before launch, so crash recovery never loses the
         # admission ceiling or tries to replace these guests with the old shape.
         update_host(validate=capacity.staging_slots,
-                    **{k: config[k] for k in ("ci_kinds", "ci_max_jobs", "ci_vcpus", "ci_memory_gib", "ci_disk_gib", "ci_memory_budget_gib") if k in config})
+                    **{k: config[k] for k in ("ci_kinds", "ci_max_jobs", "ci_vcpus", "ci_memory_gib", "ci_disk_gib", "ci_memory_budget_gib",
+                                              "ci_pr_memory_gib") if k in config})
         if not config["ci_enabled"] and not vm.outstanding():
             # Verify registration once. The controller admits remaining slots
             # independently, so a later startup error cannot leave a half-enabled role.
@@ -3480,7 +3486,7 @@ def rpc(payload):
         return enable(ci=payload.get("ci"), workers=bool(payload.get("workers")),
                       maximum=payload.get("maximum"), vcpus=payload.get("vcpus"),
                       memory_gib=payload.get("memory_gib"), disk_gib=payload.get("disk_gib"),
-                      memory_budget_gib=payload.get("memory_budget_gib"))
+                      memory_budget_gib=payload.get("memory_budget_gib"), pr_memory_gib=payload.get("pr_memory_gib"))
     if action == "focus":
         return focus.configure(payload)
     if action == "attention":

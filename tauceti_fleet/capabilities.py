@@ -550,6 +550,16 @@ def doctor(config=None, *, probe=True):
         "Reduce the aggregate CI memory budget or guest RAM",
         roles=("ci",),
     )
+    if config.get("ci_pr_memory_gib") is not None:
+        try:
+            capacity.check_pr_memory_cap(config, caps)
+            add("ci-pr-memory-cap", "ok",
+                f"Shared PR VM guests are capped at {config['ci_pr_memory_gib']} GiB, vCPUs in proportion",
+                roles=("ci",))
+        except FleetError as exc:
+            add("ci-pr-memory-cap", "blocked", str(exc),
+                "Set ci_pr_memory_gib to a whole number of GiB from 16 up to the PR guest's shape, or 0 to remove it",
+                roles=("ci",))
     try:
         used = run(
             ["systemctl", "--user", "show", "tauceti-fleet-ci.slice", "-p", "MemoryCurrent", "--value"], check=False
