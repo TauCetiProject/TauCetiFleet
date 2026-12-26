@@ -691,7 +691,8 @@ ceilings. Its vCPUs are cut in the same proportion, and the fit is checked again
 fresh measurements just before QEMU starts, shrinking the guest if memory went
 meanwhile. When less than `ci_pr_min_memory_gib` (default 32, at least 16; 0 turns
 this off) would fit, the start waits up to `ci_pr_memory_defer_seconds` (default 300)
-for memory to return, then boots at that minimum if CI's ceilings hold it. The wait is
+for memory to return, then boots at that minimum if CI's hard ceilings have room for
+it now, leaving the other guests' growth out. The wait is
 kept in the slot's state, so a failed launch or a controller restart does not start it
 again; one not retried for 15 minutes does. The size is fixed at boot, so an idle
 guest keeps it until its job ends. Protected and reserved staging slots keep their

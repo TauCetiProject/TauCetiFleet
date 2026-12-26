@@ -45,7 +45,8 @@ class PRGuestFit(unittest.TestCase):
     def start(self, available, config=None, fail=False, ceiling=UNBOUNDED):  # noqa: F811
         """Return the shape the slot would launch, or None if the start was deferred.
 
-        `available` is host MemAvailable in GiB, `ceiling` the CI slice's measured (total, available).
+        `available` is host MemAvailable in GiB, `ceiling` the CI ceilings' (total, headroom), measured
+        apart from host memory (vm.ci_ceiling).
         `fail` is True for a launch that returns nothing, or an exception for one that raises it.
         """
         launched = []
@@ -62,7 +63,7 @@ class PRGuestFit(unittest.TestCase):
         caps = dict(self.caps, memory_available=int(available * GIB))
         with (
             patch.object(capabilities, "resources", return_value=caps),
-            patch.object(vm, "start_memory_measure", return_value=ceiling),
+            patch.object(vm, "ci_ceiling", return_value=ceiling),
             patch.object(vm.time, "monotonic", return_value=self.clock),
             patch.object(vm.time, "time", return_value=self.clock),
             patch.object(vm, "_start", side_effect=launch),
@@ -125,6 +126,39 @@ class PRGuestFit(unittest.TestCase):
         self.wait(40, 120, ceiling=ceiling(40))
         # Once CI's ceiling holds it, the minimum starts, though the host is still short.
         self.assertEqual(self.start(40, ceiling=ceiling(80)), dict(vcpus=27, memory_gib=32))
+
+    def test_host_pressure_alone_does_not_hold_the_minimum_back(self):
+        # Host memory is the limit (40 GiB free); the hard ceilings have 90 GiB of headroom. The
+        # minimum dips into the workers' reserve, as designed, rather than waiting for ever.
+        self.assertIsNone(self.start(40, ceiling=ceiling(90)))
+        self.wait(40, vm.PR_MEMORY_DEFER_SECONDS - vm.CI_START_GAP_SECONDS, ceiling=ceiling(90))
+        self.assertEqual(self.start(40, ceiling=ceiling(90)), dict(vcpus=27, memory_gib=32))
+
+    def test_tauchonki_with_its_nightly_guest_warm(self):
+        # Measured 26 Dec 2026: tauceti.slice and the CI slice limited to 120145596416 bytes, MemTotal
+        # 125.4 GiB; the idle nightly guest (64 GiB shape) holds about 2 GiB of guest RAM.
+        total = 120145596416
+        self.caps = dict(cpus=96.0, memory_total=131531400 * 1024, memory_available=0)
+        # Idle nightly, PR slot empty, workers holding 25 GiB under the shared ceiling.
+        self.untouched = 62 * GIB
+        warm = (total, total - 27 * GIB)
+        self.assertIsNone(self.start(70, ceiling=warm))
+        self.wait(70, vm.PR_MEMORY_DEFER_SECONDS - vm.CI_START_GAP_SECONDS, ceiling=warm)
+        self.assertEqual(self.start(70, ceiling=warm), dict(vcpus=27, memory_gib=32))
+        # Its nightly job running and touching 60 GiB: no room under the ceiling now, so the
+        # minimum waits rather than push the ceiling's compiler margin away.
+        self.untouched = 4 * GIB
+        busy = (total, total - 87 * GIB)
+        self.assertIsNone(self.start(20, ceiling=busy))
+        self.wait(20, vm.PR_MEMORY_DEFER_SECONDS + 60, ceiling=busy)
+
+    def test_an_expired_wait_is_not_revived_by_a_later_fit(self):
+        self.assertIsNone(self.start(40))
+        self.wait(40, vm.PR_MEMORY_DEFER_SECONDS - vm.CI_START_GAP_SECONDS)
+        self.clock += 3600
+        # 34 GiB fits, but the launch fails; then less than the minimum fits again.
+        self.assertIsNone(self.start(58, fail=True))
+        self.assertIsNone(self.start(40))
 
     def test_too_little_memory_defers_briefly_then_starts_at_the_minimum(self):
         self.assertIsNone(self.start(40))
@@ -195,7 +229,7 @@ class PRGuestFit(unittest.TestCase):
     def refit(self, config, available, ceiling=UNBOUNDED):
         with (
             patch.object(capabilities, "resources", return_value=dict(self.caps, memory_available=int(available * GIB))),
-            patch.object(vm, "start_memory_measure", return_value=ceiling),
+            patch.object(vm, "ci_ceiling", return_value=ceiling),
             patch.object(vm, "untouched_guest_bytes", return_value=self.untouched),
         ):
             return capacity.guest_shape(vm.pr_guest_refit(config), self.caps)
@@ -240,11 +274,13 @@ class PRGuestFit(unittest.TestCase):
             patch.object(vm, "cloud_seed", return_value=Path("/no/seed")),
             patch.object(vm, "event"),
             patch.object(capabilities, "resources", return_value=dict(self.caps, memory_available=58 * GIB)),
-            patch.object(vm, "start_memory_measure", return_value=UNBOUNDED),
+            patch.object(vm, "ci_ceiling", return_value=UNBOUNDED),
             patch.object(vm, "untouched_guest_bytes", return_value=0),
         ):
             value = vm._start(config)
         self.assertEqual((value["vcpus"], value["memory_gib"]), (29, 34))
+        # The guest keeps the launch-time figures, which its fitted event reports.
+        self.assertEqual(value["pr_fit"]["spare_gib"], 34)
         argv = launches[0]
         self.assertEqual(argv[argv.index("-m") + 1], str(34 * 1024))
 
@@ -252,6 +288,35 @@ class PRGuestFit(unittest.TestCase):
         config = self.fitted(68)
         with self.assertRaisesRegex(store.FleetError, "launch withheld"):
             self.refit(config, 68, ceiling=ceiling(30))
+
+    def test_refit_withholds_a_launch_whose_measured_ceiling_cannot_be_read_again(self):
+        with patch.object(vm, "untouched_guest_bytes", return_value=0), \
+                patch.object(vm, "ci_ceiling", return_value=ceiling(80)):
+            config = vm.pr_guest_fit(dict(self.config, ci_slot=1), caps=dict(self.caps, memory_available=68 * GIB))
+        with (patch.object(capabilities, "resources", return_value=dict(self.caps, memory_available=140 * GIB)),
+              patch.object(vm, "ci_ceiling", side_effect=OSError("memory.stat: No such device")),
+              patch.object(vm, "untouched_guest_bytes", return_value=0)):
+            with self.assertRaisesRegex(store.FleetError, "could not be measured"):
+                vm.pr_guest_refit(config)
+
+    def test_ci_ceiling_reads_only_hard_limits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            slice_, parent = root / "a/ci", root / "a"
+            slice_.mkdir(parents=True)
+            for group, maximum, current in ((parent, str(100 * GIB), 60 * GIB), (slice_, "max", 30 * GIB)):
+                (group / "memory.max").write_text(maximum)
+                (group / "memory.current").write_text(str(current))
+                (group / "memory.stat").write_text(f"file {10 * GIB}\nshmem 0\nfile_dirty 0\nfile_writeback 0\n")
+            real = Path
+            with (patch.object(vm, "run", return_value=subprocess.CompletedProcess([], 0, "/a/ci\n", "")),
+                  patch.object(vm, "Path", side_effect=lambda *a: root if a == ("/sys/fs/cgroup",) else real(*a))):
+                self.assertEqual(vm.ci_ceiling(), (100 * GIB, 50 * GIB))
+                (parent / "memory.max").write_text("max")
+                self.assertIsNone(vm.ci_ceiling())
+            with patch.object(vm, "run", return_value=subprocess.CompletedProcess([], 1, "", "")):
+                with self.assertRaises(OSError):
+                    vm.ci_ceiling()
 
     def test_other_guests_are_read_before_free_memory(self):
         # A peer that grows between the reads is then counted twice, not missed.
@@ -267,9 +332,20 @@ class PRGuestFit(unittest.TestCase):
 
         with (patch.object(vm, "untouched_guest_bytes", side_effect=untouched),
               patch.object(capabilities, "resources", side_effect=resources),
-              patch.object(vm, "start_memory_measure", side_effect=lambda: order.append("ceiling"))):
+              patch.object(vm, "ci_ceiling", side_effect=lambda: order.append("ceiling"))):
             vm.pr_guest_fit(dict(self.config, ci_slot=1))
-        self.assertEqual(order, ["peers", "free", "ceiling"])
+        self.assertEqual(order, ["peers", "free", "ceiling", "peers"])
+
+    def test_a_peer_returning_ram_between_the_reads_does_not_enlarge_the_fit(self):
+        # A 48 GiB peer has 20 GiB left to touch, then free-page reporting returns 10 GiB of it
+        # just before free memory is read: 30 GiB left to touch, as the second peer read shows.
+        with (patch.object(vm, "untouched_guest_bytes", side_effect=[20 * GIB, 30 * GIB]),
+              patch.object(vm, "ci_ceiling", return_value=None)):
+            room = vm.pr_fit_room(dict(self.config, ci_slot=1), 0, dict(self.caps, memory_available=88 * GIB))
+        with patch.object(vm, "untouched_guest_bytes", return_value=30 * GIB), \
+                patch.object(vm, "ci_ceiling", return_value=None):
+            settled = vm.pr_fit_room(dict(self.config, ci_slot=1), 0, dict(self.caps, memory_available=88 * GIB))
+        self.assertEqual(room["workers"], settled["workers"])
 
     def test_retries_that_fit_keep_a_due_wait_from_going_stale(self):
         self.assertIsNone(self.start(40))
@@ -324,6 +400,10 @@ class PRGuestFit(unittest.TestCase):
             (group / "memory.stat").write_text(
                 f"anon {24 * GIB}\nfile {7 * GIB}\nshmem {GIB}\nfile_dirty 0\nfile_writeback 0\n")
             self.assertEqual(vm.guest_held_bytes(group), 24 * GIB)
+            # Dirty qcow2 cache awaiting writeback is not guest RAM either.
+            (group / "memory.stat").write_text(f"anon {20 * GIB}\nfile {6 * GIB}\nshmem 0\nfile_dirty {4 * GIB}\n"
+                                               "file_writeback 0\n")
+            self.assertEqual(vm.guest_held_bytes(group), 20 * GIB)
             self.assertEqual(vm.guest_held_bytes(group / "missing"), 0)
 
     def test_qemu_receives_the_fitted_shape(self):
