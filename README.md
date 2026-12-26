@@ -694,7 +694,8 @@ this off) would fit, the start waits up to `ci_pr_memory_defer_seconds` (default
 for memory to return, then boots at that minimum if CI's hard ceilings have room for
 it now, leaving the other guests' growth out. Where CI's ceilings could not hold that
 minimum even with nothing else running, it is capped at what they could hold (at least
-16 GiB), and the `ci_pr_guest_fitted` event records the cap. The wait is
+16 GiB), and the `ci_pr_guest_fitted` event records the cap. A ceiling that cannot be
+read caps the guest at the minimum without blocking its start. The wait is
 kept in the slot's state, so a failed launch or a controller restart does not start it
 again; one not retried for 15 minutes does. The size is fixed at boot, so an idle
 guest keeps it until its job ends. Protected and reserved staging slots keep their
