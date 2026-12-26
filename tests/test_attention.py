@@ -1,4 +1,5 @@
 import fleet_test_home  # noqa: F401  isort: skip
+import fcntl
 import http.client
 import io
 import json
@@ -16,12 +17,13 @@ from contextlib import closing
 from pathlib import Path
 from unittest.mock import ANY, Mock, patch
 
-from tauceti_fleet import attention, forgejo, github, host, remote, store
+from tauceti_fleet import attention, claude_credentials, forgejo, github, host, remote, store
 from tauceti_fleet.cli import main
 
 REPOSITORY = "TauCetiProject/TauCeti"
 REQUEST = github.request
 FORGEJO_REQUEST = forgejo.request
+DAY = 86400
 
 
 class Attention(unittest.TestCase):
@@ -168,7 +170,7 @@ class Attention(unittest.TestCase):
         room = 16 * 1024 - sum(len(k) + len(v) + 2 for k, v in added.items())
         with patch.object(host, "install_service"), patch.object(host, "shared_attempts_ready", return_value=True):
             host.set_worker_policy(dict(worker_env=sized(room + 1)))
-            with self.assertRaisesRegex(store.FleetError, "incident variables Fleet adds to it exceed 16 KB"):
+            with self.assertRaisesRegex(store.FleetError, "variables Fleet adds to it exceed 16 KB"):
                 host.configure(dict(incidents=True))
             self.assertIsNot(store.host_config().get("incidents"), True)
             store.update_host(incidents=True)
@@ -190,7 +192,7 @@ class Attention(unittest.TestCase):
                 return real_update(**changes)
 
             with patch.object(host, "update_host", side_effect=env_grown_meanwhile):
-                with self.assertRaisesRegex(store.FleetError, "incident variables Fleet adds to it exceed 16 KB"):
+                with self.assertRaisesRegex(store.FleetError, "variables Fleet adds to it exceed 16 KB"):
                     host.configure(dict(incidents=True))
             self.assertIsNot(store.host_config().get("incidents"), True)
             self.assertEqual(store.host_config()["worker_env"], sized(room + 1))
@@ -1118,6 +1120,48 @@ class Attention(unittest.TestCase):
             self.assertNotIn("attention", host.rpc(dict(action="status")))
         self.assertFalse(attention.summary_path().exists())
 
+    def test_claude_credentials_are_listed_when_due_or_lapsed_with_the_sign_in(self):
+        def login(refresh):
+            return json.dumps({"claudeAiOauth": dict(accessToken="access", refreshToken=refresh)})
+
+        now = time.time()
+        for kind in claude_credentials.KINDS:
+            store.update_host(claude_billing="subscription", **{kind: str(claude_credentials.path(kind))})
+        claude_credentials.install(claude_credentials.USAGE, login("one"), now - 10 * DAY)
+        claude_credentials.install(claude_credentials.TOKEN, "sk-ant-oat01-token", now - 100 * DAY)
+        self.assertEqual(self.listed()["items"], [])
+        claude_credentials.install(claude_credentials.USAGE, login("two"), now - 26 * DAY)
+        claude_credentials.install(claude_credentials.TOKEN, "sk-ant-oat01-token", now - 366 * DAY)
+        items = self.listed()["items"]
+        self.assertEqual([(i["source"], i["id"], i["kind"], i["text"]) for i in items], [
+            ("credential", "claude-setup-token", "credential", "setup-token expired 1 days ago"),
+            ("credential", "claude-usage-login", "credential", "usage login renews for another 2 days")])
+        code, text = self.cli("attention", "box")
+        self.assertIn("== claude-setup-token  (credential)\n   setup-token expired 1 days ago\n   Next step: Run claude setup-token", text)
+        self.assertIn("   Next step: Sign in on this host: tauceti-fleet claude-usage-login;", text)
+        attention.prepare(store.host_config())
+        self.assertEqual(attention.prepared()["kinds"], {"credential": 2})
+        claude_credentials.install(claude_credentials.TOKEN, "sk-ant-oat01-token", now)
+        store.update_host(claude_usage_credentials_file=None)
+        self.assertEqual([e["status"] for e in claude_credentials.report(store.host_config())], ["ok", "warning"])
+        self.assertEqual(self.listed()["items"], [])
+
+    def test_credentials_are_listed_without_waiting_for_a_renewal_in_progress(self):
+        login = json.dumps({"claudeAiOauth": dict(accessToken="access", refreshToken="one")})
+        store.update_host(claude_billing="subscription", **{k: str(claude_credentials.path(k)) for k in claude_credentials.KINDS})
+        claude_credentials.install(claude_credentials.USAGE, login, time.time() - 26 * DAY)
+        claude_credentials.install(claude_credentials.TOKEN, "sk-ant-oat01-token", time.time())
+        held = claude_credentials.path(claude_credentials.USAGE)
+        # The worker's lock name, held as a renewal holds it across its token exchange.
+        with held.with_name(".credentials.json.refresh.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            passing = threading.Thread(target=attention.prepare, args=(store.host_config(),))
+            passing.start()
+            passing.join(3)
+            self.assertFalse(passing.is_alive())
+            self.assertEqual(attention.prepared()["kinds"], {"credential": 1})
+            self.assertEqual([i["id"] for i in self.listed()["items"]], ["claude-usage-login"])
+
     def test_controller_archives_overtaken_records_as_overtaken_without_asking_github(self):
         config = self.on(workers_enabled=True, max_workers=1)
         at = attention.epoch("2026-01-15T09:30:00Z")
@@ -1291,6 +1335,28 @@ class Attention(unittest.TestCase):
         self.assertEqual(json.loads((attention.incidents_dir() / "declined-fix-1.json").read_text())["summary"], "new")
         self.assertEqual(sorted(p.name for p in acked.iterdir()), ["declined-fix-1.json"])
         self.assertEqual(json.loads((acked / "declined-fix-1.json").read_text())["summary"], "earlier")
+
+    def test_incident_and_credential_variables_share_one_env_table(self):
+        with patch.object(host, "install_service"):
+            host.configure(dict(profile="test", ci_allowed=False, incidents=True, claude_billing="subscription",
+                                credentials=dict(claude_token_file="sk-ant-oat01-token")))
+            host.set_worker_policy(dict(worker_env={"A": "1"}))
+            worker = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"][0]
+            self.assertEqual(sorted(worker["env"]), ["A", "CLAUDE_CONFIG_DIR", "TAUCETI_HOLD_DECLINED", "TAUCETI_INCIDENTS_DIR",
+                                                     host.SHARED_ATTEMPTS_ENV])
+            # One limit covers worker_env, the credential paths, the incident variables and the shared attempts path.
+            room = 16 * 1024 - sum(len(k) + len(v) + 2 for k, v in worker["env"].items() if k != "A")
+
+            def sized(total):
+                # Variables A, B, C, D whose name=value entries take `total` bytes in all.
+                values = [(total - 12) // 4 + (n < (total - 12) % 4) for n in range(4)]
+                return {name: "x" * v for name, v in zip("ABCD", values)}
+
+            with self.assertRaisesRegex(store.FleetError, "variables Fleet adds to it exceed 16 KB"):
+                host.set_worker_policy(dict(worker_env=sized(room + 1)))
+            host.set_worker_policy(dict(worker_env=sized(room)))
+            env = tomllib.loads((store.config_dir() / "workers.toml").read_text())["workers"][0]["env"]
+            self.assertEqual(sum(len(k) + len(v) + 2 for k, v in env.items()), 16 * 1024)
 
 
 if __name__ == "__main__":

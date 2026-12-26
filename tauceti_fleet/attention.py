@@ -1,8 +1,9 @@
 """What on a host is waiting for a person, gathered from a small set of sources.
 
 A source lists items and may acknowledge one. The incident source reads the worker's incident
-records (its docs/incidents.md): Fleet names the directory, the workers write into it. The halt
-source reads what the host already reports: workers stopped by an identity halt.
+records (its docs/incidents.md): Fleet names the directory, the workers write into it. The other
+two read what the host already reports: workers stopped by an identity halt, and Claude
+credentials that are due or have lapsed.
 """
 
 import fcntl
@@ -15,7 +16,7 @@ import time
 from calendar import timegm
 from contextlib import closing, contextmanager
 
-from . import activity, forgejo, github
+from . import activity, claude_credentials, forgejo, github
 from .store import FleetError, atomic, host_config, read, state_dir
 
 SCHEMA = "tauceti-incident/v1"
@@ -394,6 +395,15 @@ def halt_items(config):
     return items
 
 
+def credential_items(config):
+    # A token without a usage login is a standing doctor note about the profile, never something due.
+    return [
+        dict(source="credential", id=entry["name"], kind="credential", text=entry["evidence"], next=entry["remedy"])
+        for entry in claude_credentials.report(config, wait=False)
+        if entry["status"] != "ok" and (entry["name"] != "claude-usage-login" or config.get(claude_credentials.USAGE))
+    ]
+
+
 def ask(config, repository, number, *, named, forge="github", origin=GITHUB):
     """One read from the pull request's own forge, GitHub with the host's credential or Forgejo anonymously.
     The issue endpoint also answers for a number that is an issue, which an agent's `#N` may be."""
@@ -534,10 +544,11 @@ def merge_notes(record, values):
 # name -> how to list its items, and optionally how to acknowledge one, how to ask the forges about
 # them, and how the controller puts away the ones that have cleared.
 # An item is a dict with `source`, `id` (what --ack takes), `kind` and `text`; `cleared` names what
-# overtook it. `command` is the tauceti-fleet subcommand that settles it and the arguments that
-# follow the host. A source whose items only clear by themselves has no `ack`.
+# overtook it. `next` is the step that settles it, or `command` the tauceti-fleet subcommand and the
+# arguments that follow the host. A source whose items only clear by themselves has no `ack`.
 SOURCES = {
     "halt": dict(items=halt_items),
+    "credential": dict(items=credential_items),
     "incident": dict(items=incident_items, ack=incident_ack, lookup=incident_lookup, sweep=incident_sweep,
                      recover=incident_recover),
 }
@@ -691,8 +702,9 @@ def display(name, value):
         if item.get("transcript"):
             print("   transcript: " + item["transcript"])
         command = item.get("command")
-        if command:
-            print("   Next step: " + " ".join(["tauceti-fleet", command[0], name, *command[1:]]))
+        step = item.get("next") or (command and " ".join(["tauceti-fleet", command[0], name, *command[1:]]))
+        if step:
+            print("   Next step: " + step)
         print()
     if not value["items"]:
         print("Nothing needs you.")
