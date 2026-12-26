@@ -221,7 +221,7 @@ class DiskMonitor(unittest.TestCase):
             monitor.poll()
         self.assertEqual((monitor.allocated, monitor.failures), (12345, 0))
         self.assertEqual(inside.DISK_SCAN_TIMEOUT, 180)
-        # Two minutes remain between the end of the slowest scan and the next start.
+        # The schedule leaves room after a scan killed at the deadline (nominally two minutes).
         self.assertGreaterEqual(inside.DISK_SCAN_INTERVAL - inside.DISK_SCAN_TIMEOUT, 120)
 
     def test_native_observation_discounts_only_clean_file_cache(self):

@@ -143,7 +143,10 @@ Priority-only PR guests (the runners a host registers while priority PR builds w
 `ci_pool.PRIORITY_CLASS`) get a 192 GiB budget instead. A cold build after a Mathlib bump
 reached 127.8 GiB at about 92% of its 159,599 Lake jobs (26 Dec 2026), so such builds carry
 the project's priority PR label. The host chooses the budget when it stages the guest and
-passes it to the trusted bootstrap; nothing the guest or its job writes can change it. Every
+passes it to the trusted bootstrap, which reads it before the runner starts and drops it from
+the runner's environment, so the job's environment cannot raise it. As for every budget here,
+the watchdog and its `du` run inside the guest, so it bounds ordinary builds, not a job that
+uses its guest root against the watchdog. Every
 other guest keeps 128 GiB: ordinary PR, infra and shared-tree builder guests. A priority-only
 guest gets the larger budget only if the host has 200 GiB free (the budget plus the 8 GiB
 threshold) when it starts; otherwise the slot starts an ordinary guest (a pending priority-only

@@ -25,7 +25,7 @@ SHARED_TREE_HOLD_MAX = 3600
 # checked separately every two seconds.
 DISK_BUDGET_GIB = 128
 # A priority-only PR guest's budget, chosen by the host at launch (never by guest input) and
-# passed to this bootstrap as TAUCETI_NATIVE_DISK_BUDGET_GIB. A cold build after a Mathlib bump
+# passed to this bootstrap as TAUCETI_NATIVE_DISK_BUDGET_GIB, which the runner's environment omits. A cold build after a Mathlib bump
 # (159,599 Lake jobs) reached 127.8 GiB at about 92% of its jobs on 26 Dec 2026, so such builds
 # run with the priority label, and its guests get room for the whole build.
 PRIORITY_DISK_BUDGET_GIB = 192
@@ -35,7 +35,8 @@ DISK_BUDGETS_GIB = (DISK_BUDGET_GIB, PRIORITY_DISK_BUDGET_GIB)
 # contention. A 120 GiB root took 80 to 118 s at host load 220 to 450 and three
 # 120 s timeouts retired a cold build (26 Dec 2026). Scans start on a fixed
 # 300 s schedule and the deadline is enforced by the two-second poll, so a scan
-# killed at 180 s leaves about two minutes before the next one; scans never overlap.
+# killed at 180 s usually leaves about two minutes before the next one (less if a
+# poll is delayed); scans never overlap.
 # Space/inode headroom remains checked every two seconds below.
 DISK_SCAN_INTERVAL = 300
 DISK_SCAN_TIMEOUT = 180
