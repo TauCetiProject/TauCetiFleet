@@ -397,9 +397,11 @@ uncapped shape, and `doctor` warns. Doctor's aggregate CI memory
 checks keep using the uncapped shape, so a cap never makes enabling stricter. `0` removes the cap; unset, guests keep the
 uncapped shape. Protected (nightly, docs, control, infra), reserved staging and native
 guests are never capped. The change needs no drain: each guest is sized when it boots,
-so the cap reaches every PR slot as its current one-job guest retires. Each guest reads the
-saved cap from `host.json` as it starts, so a guest started after `enable` returns
-gets it. On an enabled
+so the cap reaches every PR slot as its current one-job guest retires. Each start attempt reads
+the saved cap from `host.json` before it takes its slot's lock, so an attempt that
+begins after `enable` returns gets the cap; one already under way may still launch
+at the old size. One `enable` runs at a time on a host, so no other `enable` can
+change the CI budget between a cap's check and the slice write. On an enabled
 host, an `enable` that changes only the cap writes it alone and restarts no service
 (if another call changes the host meanwhile, it takes the ordinary path);
 `enable` without the option leaves a saved cap as it is. The CLI refuses the option for

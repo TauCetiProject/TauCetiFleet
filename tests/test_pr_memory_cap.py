@@ -332,5 +332,30 @@ class PRMemoryCap(unittest.TestCase):
         self.assertEqual(for_slot.call_args.args[0]["ci_pr_memory_gib"], 32)
 
 
+    def test_enables_run_one_at_a_time(self):
+        # Only enable changes the CI budget, so serialized enables cannot land a budget change
+        # between a cap's check and its slice write. The lock is not host.json's: the
+        # admission heartbeat keeps reading host.json meanwhile.
+        seen = []
+
+        def inner(**options):
+            with store.try_lock(store.state_dir() / "enable.lock") as acquired:
+                self.assertFalse(acquired)  # Another enable would wait.
+            seen.append(store.host_config()["machine_id"])  # host.json stays readable.
+            return {}
+
+        with patch.object(host, "_enable", side_effect=inner):
+            host.enable(ci="both", pr_memory_gib=32)
+        self.assertEqual(len(seen), 1)
+
+    def test_enable_without_a_positive_cap_reads_host_json_once(self):
+        store.update_host(**dict(self.config, ci_pr_memory_gib=32))
+        store.atomic(store.data_dir() / "images/prepared.json", {"sha256": "a" * 64})
+        for value in (None, 0):
+            with patch.object(host, "host_config", wraps=host.host_config) as reads:
+                self.enable(**({} if value is None else dict(pr_memory_gib=value)))
+            self.assertEqual(reads.call_count, 1, value)
+
+
 if __name__ == "__main__":
     unittest.main()

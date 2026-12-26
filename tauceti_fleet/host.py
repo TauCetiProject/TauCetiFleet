@@ -1258,13 +1258,26 @@ class CapOnlyChanged(Exception):
 ENABLE_PERSISTED = ("ci_kinds", "ci_max_jobs", "ci_vcpus", "ci_memory_gib", "ci_disk_gib", "ci_memory_budget_gib")
 
 
-def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None, disk_gib=None, memory_budget_gib=None,
-           pr_memory_gib=None, _full=False):
+def enable(**options):
+    """Activate roles; see _enable. One enable runs at a time on a host.
+
+    Only enable changes the CI budget, so with enables serialized no budget change can
+    land between a PR guest cap's check and the slice write it is checked for. This lock
+    is enable's own, not host.json's: the admission heartbeat reads host.json every few
+    seconds and must never wait on enable's systemd calls.
+    """
+    with locked(state_dir() / "enable.lock"):
+        return _enable(**options)
+
+
+def _enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None, disk_gib=None, memory_budget_gib=None,
+            pr_memory_gib=None, _full=False):
     config = host_config()
     if ci and not config["ci_allowed"]:
         raise FleetError("This host was deployed with --no-ci; reconfigure its role first")
     narrowing = False
     check_cap = (lambda value: None)
+    explicit_cap = False
     if ci:
         proposed = capacity.settings(config, ci=ci, maximum=maximum, vcpus=vcpus, memory_gib=memory_gib, disk_gib=disk_gib,
                                      memory_budget_gib=memory_budget_gib, pr_memory_gib=pr_memory_gib)
@@ -1274,6 +1287,7 @@ def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None,
         # saved; a saved one never blocks (an invalid one is ignored, and doctor warns).
         if pr_memory_gib is not None and proposed.get("ci_pr_memory_gib") is not None:
             caps = resources()
+            explicit_cap = True
             capacity.check_pr_memory_cap(proposed, caps)
             check_cap = lambda value: capacity.check_pr_memory_cap(value, caps)  # noqa: E731
 
@@ -1299,7 +1313,7 @@ def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None,
             try:
                 value = update_host(validate=still_cap_only, ci_pr_memory_gib=proposed["ci_pr_memory_gib"])
             except CapOnlyChanged:
-                return enable(ci=ci, workers=workers, maximum=maximum, vcpus=vcpus, memory_gib=memory_gib,
+                return _enable(ci=ci, workers=workers, maximum=maximum, vcpus=vcpus, memory_gib=memory_gib,
                               disk_gib=disk_gib, memory_budget_gib=memory_budget_gib, pr_memory_gib=pr_memory_gib,
                               _full=True)
             event("ci_pr_memory_cap_setting", value=value["ci_pr_memory_gib"])
@@ -1366,9 +1380,10 @@ def enable(*, ci=None, workers=False, maximum=None, vcpus=None, memory_gib=None,
         if not (data_dir() / "images/prepared.json").exists():
             raise FleetError("CI image missing; run prepare before enable --ci")
         native_runner.prepare_for_ci(config)
-    if ci:
-        # The cap against what enable will save, merged with what another call may have saved
-        # meanwhile, before any slice is written; the locked write below checks it again.
+    if ci and explicit_cap:
+        # The cap against what enable will save, merged with what another command may have
+        # saved meanwhile, before any slice is written, so a refusal leaves the slices as
+        # they were; the locked write below checks it again.
         check_cap(dict(host_config(), **{k: config[k] for k in ENABLE_PERSISTED if k in config},
                        ci_pr_memory_gib=config.get("ci_pr_memory_gib")))
     write_slices(dict(config, workers_enabled=config["workers_enabled"] or workers), resources())
