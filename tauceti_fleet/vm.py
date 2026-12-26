@@ -575,6 +575,38 @@ _scan_budget = dict(anchor=None, spent=0.0)
 def peer_scan_pass():
     """Start a controller pass's budget for the fit's systemctl queries."""
     _scan_budget.update(anchor=time.monotonic(), spent=0.0)
+    _ci_slice.update(anchor=None, relative=None, error=None)
+
+
+# The CI slice's control group, looked up at most once per scan budget (at most 5 s): the
+# ceiling's reads are then cgroup file reads, never skipped when the peers' queries have
+# spent the budget, and a lookup that failed is not retried until the next pass.
+_ci_slice = dict(anchor=None, relative=None, error=None)
+PR_CI_SLICE_LOOKUP_SECONDS = 5
+
+
+def ci_slice_group():
+    """The CI slice's control group path, or "" if it has none. Raises OSError if unknown."""
+    now = time.monotonic()
+    if _scan_budget["anchor"] is None or now - _scan_budget["anchor"] > PR_PEER_SCAN_WINDOW_SECONDS:
+        peer_scan_pass()
+    if _ci_slice["anchor"] == _scan_budget["anchor"]:
+        if _ci_slice["error"]:
+            raise OSError(_ci_slice["error"])
+        if _ci_slice["relative"]:
+            return _ci_slice["relative"]
+    try:
+        result = run(["systemctl", "--user", "show", "tauceti-fleet-ci.slice", "-p", "ControlGroup", "--value"],
+                     check=False, timeout=PR_CI_SLICE_LOOKUP_SECONDS)
+        error = "systemctl could not show the CI slice" if result.returncode else None
+    except FleetError:
+        result, error = None, "systemctl timed out showing the CI slice"
+    if error:
+        _ci_slice.update(anchor=_scan_budget["anchor"], relative=None, error=error)
+        raise OSError(error)
+    relative = (result.stdout or "").strip()
+    _ci_slice.update(anchor=_scan_budget["anchor"], relative=relative or None, error=None)
+    return relative
 
 
 def scan_query(argv, timeout):
@@ -652,15 +684,13 @@ def ci_ceiling():
     host pressure alone hold back a guest the ceilings can take. Headroom counts clean
     file cache as reclaimable, as CI's compiler gate does.
     """
-    result = scan_query(["systemctl", "--user", "show", "tauceti-fleet-ci.slice", "-p", "ControlGroup", "--value"], 5)
-    if result is None or result.returncode:
-        raise OSError("systemctl could not show the CI slice")
-    relative = (result.stdout or "").strip()
+    relative = ci_slice_group()
     root = Path("/sys/fs/cgroup")
     group = root / relative.lstrip("/")
     if not relative:
         raise OSError("the CI slice has no control group")
     if not group.is_dir():
+        _ci_slice.update(anchor=None, relative=None, error=None)  # Look it up afresh next time.
         # The slice exists but its cgroup is gone (being recreated): its limits still
         # apply when it returns, so this is an unreadable ceiling, not an absent one.
         raise OSError(f"CI slice cgroup {relative} is missing")

@@ -384,6 +384,38 @@ class PRGuestFit(unittest.TestCase):
         self.assertLess(room["ceiling_now"], 0)
         self.assertFalse(room["ceiling_unreadable"])
 
+    def test_a_spent_scan_budget_does_not_skip_a_readable_ceiling(self):
+        # Successful but slow peer queries spend the pass's budget on the first slots; a later
+        # slot still reads the hard ceiling (42 GiB free under 96 GiB) rather than taking it as unreadable.
+        for index in range(2, 22):
+            store.atomic(vm.slot_file(dict(ci_slot=index), "vm.json"),
+                         dict(unit=f"g{index}.service", memory_gib=16, ci_kinds=["pr"]))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "ci").mkdir()
+            (root / "ci/memory.max").write_text(str(96 * GIB))
+            (root / "ci/memory.current").write_text(str(54 * GIB))
+            (root / "ci/memory.stat").write_text("file 0\nshmem 0\nfile_dirty 0\nfile_writeback 0\n")
+            clock = [0.0]
+
+            def run(argv, check=False, timeout=30):
+                if argv[3] == "tauceti-fleet-ci.slice":
+                    return subprocess.CompletedProcess(argv, 0, "/ci\n", "")
+                clock[0] += 3  # A slow but successful peer query.
+                return subprocess.CompletedProcess(argv, 0, f"/{argv[3]}\n", "")
+
+            real = Path
+            with (patch.object(vm, "run", side_effect=run), patch.object(vm.time, "monotonic", side_effect=lambda: clock[0]),
+                  patch.object(vm, "ci_ceiling", REAL_CI_CEILING), patch.object(vm, "guest_held_bytes", return_value=0),
+                  patch.object(vm, "Path", side_effect=lambda *a: root if a == ("/sys/fs/cgroup",) else real(*a))):
+                vm.peer_scan_pass()
+                rooms = [vm.pr_fit_room(dict(self.config, ci_slot=slot), 0, dict(self.caps, memory_available=40 * GIB))
+                         for slot in range(22, 26)]
+        self.assertGreaterEqual(vm._scan_budget["spent"], vm.PR_PEER_SCAN_PASS_SECONDS)
+        self.assertEqual({room["ceiling_unreadable"] for room in rooms}, {False})
+        self.assertEqual({room["ceiling_now"] for room in rooms}, {rooms[0]["ceiling_now"]})
+        self.assertLess(rooms[-1]["ceiling_now"], vm.PR_MIN_MEMORY_GIB)
+
     def test_every_fit_in_a_controller_pass_shares_one_scan_budget(self):
         for index in range(2, 22):
             store.atomic(vm.slot_file(dict(ci_slot=index), "vm.json"),
@@ -402,7 +434,8 @@ class PRGuestFit(unittest.TestCase):
             # Ten empty PR slots, each deferring in the same pass.
             for slot in range(22, 32):
                 vm.pr_fit_room(dict(self.config, ci_slot=slot), 0, dict(self.caps, memory_available=40 * GIB))
-        self.assertLessEqual(sum(timeouts), vm.PR_PEER_SCAN_PASS_SECONDS)
+        # The peers' budget, and one lookup of the CI slice (failed, so not retried this pass).
+        self.assertLessEqual(sum(timeouts), vm.PR_PEER_SCAN_PASS_SECONDS + vm.PR_CI_SLICE_LOOKUP_SECONDS)
         # The next pass has its own budget.
         timeouts.clear()
         with patch.object(vm, "run", side_effect=slow), patch.object(vm.time, "monotonic", side_effect=lambda: clock[0]):
