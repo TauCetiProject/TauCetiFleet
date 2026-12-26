@@ -36,6 +36,11 @@ def recorded_data_dir():
     return Path(recorded or Path.home() / ".local/share/tauceti-fleet").expanduser()
 
 
+def worker_data_home():
+    """The TAUCETI_DATA_HOME the workers run under; without an override their data root is its `root`."""
+    return data_dir() / "worker-data"
+
+
 def read(path, default=None):
     try:
         return json.loads(Path(path).read_text())
