@@ -14,7 +14,7 @@ from pathlib import Path
 from . import ci_tree, github, lean_pressure, lean_runtime
 from .capabilities import clean_file_bytes
 from .process import executable, run
-from .store import FleetError, atomic, data_dir, event, host_config, locked, read, state_dir, try_lock
+from .store import FleetError, atomic, config_dir, data_dir, event, host_config, locked, read, state_dir, try_lock
 
 NIXPKGS = "github:NixOS/nixpkgs/b6018f87da91d19d0ab4cf979885689b469cdd41"
 UBUNTU_URL = "https://cloud-images.ubuntu.com/noble/20260926/noble-server-cloudimg-amd64.img"
@@ -321,7 +321,7 @@ def control_boot_reservation():
 def start(config):
     from .capacity import for_slot
 
-    config = for_slot(config, config.get("ci_slot", 0))
+    config = for_slot(saved_pr_memory_cap(config), config.get("ci_slot", 0))
     with locked(slot_file(config, "vm.lock")):
         prior = read(slot_file(config, "vm.json"), {})
         if prior.get("unit"):
@@ -394,6 +394,21 @@ def start(config):
 START_MEMORY_BYTES = 20 * 1024**3
 STAGING_START_MEMORY_BYTES = 14 * 1024**3
 _start_memory_deferred = False
+
+
+def saved_pr_memory_cap(config):
+    """`config` with host.json's current PR guest cap, not the cap of the caller's earlier snapshot.
+
+    An `enable` that set the cap has returned by the time a guest starts after it, so that
+    guest gets the cap. With no readable host.json the caller's value stands.
+    """
+    try:
+        saved = read(config_dir() / "host.json")
+    except FleetError:
+        saved = None
+    if not isinstance(saved, dict):
+        return config
+    return dict(config, ci_pr_memory_gib=saved.get("ci_pr_memory_gib"))
 
 
 def start_memory_available():
@@ -569,7 +584,9 @@ def _start(config):
     # Before the space check, so a leftover staging disk is reclaimed first.
     remove_warm_disk(config)
     startup_disk = native_runner.DISK_START_GIB if config.get("_ci_backend") == native_runner.RUNTIME else disk_startup_gib(config)
-    if shutil.disk_usage(disk_root()).free < startup_disk * 1024**3:
+    # One reading for both this minimum and a priority-only guest's larger budget below.
+    free = shutil.disk_usage(disk_root()).free
+    if free < startup_disk * 1024**3:
         raise FleetError("Insufficient free space on the guest overlay filesystem for another guest")
     registration = slot_file(config, "ci-registration.json")
     intent = read(registration, {}) if config.get("ci_broker_url") else {}
@@ -587,6 +604,16 @@ def _start(config):
     # registration keeps the choice it was requested with, so the broker can replay it.
     priority_only = (bool(intent.get("priority_only")) if intent else bool(config.get("ci_priority_only"))) and (
         "pr" in config["ci_kinds"] and config.get("ci_slot_runner_group_id") is None)
+    # A priority-only native guest gets the larger disk budget when the host has room for it
+    # now. A new registration without the room is an ordinary one; a pending priority-only
+    # registration keeps its class for the broker's replay, with the ordinary budget.
+    large_disk = False
+    if priority_only and config.get("_ci_backend") == native_runner.RUNTIME:
+        large_disk = free >= native_runner.PRIORITY_START_GIB * 1024**3
+        if not large_disk:
+            event("ci_priority_disk_unavailable", slot=config.get("ci_slot", 0), replayed=bool(intent),
+                  required_gib=native_runner.PRIORITY_START_GIB)
+            priority_only = bool(intent)
     config = dict(config, ci_priority_only=priority_only)
     if config.get("ci_broker_url"):
         # Keep the request identity across lost replies and controller restarts.
@@ -610,7 +637,8 @@ def _start(config):
                 except (FleetError, OSError) as exc:
                     # The shared tree is an optimisation: a job without one takes today's path.
                     event("ci_shared_tree_unavailable", reason=str(exc)[:200])
-            runtime_fields = native_runner.stage(directory, jit, infra=infra, shared_tree=shared_tree)
+            runtime_fields = native_runner.stage(directory, jit, infra=infra, shared_tree=shared_tree,
+                                                  large_disk=large_disk)
         else:
             run(
                 [
