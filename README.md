@@ -1281,9 +1281,11 @@ every login a worker recorded as the source of its isolated copy, which is where
 a worker started with `CLAUDE_CONFIG_DIR` in its launcher's environment keeps
 them. Workers whose agents run on a setup-token read usage with a separate login
 named by `TAUCETI_CLAUDE_USAGE_CREDENTIALS`, a login directory or its credentials
-file, and keep their readings beside it; when the host's `workers --env` or else
-the worker manager's own environment names one as an absolute or `~/` path,
-Fleet looks beside that login instead. The caches are kept per access token.
+file, and keep their readings beside it. Fleet then looks beside that login
+instead: the one stored on the host when the profile has
+`claude_usage_credentials_file`, else the one that the host's `workers --env`, or
+else the worker manager's own environment, names as an absolute or `~/` path.
+The caches are kept per access token.
 Where the login's credentials file names its token (`.credentials.json`, or the
 file `TAUCETI_CLAUDE_USAGE_CREDENTIALS` names; not on macOS for the agents' own
 login, where the worker reads the Keychain first), Fleet

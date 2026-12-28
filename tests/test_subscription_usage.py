@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
-from tauceti_fleet import cli, host, remote, slot_groups, store, subscription_usage
+from tauceti_fleet import claude_credentials, cli, host, remote, slot_groups, store, subscription_usage
 
 NOW = 1_800_000_000.0
 SUBSCRIPTION = dict(claude_billing="subscription", agent="auto")
@@ -484,6 +484,54 @@ class SubscriptionUsage(unittest.TestCase):
             host.start_workers()
         self.assertEqual(subscription_usage.readings(store.host_config(), NOW)["claude"]["windows"]["session"]["left"], 80.0)
         self.assertEqual(subscription_usage.recorded_source(subscription_usage.launched_data_root()), kept)
+
+    def test_a_transferred_usage_login_is_read_beside_the_copy_stored_on_the_host(self):
+        def private(name, text):
+            path = self.root / "home/operator" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+            path.chmod(0o600)
+            return f"~/operator/{name}"
+
+        def add(**keys):
+            """The profile, with these credential files, transferred to this host; its workers' env."""
+            store.atomic(store.config_dir() / "profiles.json", dict(p=dict(
+                github_token_file=private("gh", "synthetic"), claude_billing="subscription", **keys)))
+            with patch.object(host, "install_service"):
+                host.configure(dict(remote.profile("p"), profile="p", ci_allowed=False))
+            config = store.host_config()
+            return config, host.definition_env(config).get(subscription_usage.USAGE_LOGIN)
+
+        def left():
+            usage = subscription_usage.readings(store.host_config(), NOW)["claude"]
+            return usage and usage["windows"]["session"]["left"]
+
+        token = dict(claude_token_file=private("setup-token", "sk-ant-oat01-synthetic"))
+        usage = dict(claude_usage_credentials_file=private("usage/.credentials.json", json.dumps(
+            dict(claudeAiOauth=dict(accessToken="usage-token", refreshToken="synthetic")))))
+        # Newer readings beside the host account's login and the login in the manager's environment, which these workers never use.
+        self.claude_token(self.login, "host-login", 70, 30)
+        other = self.root / "other-login"
+        self.hold(other / ".credentials.json", "other-token")
+        self.claude_token(other / ".tauceti-quota/usage", "other-token", 45, 30)
+        subscription_usage.record_launch_environment({subscription_usage.USAGE_LOGIN: str(other)})
+
+        config, named = add(**token, **usage)
+        stored = claude_credentials.path(claude_credentials.USAGE)
+        self.assertEqual((subscription_usage.usage_setting(config), named), (str(stored), str(stored)))
+        self.assertIsNone(left())
+        self.claude_token(stored.parent / ".tauceti-quota/usage", "usage-token", 38, 60)
+        output = io.StringIO()
+        with patch.object(subscription_usage.time, "time", return_value=NOW), contextlib.redirect_stdout(output):
+            subscription_usage.display(host.rpc(dict(action="status"))["subscription_usage"])
+        self.assertEqual(output.getvalue(), "Claude usage: 5h 62% left, resets in 1h00m; 7d 100% left, no window open (read 1m ago)\n")
+
+        # A setup-token alone names no usage login: worker_env, or else the manager's environment, still does.
+        config, named = add(**token)
+        self.assertIsNone(named)
+        self.assertEqual(left(), 55.0)
+        store.update_host(worker_env={subscription_usage.USAGE_LOGIN: str(stored)})
+        self.assertEqual(left(), 62.0)
 
     def test_worker_data_root_inherited_by_the_worker_launcher_is_searched_by_a_later_status(self):
         hour = 3600

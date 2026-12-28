@@ -9,7 +9,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import slot_groups
+from . import claude_credentials, slot_groups
 from .store import data_dir, state_dir, worker_data_home
 
 SESSION, WEEK = 5 * 3600.0, 7 * 86400.0
@@ -94,9 +94,13 @@ def recorded_source(marker):
 def usage_setting(config):
     """TAUCETI_CLAUDE_USAGE_CREDENTIALS as the workers see it, or "" when they read usage with the agents' login.
 
-    The host's worker_env is laid over the manager's environment, which the
-    launcher recorded.
+    Every worker definition names the login the profile transferred to the host
+    (claude_credentials.worker_env), and worker_env may not name another beside it.
+    Without one, the host's worker_env is laid over the manager's environment,
+    which the launcher recorded.
     """
+    if transferred := config.get(claude_credentials.USAGE):
+        return transferred
     environment = config.get("worker_env") or {}
     raw = environment[USAGE_LOGIN] if USAGE_LOGIN in environment else recorded_value(launch_record(USAGE_LOGIN))
     return raw.strip() if isinstance(raw, str) else ""
