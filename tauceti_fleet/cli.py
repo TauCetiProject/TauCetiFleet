@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 
-from . import activity, attention, broker, goal, host, pool_activity, remote, slot_groups, targets, worker_view
+from . import activity, attention, broker, claude_credentials, goal, host, pool_activity, remote, slot_groups, targets, worker_view
 from .activity_summary import amount
 from .store import FleetError, atomic, config_dir, read
 
@@ -32,6 +32,10 @@ def parser():
                          help="hosts to show side by side" if name == "status" else None)
         cmd.add_argument("--json", action="store_true")
         if name == "status":
+            cmd.description = (
+                "The 'Merged last 24 h' line counts PRs whose changes landed on TauCeti main and the lines "
+                "they inserted in *.lean files (rename-aware insertions summed over landed batches; "
+                "deletions not subtracted). --json has it as _ci.merged_24h.")
             cmd.add_argument("-f", "--follow", action="store_true", help="follow prepared reports in a live, scrollable view")
             cmd.add_argument("--timezone", default="Australia/Sydney", help="merge-queue timestamp timezone (default: Australia/Sydney)")
             cmd.add_argument("--all-jobs", action="store_true", help="include CI control jobs in the pool activity table")
@@ -43,6 +47,7 @@ def parser():
             cmd.add_argument(
                 "--smoke", action="store_true", help="boot small disposable guests without production registration"
             )
+    sub.add_parser("claude-usage-login", help="sign in this host's Claude usage login")
     budget = sub.add_parser("budget", help="inspect or explicitly fund local host grant pools")
     budget.add_argument("host", nargs="?")
     funding = budget.add_mutually_exclusive_group()
@@ -58,6 +63,8 @@ def parser():
     enable.add_argument("--ci-memory-gib", type=int, help="GiB of VM RAM per staging/mixed job")
     enable.add_argument("--ci-memory-budget-gib", type=int, help="aggregate physical CI RAM ceiling; permits guest RAM overcommit and possible OOM failures")
     enable.add_argument("--ci-disk-gib", type=int, help="GiB of writable virtual disk per VM job")
+    enable.add_argument("--ci-pr-memory-gib", type=int,
+                        help="cap shared PR VM guests at this many GiB (vCPUs in proportion); 0 removes the cap")
     enable.add_argument("--workers", action="store_true")
     enable.add_argument("--json", action="store_true")
     native = sub.add_parser("native-runner", help="inspect or refresh the standard disk-backed PR runner image")
@@ -135,7 +142,7 @@ def parser():
     groups = sub.add_parser("slots", help="give groups of worker slots their own agent and work phases")
     groups.add_argument("host")
     change = groups.add_mutually_exclusive_group()
-    change.add_argument("--group", action="append", metavar="COUNT:AGENT[:ROLE,ROLE...]",
+    change.add_argument("--group", action="append", metavar="COUNT:AGENT[:ROLE,ROLE...][:KEY=VALUE...]",
                         help="one group; repeat for each, replacing the saved list")
     change.add_argument("--clear", action="store_true", help="return every slot to the profile's agent and the full rotation")
     groups.add_argument("--json", action="store_true")
@@ -397,6 +404,10 @@ def main(argv=None, *, _status_results=None, _standalone=False):
             except (FleetError, OSError, ValueError, KeyError) as exc:
                 print(json.dumps(dict(ok=False, error=str(exc))))
             return 0
+        if args.command == "claude-usage-login":
+            claude_credentials.sign_in()
+            print("Usage login signed in; doctor counts its four weeks from now.")
+            return 0
         if args.command == "host-daemon":
             host.daemon()
             return 0
@@ -423,7 +434,7 @@ def main(argv=None, *, _status_results=None, _standalone=False):
                     for name, value in _status_results.items()} if _standalone else remote.inventory())
         if args.command == "enable" and not (args.ci or args.workers):
             raise FleetError("Select --ci and/or --workers explicitly")
-        if args.command == "enable" and not args.ci and any(v is not None for v in (args.max_jobs, args.ci_vcpus, args.ci_memory_gib, args.ci_disk_gib, args.ci_memory_budget_gib)):
+        if args.command == "enable" and not args.ci and any(v is not None for v in (args.max_jobs, args.ci_vcpus, args.ci_memory_gib, args.ci_disk_gib, args.ci_memory_budget_gib, args.ci_pr_memory_gib)):
             raise FleetError("CI capacity options require --ci pr, staging, or both")
         if (args.command == "workers" and args.maximum is None and args.self_tested is None
                 and args.forgejo_workers is None and args.maintenance_workers is None
@@ -474,7 +485,7 @@ def main(argv=None, *, _status_results=None, _standalone=False):
             if args.command == "enable":
                 payload.update(ci=args.ci, workers=args.workers, maximum=args.max_jobs,
                                vcpus=args.ci_vcpus, memory_gib=args.ci_memory_gib, disk_gib=args.ci_disk_gib,
-                               memory_budget_gib=args.ci_memory_budget_gib)
+                               memory_budget_gib=args.ci_memory_budget_gib, pr_memory_gib=args.ci_pr_memory_gib)
             if args.command == "native-runner":
                 if args.prepare:
                     payload["prepare"] = True
@@ -568,6 +579,12 @@ def main(argv=None, *, _status_results=None, _standalone=False):
                 results[name] = remote.deploy(entry["target"], **options)
                 continue
             try:
+                if action == "enable" and args.ci_pr_memory_gib is not None:
+                    # A host revision without the cap would drop it and report success.
+                    support = remote.call(entry["target"], dict(action="status"), timeout=90,
+                                          expected_machine_id=entry["machine_id"])
+                    if "ci_pr_memory_gib" not in support:
+                        raise FleetError("this host's revision does not support --ci-pr-memory-gib; update it first")
                 if action == "ci-tree" and args.slots is not None:
                     # A host revision without the split ignores `slots` and would then offer the
                     # tree to every slot. Set the split alone first and require the host to echo
@@ -586,6 +603,13 @@ def main(argv=None, *, _status_results=None, _standalone=False):
                     timeout=4500 if action == "prepare" else 2400 if action in ("enable", "reserve-staging", "infra-slots") or (action == "native-runner" and args.prepare) else 90,
                     expected_machine_id=entry["machine_id"],
                 )
+                if action == "enable" and args.ci_pr_memory_gib is not None and (
+                        "ci_pr_memory_gib" not in results[name]
+                        or (results[name]["ci_pr_memory_gib"] is not None
+                            and type(results[name]["ci_pr_memory_gib"]) is not int)
+                        or results[name]["ci_pr_memory_gib"] != (args.ci_pr_memory_gib or None)):
+                    # A host rolled back since the check above dropped the cap.
+                    raise FleetError("the host did not confirm --ci-pr-memory-gib; check its revision and host.json")
             except FleetError as exc:
                 results[name] = dict(error=str(exc))
         fleet = None
@@ -604,9 +628,10 @@ def main(argv=None, *, _status_results=None, _standalone=False):
             overview = ci_overview.combine([v.get("ci_overview", {}) for v in results.values()], pool_names)
             if not _standalone:
                 overview["pool_activity"] = pool_activity.cached() if _status_results is not None else pool_activity.refresh()
-                from . import queue_history, queue_status
+                from . import merged, queue_history, queue_status
                 overview["queue"] = overview["pool_activity"].get("queue") or queue_status.cached()
                 overview["queue_history"] = queue_history.cached()
+                overview["merged_24h"] = merged.cached()
             overview["queue_timezone"] = args.timezone
             bors_printed = False
 
@@ -670,6 +695,7 @@ def main(argv=None, *, _status_results=None, _standalone=False):
                     else:
                         print("Worker rounds: unknown")
                     print(f"New-round admission limit: {status.get('active_worker_limit', 0)} / {value.get('max_workers', 0)}")
+                    claude_credentials.display(value.get("claude_credentials", []))
                     pressure = value.get("lean_host_pressure")
                     if pressure is not None:
                         health = "healthy" if pressure.get("healthy") else "STALE or unavailable; new CI compilers wait"

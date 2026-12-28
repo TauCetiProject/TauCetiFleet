@@ -11,6 +11,7 @@ import stat
 import sys
 from pathlib import Path
 
+from . import claude_credentials
 from .process import executable, run
 from .store import FleetError, data_dir, host_config, read, state_dir
 
@@ -125,10 +126,16 @@ def worker_memory():
     return memory
 
 
-def memory_pressure(memory, caps, *, recovering=False, reserve=None):
+def memory_pressure(memory, caps, *, recovering=False, reserve=None, headroom_margin=True):
+    """Why new worker rounds should wait for memory, as reasons.
+
+    `headroom_margin=False` leaves the resume margin off the host headroom test, for a caller
+    that paces its own recovery (the controller's proportional allowance, host.Scaler); the
+    working-set test keeps its 85% resume level either way.
+    """
     reasons = []
     floor = reserve if reserve is not None else max(4 * GIB, int(caps["memory_total"] * 0.1))
-    if recovering:
+    if recovering and headroom_margin:
         # Resuming admits every worker at once, and their surveys alone use
         # gigabytes. Without a margin, availability hovering at the floor
         # flaps admission: rounds start, survey, then stop before inference
@@ -140,7 +147,105 @@ def memory_pressure(memory, caps, *, recovering=False, reserve=None):
         reasons.append("worker working set near hard memory limit")
     # Reclaim PSI includes throttling against MemoryHigh and is not evidence of
     # host exhaustion. Let the kernel reclaim cache without pausing API work.
+    # The controller's allowance reads "full" PSI instead: Fleet's own slice first, the host's
+    # second (fleet_memory_psi, host_memory_psi; host.admission_psi).
     return reasons
+
+
+def read_memory_psi(path):
+    """The "full" line of a memory.pressure file (/proc/pressure/memory or a cgroup's): its avg10,
+    avg60 and avg300 (percent of wall time every non-idle task in scope stalled on memory), or None
+    when it cannot be read or parsed."""
+    try:
+        for line in Path(path).read_text().splitlines():
+            name, *fields = line.split()
+            if name == "full":
+                pairs = [field.split("=", 1) for field in fields]
+                values = dict(pairs)
+                if len(values) != len(pairs):
+                    return None
+                psi = {key: float(values[key]) for key in ("avg10", "avg60", "avg300")}
+                if all(0 <= value <= 100 for value in psi.values()):
+                    return psi
+                return None
+    except (OSError, ValueError, KeyError):
+        return None
+    return None
+
+
+def host_memory_psi(path=None):
+    """The host's memory pressure (read_memory_psi of /proc/pressure/memory), or None.
+
+    It counts every process on the host, other users' included.
+    TAUCETI_FLEET_MEMORY_PSI names another file to read (the test suite points it at none).
+    """
+    return read_memory_psi(path or os.environ.get("TAUCETI_FLEET_MEMORY_PSI") or "/proc/pressure/memory")
+
+
+# The user slice holding everything Fleet runs: its CI (tauceti-fleet-ci.slice, with the CI
+# guests and native runners) and its workers (tauceti-fleet-workers.slice).
+FLEET_SLICE = "tauceti-fleet.slice"
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+
+
+def fleet_slice_cgroup(proc_cgroup="/proc/self/cgroup"):
+    """The cgroup directory of FLEET_SLICE under this user's manager whose memory.pressure exists,
+    or None.
+
+    First the path that follows from the user manager this process runs under,
+    user@UID.service/tauceti.slice/tauceti-fleet.slice, which costs no subprocess; then the one
+    systemd's ControlGroup names while the slice is active.
+    """
+    candidates = []
+    try:
+        for line in Path(proc_cgroup).read_text().splitlines():
+            hierarchy, _, path = line.partition("::")
+            if hierarchy != "0" or not path.startswith("/"):
+                continue
+            parts = path.strip("/").split("/")
+            # Only this user's own manager: a process can sit in another user's inherited cgroup.
+            managers = [n for n, part in enumerate(parts) if part == f"user@{os.getuid()}.service"]
+            if managers:
+                candidates.append(CGROUP_ROOT.joinpath(*parts[:managers[0] + 1], "tauceti.slice", FLEET_SLICE))
+    except OSError:
+        pass
+    def readable(candidate):
+        # An inaccessible cgroup path is no slice, not an error that stops admission.
+        try:
+            return (candidate / "memory.pressure").is_file()
+        except OSError:
+            return False
+
+    for candidate in candidates:
+        if readable(candidate):
+            return candidate
+    try:
+        result = run(["systemctl", "--user", "show", FLEET_SLICE, "-p", "ControlGroup", "--value"], check=False,
+                     timeout=5)
+        group = result.stdout.strip() if result.returncode == 0 else ""
+    except FleetError:
+        group = ""
+    if group.startswith("/") and group.rstrip("/").endswith("/" + FLEET_SLICE):
+        candidate = CGROUP_ROOT / group.strip("/")
+        if readable(candidate):
+            return candidate
+    return None
+
+
+def fleet_memory_psi(path=None):
+    """The memory pressure of Fleet's own slice (read_memory_psi of FLEET_SLICE's memory.pressure),
+    or None when the slice cannot be found or its file read. Unlike host_memory_psi it leaves out
+    other users' processes and other slices of this user.
+
+    TAUCETI_FLEET_SLICE_MEMORY_PSI names another file to read (the test suite points it at none).
+    """
+    path = path or os.environ.get("TAUCETI_FLEET_SLICE_MEMORY_PSI")
+    if not path:
+        cgroup = fleet_slice_cgroup()
+        if cgroup is None:
+            return None
+        path = cgroup / "memory.pressure"
+    return read_memory_psi(path)
 
 
 def resources():
@@ -430,7 +535,9 @@ def doctor(config=None, *, probe=True):
     count = jobs(config)
     native_default = native_runner.selected(dict(config, ci_slot=config.get("ci_staging_slots", 0)))
     native_count = count - config.get("ci_staging_slots", 0) if native_default else 0
-    shape = guest_shape(config, caps)
+    # The aggregate checks use the uncapped shape, as before the PR guest cap: a cap only
+    # lowers what guests take, so it must never make readiness stricter.
+    shape = guest_shape(dict(config, ci_pr_memory_gib=None), caps)
     ci_memory = ((count - native_count) * shape["memory_gib"] + native_count * native_runner.MEMORY_GIB) * GIB
     budget = memory_budget_gib(config, caps) * GIB
     overcommit = ci_memory > budget
@@ -446,6 +553,18 @@ def doctor(config=None, *, probe=True):
         "Reduce the aggregate CI memory budget or guest RAM",
         roles=("ci",),
     )
+    if config.get("ci_pr_memory_gib") is not None:
+        try:
+            capacity.check_pr_memory_cap(config, caps)
+            add("ci-pr-memory-cap", "ok",
+                f"A {config['ci_pr_memory_gib']} GiB cap, vCPUs in proportion, applies to shared PR VM slots",
+                roles=("ci",))
+        except FleetError as exc:
+            # A saved cap never blocks: guests ignore an invalid one and boot uncapped.
+            add("ci-pr-memory-cap", "warning", str(exc) + "; PR guests boot uncapped",
+                "Run enable with --ci-pr-memory-gib set to a whole number of GiB from 16 up to the PR guest's "
+                "shape, or --ci-pr-memory-gib 0 to remove the cap",
+                roles=("ci",))
     try:
         used = run(
             ["systemctl", "--user", "show", "tauceti-fleet-ci.slice", "-p", "MemoryCurrent", "--value"], check=False
@@ -709,6 +828,8 @@ def doctor(config=None, *, probe=True):
             "Configure the selected profile and repeat add; use chmod 600 for credential files",
             roles=roles,
         )
+    for check in claude_credentials.report(config, wait=False):
+        add(check["name"], check["status"], check["evidence"], check["remedy"], roles=("workers",))
     if config.get("github_token_file"):
         try:
             from .github import request

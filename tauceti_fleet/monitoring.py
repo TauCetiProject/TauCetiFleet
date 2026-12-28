@@ -101,6 +101,8 @@ def project(entry, value, transport_at=None, connected=False):
     reasons = {
         "all configured workers allowed; CI has CPU priority": "at_ceiling",
         "host memory headroom below reserve": "memory_reserve",
+        "host memory headroom near reserve": "memory_reserve",
+        "host memory headroom recovering": "memory_reserve",
         "configured worker ceiling is zero": "zero_ceiling",
         "workers disabled or host draining": "disabled_or_draining",
     }
@@ -166,7 +168,8 @@ def project(entry, value, transport_at=None, connected=False):
         },
         "worker_admission": {
             "state": admission.get("state") if admission.get("state") in ("at_ceiling", "paused") else "unknown",
-            "reason": reasons.get(admission.get("reason"), "unknown")
+            # A memory-limited reason goes on to give its measurements.
+            "reason": reasons.get(admission["reason"].split(":", 1)[0], "unknown")
             if isinstance(admission.get("reason"), str)
             else "unknown",
         },

@@ -15,17 +15,31 @@ LINK = Path("/fleet-link")
 WORK = Path("/opt/actions-runner/_work")
 SHARED_TREE = Path("/opt/tauceti-shared-tree")
 SHARED_TREE_WAIT = 30
+# The longest the host may hold a job's start for a shared-tree entry being built
+# (ci_tree.HOLD_SECONDS_MAX); a hold answer asking for more is cut to this.
+SHARED_TREE_HOLD_MAX = 3600
 # Must admit a from-source build of the whole library, not just a cache-backed PR
 # build: the nightly verification packs every output into a workspace-local Lake
 # cache as well. A 56 GiB budget stopped that build at 97% of its jobs while
 # cache-backed PR builds already peaked at 43 GiB. Host free space and inodes stay
 # checked separately every two seconds.
 DISK_BUDGET_GIB = 128
+# A priority-only PR guest's budget, chosen by the host at launch (never by guest input) and
+# passed to this bootstrap as TAUCETI_NATIVE_DISK_BUDGET_GIB, which the runner's environment omits. A cold build after a Mathlib bump
+# (159,599 Lake jobs) reached 127.8 GiB at about 92% of its jobs on 26 Dec 2026, so such builds
+# run with the priority label, and its guests get room for the whole build.
+PRIORITY_DISK_BUDGET_GIB = 192
+DISK_BUDGETS_GIB = (DISK_BUDGET_GIB, PRIORITY_DISK_BUDGET_GIB)
 # Full roots contain tens of thousands of cache artifacts. A healthy populated
 # runner already takes ~6s to scan; a 10s wall deadline fails under ordinary I/O
-# contention. Space/inode headroom remains checked every two seconds below.
+# contention. A 120 GiB root took 80 to 118 s at host load 220 to 450 and three
+# 120 s timeouts retired a cold build (26 Dec 2026). Each scan starts 300 s
+# after the previous one started, and the two-second poll enforces the deadline, so a scan
+# killed at 180 s usually leaves about two minutes before the next one (less if a
+# poll is delayed); scans never overlap.
+# Space/inode headroom remains checked every two seconds below.
 DISK_SCAN_INTERVAL = 300
-DISK_SCAN_TIMEOUT = 120
+DISK_SCAN_TIMEOUT = 180
 DISK_SCAN_FAILURES = 3
 
 
@@ -68,27 +82,50 @@ def refresh_shared_tree(wait=SHARED_TREE_WAIT):
     """Ask the host to bind the newest shared-tree entry, if newer than the guest's, and wait.
 
     The guest's entry was leased when it was staged, perhaps long before this job; this runs
-    before any step reads the tree. Without an answer the job keeps the entry it has.
+    before any step reads the tree. Without an answer the job keeps the entry it has. While the
+    builder makes a newer entry, the host may answer `hold`: the job acknowledges it and waits for
+    the final answer until the host's `bind_by_monotonic`, after which the host never binds, and
+    `wait` more seconds.
     """
     if not SHARED_TREE.is_dir():
         return None
     request = secrets.token_hex(8)
-    with (LINK / "events.jsonl").open("a") as stream:
-        stream.write(json.dumps(dict(kind="shared_tree_refresh", request=request, at=time.time())) + '\n')
-        stream.flush()
     deadline = time.monotonic() + wait
+    # The host never binds after deadline_monotonic: host and guest share CLOCK_MONOTONIC.
+    with (LINK / "events.jsonl").open("a") as stream:
+        stream.write(json.dumps(dict(kind="shared_tree_refresh", request=request, at=time.time(),
+                                     deadline_monotonic=deadline)) + '\n')
+        stream.flush()
+    held = False
     while time.monotonic() < deadline:
         try:
             answer = json.loads((LINK / f"shared-tree-lease-{request}.json").read_text())
         except (OSError, ValueError):
             answer = None
-        if isinstance(answer, dict) and answer.get("request") == request:
+        if isinstance(answer, dict) and answer.get("request") == request and answer.get("hold"):
+            if not held:
+                held = True
+                # Host and guest share CLOCK_MONOTONIC: one kernel, no time namespace.
+                bind_by = answer.get("bind_by_monotonic")
+                remaining = bind_by - time.monotonic() if isinstance(bind_by, (int, float)) else 0
+                remaining = max(0, min(remaining, SHARED_TREE_HOLD_MAX))
+                deadline = max(deadline, time.monotonic() + remaining + wait)
+                # The host binds after a hold only once it reads this, so a guest that had stopped
+                # waiting is never bound under a running job. events.jsonl is the one control-link
+                # file the runner user may write.
+                with (LINK / "events.jsonl").open("a") as stream:
+                    stream.write(json.dumps(dict(kind="shared_tree_hold_ack", request=request, at=time.time())) + '\n')
+                    stream.flush()
+                print(f"Shared CI tree: a newer entry is being built; holding this job up to {remaining / 60:.0f} minutes "
+                      f"for it ({answer.get('stale_jobs')} jobs already run on an older entry, limit {answer.get('limit')})",
+                      flush=True)
+        elif isinstance(answer, dict) and answer.get("request") == request:
             if answer.get("refreshed"):
                 print(f"Shared CI tree: now entry {answer.get('entry')} (was {answer.get('previous')})")
             else:
                 print(f"Shared CI tree: kept entry {answer.get('entry')} ({answer.get('reason')})")
             return answer
-        time.sleep(.2)
+        time.sleep(1 if held else .2)
     print("Shared CI tree: no answer from the host; keeping the guest's entry")
     return None
 
@@ -109,9 +146,16 @@ def pressure():
         broker.run(int(os.environ['TAUCETI_NATIVE_PRESSURE_FD']), listener)
 
 
+def disk_budget_gib(environment=None):
+    """The host's budget for this instance; anything but a known value is the ordinary one."""
+    value = (os.environ if environment is None else environment).get('TAUCETI_NATIVE_DISK_BUDGET_GIB', '')
+    return int(value) if value in {str(budget) for budget in DISK_BUDGETS_GIB} else DISK_BUDGET_GIB
+
+
 class DiskUsage:
     """One bounded scan at a time; polling never blocks cheap resource checks."""
-    def __init__(self):
+    def __init__(self, budget_gib=DISK_BUDGET_GIB):
+        self.budget_bytes = budget_gib * 1024**3
         self.child = None
         self.lock = threading.Lock()
         self.next_scan = 0
@@ -189,7 +233,7 @@ class DiskUsage:
                     disk_scan_failures=self.failures, disk_scan_seconds=self.scan_seconds,
                     disk_scan_partial_total=self.partial_scans, disk_scan_partial_streak=self.partial_streak,
                     disk_scan_timeout_seconds=DISK_SCAN_TIMEOUT, disk_scan_interval_seconds=DISK_SCAN_INTERVAL,
-                    disk_budget_bytes=DISK_BUDGET_GIB * 1024**3)
+                    disk_budget_bytes=self.budget_bytes)
 
     def close(self):
         with self.lock:
@@ -229,7 +273,7 @@ def measure_progress(stop, usage):
             reason = 'host disk headroom'
         elif disk.f_favail == 0:
             reason = 'host inode exhaustion'
-        elif usage.allocated is not None and usage.allocated > DISK_BUDGET_GIB * 1024**3:
+        elif usage.allocated is not None and usage.allocated > usage.budget_bytes:
             reason = 'native disk budget'
         elif usage.failures >= DISK_SCAN_FAILURES:
             reason = 'disk usage monitor unavailable'
@@ -271,7 +315,7 @@ def boot():
     pressure_fd = int(os.environ['TAUCETI_NATIVE_PRESSURE_FD'])
     receiver = subprocess.Popen([sys.executable, __file__, 'pressure-loop'], pass_fds=(pressure_fd,))
     stop = threading.Event()
-    usage = DiskUsage()
+    usage = DiskUsage(disk_budget_gib())
     sampler = threading.Thread(target=progress, args=(stop, usage), daemon=True)
     sampler.start()
     try:
@@ -281,6 +325,7 @@ def boot():
         # credentials out of the host's world-readable process command lines.
         environment = dict(os.environ, HOME='/home/runner', ACTIONS_RUNNER_INPUT_JITCONFIG=jit)
         environment.pop('TAUCETI_NATIVE_PRESSURE_FD', None)
+        environment.pop('TAUCETI_NATIVE_DISK_BUDGET_GIB', None)
         runner = subprocess.Popen(['/usr/sbin/runuser', '-u', 'runner', '--', './run.sh'],
                                   cwd='/opt/actions-runner', env=environment)
         while runner.poll() is None:

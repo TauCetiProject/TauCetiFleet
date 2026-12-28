@@ -139,9 +139,30 @@ library, which the nightly verification runs on these slots. These are **not har
 other writers can exceed a budget between observations. No quota provisioning or
 FUSE is required.
 
+Priority-only PR guests (the runners a host registers while priority PR builds wait, see
+`ci_pool.PRIORITY_CLASS`) get a 192 GiB budget instead. A cold build after a Mathlib bump
+reached 127.8 GiB at about 92% of its 159,599 Lake jobs (26 Dec 2026), so such builds carry
+the project's priority PR label. The host chooses the budget when it stages the guest and
+passes it to the trusted bootstrap, which reads it before the runner starts and drops it from
+the runner's environment, so the job's environment cannot raise it. As for every budget here,
+the watchdog and its `du` run inside the guest, so it bounds ordinary builds, not a job that
+uses its guest root against the watchdog. Every
+other guest keeps 128 GiB: ordinary PR, infra and shared-tree builder guests. A priority-only
+guest gets the larger budget only if the host has 200 GiB free (the budget plus the 8 GiB
+threshold) when it starts; otherwise the slot starts an ordinary guest (a pending priority-only
+registration being replayed keeps its class, with the 128 GiB budget). The check reserves
+nothing, and low host space retires every guest that sees it, not only the one writing.
+Two consequences follow:
+
+- Any PR with the priority label can get the 192 GiB budget, whether or not it needs it.
+- A priority build is not guaranteed 192 GiB. Ordinary PR runners also offer the priority
+  class, so it can land on a 128 GiB guest (unlikely while ordinary builds are waiting), and
+  so can a priority-only guest started without room for the larger budget, or replayed from a
+  pending registration. A cold build that does is stopped at the ordinary budget.
+
 Cheap free-space/inode checks and phase observations run every two seconds.
 Allocated disk is measured by one bounded whole-instance scan at most every
-five minutes, with a two-minute scan deadline; slow scans do not block the cheap
+five minutes, with a three-minute scan deadline; slow scans do not block the cheap
 checks. Scanner diagnostics cannot fill an unread pipe. A failed scan retains
 the last verified value and its original timestamp, with its error and age
 reported explicitly. A scan that reports a total after `du` met vanishing or unreadable files (exit 1)
@@ -332,7 +353,34 @@ still visible and attaches the clone in the guest's mount namespace. `native.jso
 records the new entry, and the first as `shared_tree_at_start`. The first entry stays
 leased, since its bind remains beneath the new one. A guest command,
 `tauceti_native_inside.py shared-tree-refresh`, asks the same question later in a job; at
-most four requests per unit are answered. Native cleanup releases every lease the guest
+most four requests per unit are answered.
+
+While the builder runs, a newer entry is on its way, and a PR job starting on its guest's
+entry restores nearly all of main since that entry into its own upper layer: on chungus5 on
+23 Dec 2026 about 62 GB and 0.9 million files a job against 0.7 GB on a matching entry. About
+15 such jobs ran at once while main's new entry was built, held the RAID's I/O pressure at 51%
+and timed out two PR builds' git checkouts. So at most 4 jobs a host start on a stale entry
+while systemd reports the builder's unit active. `stale/<instance>` in the pool records each
+until its supervisor records the job's end (an `unchanged` build forgets its own). The
+job-start request of any other job is held, if its 20 seconds have not passed: the answer says
+`hold` with a `bind_by_monotonic` time (host and guest share one kernel's monotonic clock), and
+the hook prints why and for how long and acknowledges it with a `shared_tree_hold_ack` record
+in `events.jsonl`, the one control-link file its runner user may write. Without that acknowledgement within 5 seconds (a guest that
+had stopped waiting, or a hook from before holds) the job goes on unheld and nothing is bound.
+Otherwise the supervisor's child binds the new entry as soon as it publishes, or lets the job go
+on with its entry as before when the build ends without one, when a stale place frees, or after
+30 minutes. The guest waits for the final answer until `bind_by_monotonic` and 30 seconds more;
+nothing binds after it. Every request also carries the guest's own `deadline_monotonic`, and
+nothing binds within 2 seconds of that either; the supervisor passes it to the refresh child,
+and a request without one is answered without binding or holding. Later requests in a job are never held. Published builds took 20
+minutes at the median and 30 at the 90th percentile on chungus5 in December 2026, and a held
+job started after its build did. Jobs that started on the old entry after main moved but before
+the build did are not counted: the probe starts the build within about 5 minutes of a landing.
+`ci_shared_tree_stale_jobs` (a whole number) and `ci_shared_tree_hold_seconds` (0 to 3600, 0
+for no hold) in `host.json` override the 4 and the 30 minutes; `status.json` reports
+`ci_shared_tree.stale_jobs`.
+
+Native cleanup releases every lease the guest
 holds only once the unit, and so every process that could hold a mount, has stopped. Collection keeps every leased entry and the newest two. It retires the rest by
 renaming them out of `entries/` under the lock, and removes them in a background unit.
 The guest's disk scan excludes the bind.

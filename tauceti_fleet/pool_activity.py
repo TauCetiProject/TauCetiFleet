@@ -129,6 +129,12 @@ def refresh():
     if isinstance(manifest, dict) and "queue" in manifest.get("domains", {}):
         from . import queue_history
         queue_history.refresh()
+    from . import merged
+    try:
+        # Without a queue snapshot this records the outage against the last figures.
+        merged.refresh(manifest)
+    except Exception:  # its cache keeps the reason; it must never cost the pool refresh
+        pass
     try:
         atomic(cache_path(), value)
     except (OSError, ValueError):

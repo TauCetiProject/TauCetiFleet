@@ -216,15 +216,15 @@ class ScalerAdmission(unittest.TestCase):
             status("w6", "running", phase="fix"),
         ]
         scaler = host.Scaler()
-        args = dict(enabled=True, ci_busy=False, available=20, reserve=10, idle=0, maximum=6)
-        self.assertEqual(scaler.step(now=NOW, **dict(args, available=5))[0], 0)
+        args = dict(enabled=True, ci_busy=False, available=40 * GIB, reserve=20 * GIB, idle=0, maximum=6)
+        self.assertEqual(scaler.step(now=NOW, **dict(args, available=0))[0], 0)
         cohort = order(statuses)[:0]
-        target = scaler.step(now=NOW + 5, **args)[0]
+        target = scaler.step(now=NOW + 30, **args)[0]
         cohort = order(statuses, cohort)[:target]
         self.assertEqual(cohort, ["w5"])
-        # Within the ramp step the cohort holds; the next step adds the round under way.
-        self.assertEqual(order(statuses, cohort)[:scaler.step(now=NOW + 10, **args)[0]], ["w5"])
-        self.assertEqual(order(statuses, cohort)[:scaler.step(now=NOW + 40, **args)[0]], ["w5", "w6"])
+        # Within the interval the cohort holds; the next increase adds the round under way.
+        self.assertEqual(order(statuses, cohort)[:scaler.step(now=NOW + 35, **args)[0]], ["w5"])
+        self.assertEqual(order(statuses, cohort)[:scaler.step(now=NOW + 60, **args)[0]], ["w5", "w6"])
 
 
 if __name__ == "__main__":

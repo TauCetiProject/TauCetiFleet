@@ -538,6 +538,9 @@ def display(value, *, section="all"):
         note = f"{age}s old" + ("; stale" if age > 600 or row.get("error") else "")
         return data, note
 
+    if section != "bors" and "merged_24h" in value:
+        from . import merged
+        merged.display(value["merged_24h"], timezone=value.get("queue_timezone", "Australia/Sydney"))
     if section != "overview":
         queue = value.get("queue")
         # The merge-queue table counts every member. Its Bors-compatible feed lists only GitHub

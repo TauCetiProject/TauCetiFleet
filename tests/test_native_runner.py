@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -337,6 +338,85 @@ class NativeRunner(unittest.TestCase):
             register.assert_not_called()
         self.assertIsNone(store.read(vm.slot_file(config, "ci-registration.json")))
 
+    def test_priority_only_guest_gets_the_large_budget_only_with_room(self):
+        config = dict(store.host_config(), **self.config, ci_broker_url="https://broker.invalid", _ci_backend=native.RUNTIME)
+        store.atomic(store.data_dir() / "images/prepared.json", {"sha256": "a" * 64})
+        registered, lose = [], []
+
+        def register(config, name):
+            registered.append(config.get("ci_priority_only"))
+            if lose:
+                lose.pop()
+                raise store.FleetError("lost JIT reply")
+            return 7, "private-jit"
+
+        def launch(free, change):
+            with (patch.object(vm.shutil, "disk_usage", return_value=Mock(free=free * GIB)),
+                  patch.object(github, "jit_config", side_effect=register),
+                  patch.object(vm, "run", return_value=subprocess.CompletedProcess([], 0)),
+                  patch.object(native, "stage", return_value=dict(runtime=native.RUNTIME)) as stage):
+                value = vm._start(dict(config, **change))
+            return value, stage.call_args.kwargs["large_disk"]
+
+        value, large = launch(native.PRIORITY_START_GIB, dict(ci_priority_only=True))
+        self.assertTrue(large)
+        self.assertTrue(value["ci_priority_only"])
+        store.atomic(vm.slot_file(config, "vm.json"), {})
+        # Without room for the large budget, a new registration is an ordinary guest.
+        value, large = launch(native.PRIORITY_START_GIB - 1, dict(ci_priority_only=True))
+        self.assertFalse(large)
+        self.assertNotIn("ci_priority_only", value)
+        self.assertEqual(registered, [True, False])
+        store.atomic(vm.slot_file(config, "vm.json"), {})
+        # An ordinary guest never gets it, however much room there is.
+        value, large = launch(10 * native.PRIORITY_START_GIB, {})
+        self.assertFalse(large)
+        # A pending priority-only registration keeps its class for replay, at the ordinary budget.
+        store.atomic(vm.slot_file(config, "vm.json"), {})
+        lose.append(True)
+        with (patch.object(vm.shutil, "disk_usage", return_value=Mock(free=native.PRIORITY_START_GIB * GIB)),
+              patch.object(github, "jit_config", side_effect=register), patch.object(native, "stage")):
+            with self.assertRaises(store.FleetError):
+                vm._start(dict(config, ci_priority_only=True))
+        self.assertTrue(store.read(vm.slot_file(config, "ci-registration.json"))["priority_only"])
+        value, large = launch(native.PRIORITY_START_GIB - 1, {})
+        self.assertFalse(large)
+        self.assertTrue(value["ci_priority_only"])
+        self.assertEqual(registered[-1], True)
+
+    def test_stage_records_the_host_chosen_budget_for_the_bootstrap(self):
+        with patch.object(native, "image", return_value=dict(sha256="a" * 64)):
+            for name, kwargs, budget in (("ordinary", {}, 128), ("large", dict(large_disk=True), 192),
+                                         ("infra", dict(large_disk=True, infra=True), 128)):
+                with self.subTest(name):
+                    directory = self.root / name
+                    directory.mkdir()
+                    value = native.stage(directory, "jit", **kwargs)
+                    self.assertEqual(value["disk_budget_gib"], budget)
+                    self.assertEqual(native.disk_budget_gib(store.read(directory / "native.json")), budget)
+        for recorded in (None, 129, "192", True, 192.0):
+            self.assertEqual(native.disk_budget_gib(dict(disk_budget_gib=recorded)), native_inside.DISK_BUDGET_GIB)
+        with patch.dict(os.environ, TAUCETI_NATIVE_PRESSURE_FD="9", TAUCETI_NATIVE_DISK_BUDGET_GIB="192"):
+            for recorded, budget in ((192, 192), (None, 128)):
+                environment = native.bootstrap_environment(dict(disk_budget_gib=recorded) if recorded else {})
+                self.assertEqual(native_inside.disk_budget_gib(environment), budget)
+                self.assertEqual(environment["TAUCETI_NATIVE_PRESSURE_FD"], "9")
+
+    def test_one_free_space_reading_decides_both_start_thresholds(self):
+        config = dict(store.host_config(), **self.config, _ci_backend=native.RUNTIME)
+        store.atomic(store.data_dir() / "images/prepared.json", {"sha256": "a" * 64})
+        # Room for an ordinary start but not a large one, then a second reading that would
+        # fall below the start minimum: the guest falls back on the first reading alone.
+        readings = [Mock(free=native.DISK_START_GIB * GIB + 1), Mock(free=native.DISK_START_GIB * GIB - 1)]
+        with (patch.object(vm.shutil, "disk_usage", side_effect=readings) as usage,
+              patch.object(github, "jit_config", return_value=(7, "private-jit")),
+              patch.object(vm, "run", return_value=subprocess.CompletedProcess([], 0)),
+              patch.object(native, "stage", return_value=dict(runtime=native.RUNTIME)) as stage):
+            value = vm._start(dict(config, ci_priority_only=True))
+        usage.assert_called_once()
+        self.assertFalse(stage.call_args.kwargs["large_disk"])
+        self.assertNotIn("ci_priority_only", value)
+
     def test_idle_expiry_never_retires_running_or_newly_online_work(self):
         value = dict(runtime=native.RUNTIME, online_observed_at=100, busy=False)
         own = dict(status="online", busy=False)
@@ -374,7 +454,19 @@ class NativeRunner(unittest.TestCase):
                          b'{"kind":"shared_tree_refresh","request":"../x"}\n')
         requests = []
         lines, _ = native.hook_lines(self.root, 0, requests)
-        self.assertEqual((lines, requests), ([started], ["0123456789abcdef"]))
+        self.assertEqual((lines, requests), ([started], [("0123456789abcdef", None)]))
+        # The guest's own deadline travels with its request to the refresh child.
+        path.write_bytes(started + b'{"kind":"shared_tree_refresh","request":"0123456789abcdef","deadline_monotonic":12.5}\n'
+                         b'{"kind":"shared_tree_refresh","request":"0123456789abcdee","deadline_monotonic":true}\n')
+        requests = []
+        native.hook_lines(self.root, 0, requests)
+        self.assertEqual(requests, [("0123456789abcdef", 12.5), ("0123456789abcdee", None)])
+        # Non-finite or unconvertible deadlines count as missing; none may stop the supervisor.
+        path.write_bytes(started + b''.join(b'{"kind":"shared_tree_refresh","request":"%016x","deadline_monotonic":%s}\n'
+                                            % (n, value) for n, value in enumerate((b"NaN", b"Infinity", b"1" + b"0" * 400, b"7"))))
+        requests = []
+        native.hook_lines(self.root, 0, requests)
+        self.assertEqual([deadline for _, deadline in requests], [None, None, None, 7.0])
         path.write_bytes(started + b'{"kind":"shared_tree_refresh","request":"0123456789abcdef"}\n' * 9)
         requests = []
         native.hook_lines(self.root, 0, requests)
@@ -399,6 +491,10 @@ class NativeRunner(unittest.TestCase):
         # Bounded: a guest cannot make the supervisor lease and bind without end.
         self.assertEqual([c.args for c in refresh.call_args_list],
                          [(self.root, 4242, "%016x" % n) for n in range(native.SHARED_TREE_REFRESHES)])
+        # Only the first, the job-start hook's, may be held for an entry being built.
+        self.assertEqual([c.kwargs["hold"] for c in refresh.call_args_list],
+                         [True] + [False] * (native.SHARED_TREE_REFRESHES - 1))
+        self.assertEqual({c.kwargs["guest_deadline"] for c in refresh.call_args_list}, {None})
 
     def test_started_hook_asks_for_the_newest_shared_tree_only_when_bound(self):
         link = self.root / "control"
@@ -417,6 +513,58 @@ class NativeRunner(unittest.TestCase):
                 native_inside.hook("ci_started")
         kinds = [json.loads(line)["kind"] for line in (link / "events.jsonl").read_text().splitlines()]
         self.assertEqual(kinds, ["ci_started", "ci_started", "shared_tree_refresh"])
+
+    def test_a_held_shared_tree_request_waits_for_the_final_answer(self):
+        link = self.root / "control"
+        tree = self.root / "tree"
+        tree.mkdir()
+        (link / "events.jsonl").touch()
+        polls = []
+
+        def host_answers(_seconds):
+            request = json.loads((link / "events.jsonl").read_text().splitlines()[-1])["request"]
+            polls.append(request)
+            # The hold outlasts the guest's own 0.3 s wait; the final answer comes later.
+            if len(polls) == 1:
+                store.atomic(link / f"shared-tree-lease-{request}.json",
+                             dict(request=request, hold=True, bind_by_monotonic=time.monotonic() + 5, stale_jobs=4, limit=4))
+            elif len(polls) == 3:
+                while time.monotonic() < started + 0.5:
+                    pass
+                store.atomic(link / f"shared-tree-lease-{request}.json",
+                             dict(request=request, refreshed=True, entry="new", previous="old"))
+        started = time.monotonic()
+        with patch.object(native_inside, "LINK", link), patch.object(native_inside, "SHARED_TREE", tree), \
+                patch.object(native_inside.time, "sleep", side_effect=host_answers):
+            answer = native_inside.refresh_shared_tree(wait=0.3)
+        self.assertEqual((answer["refreshed"], answer["entry"]), (True, "new"))
+        # The host binds after a hold only once the guest has acknowledged it, in events.jsonl:
+        # the runner user may write no other file in the control link.
+        records = [json.loads(line) for line in (link / "events.jsonl").read_text().splitlines()]
+        self.assertEqual([r["kind"] for r in records], ["shared_tree_refresh", "shared_tree_hold_ack"])
+        self.assertEqual(records[1]["request"], polls[0])
+        self.assertIsInstance(records[0]["deadline_monotonic"], float)
+        self.assertEqual(sorted(p.name for p in link.iterdir()),
+                         sorted(["events.jsonl", f"shared-tree-lease-{polls[0]}.json"]))
+
+    def test_a_held_request_is_bounded_by_the_hosts_bind_by(self):
+        link = self.root / "control"
+        tree = self.root / "tree"
+        tree.mkdir()
+        (link / "events.jsonl").touch()
+
+        def host_answers(_seconds):
+            request = json.loads((link / "events.jsonl").read_text().splitlines()[-1])["request"]
+            store.atomic(link / f"shared-tree-lease-{request}.json",
+                         dict(request=request, hold=True, bind_by_monotonic=time.monotonic() + 0.2))
+            pause = time.monotonic() + 0.05
+            while time.monotonic() < pause:
+                pass
+        started = time.monotonic()
+        with patch.object(native_inside, "LINK", link), patch.object(native_inside, "SHARED_TREE", tree), \
+                patch.object(native_inside.time, "sleep", side_effect=host_answers):
+            self.assertIsNone(native_inside.refresh_shared_tree(wait=0.3))
+        self.assertLess(time.monotonic() - started, 5)
 
     def test_shared_tree_request_without_an_answer_keeps_the_entry(self):
         link = self.root / "control"

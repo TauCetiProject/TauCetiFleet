@@ -164,12 +164,74 @@ Claude or Codex subscriptions; each applies to every worker slot:
 | `agent` | `claude`, `codex`, or `auto` (the worker chooses per round); `codex` and `auto` require `subscription`, and `auto` excludes `author_model` and `author_effort` | `claude` |
 | `sandbox` | `host` or `bubble`. The worker runs only review rounds in Bubble and refuses work rounds there, so a `bubble` profile authors nothing. Bubble containers run under the Incus daemon, outside the worker slice, so its memory ceiling and CPU weight do not apply to them and host headroom at admission is their only bound; `doctor` warns | `host` |
 | `pace` | Subscription pacing curve as `time%:budget%` points | the worker's curve |
+| `progress_repo` | The TauCetiProgress repository progress rounds run, as `OWNER/NAME`; added to each worker's `env` as `TAUCETI_PROGRESS_REPO` | the worker's pin |
+| `progress_ref` | The revision of it, as a full commit id; written as `TAUCETI_PROGRESS_REF` | the worker's pin |
 
-A subscription profile carries no model credential. Sign in to `claude` or
-`codex` as the host account before enabling workers; each worker copies that
-login into its own home once and keeps following that location. Unlike a model change, changing any of these keys on an
-active host requires a drain before repeating `add`. A key removed from the
-profile returns to its default.
+With these keys alone a subscription profile carries no model credential. Sign
+in to `claude` or `codex` as the host account before enabling workers; each
+worker copies that login into its own home once and keeps following that
+location. Unlike a model change, changing any of these keys on an active host
+requires a drain before repeating `add`. A key removed from the profile returns
+to its default.
+
+Two more keys let a subscription profile carry the Claude sign-in, so the host
+account needs none of its own:
+
+```json
+{
+  "claude_token_file": "~/.config/tauceti-fleet/claude-setup-token",
+  "claude_usage_credentials_file": "~/.config/tauceti-fleet/claude-usage/.credentials.json"
+}
+```
+
+| Key | Holds | Lasts |
+| --- | --- | --- |
+| `claude_token_file` | The token `claude setup-token` prints. Every Claude agent on the host runs on it; it never rotates, so the workers share it | A year from when the file was saved |
+| `claude_usage_credentials_file` | The `.credentials.json` of an ordinary sign-in to the same account, made for one host's fleet alone: `CLAUDE_CONFIG_DIR=~/.config/tauceti-fleet/claude-usage claude auth login`. A setup-token cannot read subscription usage, so workers read their quota windows through this login and renew it themselves (`auto_refresh`). Requires `claude_token_file` | About four weeks from the sign-in |
+
+Both files must be private and are transferred like the other credentials. On
+the host they are stored under `secrets/claude/` and `secrets/claude-usage/` in
+the shape Claude Code reads, and `workers.toml` names only those paths
+(`CLAUDE_CONFIG_DIR`, `TAUCETI_CLAUDE_USAGE_CREDENTIALS`). `doctor` and `status`
+report the days left on each. The token gets a note thirty days before it
+expires and the usage login four days before it stops renewing, each with the
+command that replaces it; a lapsed one blocks worker activation.
+
+Renewing a login replaces its refresh token, so once a worker has renewed the
+usage login the operator's copy no longer works. A repeated `add` therefore
+leaves the host's login in place unless the profile's file holds a different
+sign-in. For the same reason a usage login renews on one host only: the
+setup-token may go to every host, but `add` records in
+`claude-usage-hosts.json` which host each usage login is sent to, before
+sending it and whether or not `add` then succeeds, and refuses it to any other,
+so give each host its own profile and sign-in. When the login is
+due, either sign in again on the operator's machine and repeat `add`, or run
+`tauceti-fleet claude-usage-login` on the host, which runs `claude auth login`
+for the stored login and records when, so `doctor` counts the four weeks from
+then; a profile may name a file the operator's machine does not hold when the
+host is signed in that way. Adding or removing either key takes a
+drained `add`; replacing a credential does not. A worker slot keeps the Claude
+credential directory it first ran with, so give a host these keys before its
+workers first start. On a host whose workers have already run, `add` with
+`claude_token_file` refuses and names the slots that ran with another
+directory, as does an `add` that removes both keys from a subscription host
+whose slots ran with the stored token. Fleet keeps the directory each slot was
+given in `claude-sources.json` in its state directory, so this holds across a
+spell of API billing in between, which keeps a slot's source. A slot the
+manager has retired loses its status file but keeps its isolated home, so it
+counts as having run while that home holds `.tauceti-creds-source`. To move them, keep the workers role stopped and, for each named slot,
+delete `.credentials.json` and `.tauceti-creds-source` from its isolated Claude
+config directory (`state/<slot>/home/.claude` under the worker's data root,
+which the refusal names: `TAUCETI_LEGACY_DATA_ROOT` when `worker_env` sets it,
+else Worker's per-user root while that holds state and `worker-data/root` in
+Fleet's data directory holds none, else the latter; the per-user root is
+`$XDG_DATA_HOME/tauceti`, taking `XDG_DATA_HOME` from `worker_env` when that
+sets it, even to an empty value, or `~/.local/share/tauceti` in the account's
+passwd home when the value is unset, empty or relative) and its status file
+`workers/<slot>.json` in Fleet's state directory; then repeat `add`. The slot
+copies the stored token, or the host's own login, at its next start. The usage login is never copied: each
+worker reads it where it is stored, so changing it reaches every slot at its
+next start.
 
 `slots` gives groups of slots their own agent and work phases in place of one
 agent for all; see [Slot groups](#slot-groups).
@@ -379,6 +441,37 @@ use them, and on a mixed host `reserve-staging` keeps the remaining ordinary
 slots native. Choose VMs for PR work only when a host's owner specifically
 requires VM isolation, and then size them by measured guest memory.
 
+`--ci-pr-memory-gib N` (`ci_pr_memory_gib` in `host.json`) caps the RAM of the VM
+guest of every ordinary slot that takes PR jobs, including a slot that also
+advertises staging, at N GiB, with its vCPUs cut in about the same proportion
+(rounded down, at least one) so each Lean process keeps roughly the uncapped shape's
+share of guest memory. A PR guest's QEMU keeps the
+RAM its build touches until the job ends, so on a host that also runs workers an
+uncapped guest can hold the workers' admission reserve for the whole job (tauchonki,
+26 Dec 2026: a 112 GiB guest touched 42 to 64 GB and kept 60 workers at zero). The
+cap is fixed: it does not follow free memory. N is a whole number of GiB, at least 16
+and at most the uncapped shape. `enable` refuses another value, checking it against the saved
+configuration before writing any slice and again under the host lock, but a saved
+cap never blocks: a guest whose cap is invalid boots at the
+uncapped shape, and `doctor` warns. Doctor's aggregate CI memory
+checks keep using the uncapped shape, so a cap never makes enabling stricter. `0` removes the cap; unset, guests keep the
+uncapped shape. Protected (nightly, docs, control, infra), reserved staging and native
+guests are never capped. The change needs no drain: each guest is sized when it boots,
+so the cap reaches every PR slot as its current one-job guest retires. Each start attempt reads
+the saved cap from `host.json` before it takes its slot's lock, so an attempt that
+begins after `enable` returns gets the cap; one already under way may still launch
+at the old size. One `enable` runs at a time on a host, so no other `enable` can
+change the CI budget between a cap's check and the slice write. On an enabled
+host, an `enable` that changes only the cap writes it alone and restarts no service
+(if another call changes the host meanwhile, it takes the ordinary path);
+`enable` without the option leaves a saved cap as it is. The CLI refuses the option for
+a host whose revision predates it, and fails unless `enable` reports, as a whole number, the cap it set. For example,
+`tauceti-fleet enable local --ci both --ci-pr-memory-gib 32` gives a 96-CPU, 125 GiB
+host 27 vCPU, 32 GiB PR guests. The measured worst TauCeti file needs 8.8 GiB, and the
+guest's compiler check starts a compiler only with room for one such file, so a
+smaller guest runs fewer compilers at once; it is slower, and a build needing more
+than the cap holds can still fail. Choose N from measured builds.
+
 Example CI configurations for dedicated volunteer hosts:
 
 ```sh
@@ -442,6 +535,23 @@ runs staging in its reserved slots only: they and any `ci_protected_slots` keep 
 guests, while each other slot retires its idle runner and lets a busy one finish its
 job, then stays empty. Nothing is cancelled.
 
+The reverse is live too: `tauceti-fleet enable HOST --ci both --max-jobs N` adds PR
+without a drain to a staging-only host that has a staging reservation, or whose
+current slots are all `ci_protected_slots` (such as a host running only a nightly
+slot), provided the guest shape is unchanged and N is no lower than the current slot
+count. The reserved and protected slots keep their guests, labels and CPU weight, so
+staging keeps its priority over PR builds. The other slots start PR guests (disk-native
+PR-only runners on a host with a staging reservation, which can lease the shared build
+tree when `ci-tree HOST --on` is set; PR-and-staging VMs otherwise); a staging guest
+still in one of them finishes its job first. The broker enrollment must already allow
+PR; otherwise the command fails before changing anything. On a host with infra slots,
+keep the slot count (omit `--max-jobs`) so the infra slots stay on top.
+`tauceti-fleet enable HOST --ci staging` undoes this live on a host with a staging
+reservation, even while low available memory would block enabling more CI (only
+while CI is enabled and the host is not draining; every other readiness check still
+applies); a host
+widened only through its protected slots has no reservation, so undoing it needs a drain.
+
 Reserved staging slots used to keep a persistent `warm.qcow2` disk for reusing a
 batch's build tree between attempts. TauCetiTools no longer uses it, so guests get no
 such disk, and a slot deletes its leftover `warm.qcow2` when it next starts a guest
@@ -460,7 +570,7 @@ shared ceiling unless a specific constraint calls for less.
 Increase `--max-jobs` live when the guest shape and accepted job classes are
 unchanged: existing builds keep running and the controller starts the added
 slots independently. Enabling does not restart the controller. Other changes to guest
-shape or job classes (apart from dropping PR from a reserved host, above), and
+shape or job classes (apart from dropping or adding PR on a reserved host, above), and
 reductions in the slot count, still require retiring the current guests first. Each host chooses its runner count with local
 `--max-jobs`; there is no separate broker or dispatcher ceiling for a machine.
 Enrollment authorizes job classes, and a host can select a subset of them.
@@ -484,9 +594,11 @@ Destination selection belongs to the
 existing `pick-runner.yml` dispatcher and its shared selector/recovery scripts;
 Fleet advertises and enforces each machine's capacity.
 
-While CI builds are active, worker admission and the worker soft memory budget
-leave the compiler gate's headroom plus a 1 GiB cushion. This prevents worker
-preparation from consuming freed RAM before CI can resume. Existing rounds keep
+While CI builds are active, the worker reserve and the worker soft memory budget
+leave the compiler gate's headroom plus a 1 GiB cushion. Below that reserve the
+worker allowance shrinks in proportion to the shortfall (see the memory section
+below) rather than closing, so workers still admitted may start rounds while it
+lasts; a lasting shortfall takes the allowance to 0. Existing rounds keep
 running and the hard worker memory limit remains unchanged; when CI finishes,
 workers return to the ordinary host headroom policy.
 
@@ -498,7 +610,7 @@ fleet. Runtime decisions and reasons appear in status output. Host settings are
 in `~/.config/tauceti-fleet/host.json`; role/resource changes should be made while
 drained. Fleet worker state is separate from the account's existing manager.
 
-A reduced allowance (a memory pause, its ramp, a lowered ceiling) admits the same number
+A reduced allowance (a memory shortfall or pause, a lowered ceiling) admits the same number
 of workers, but chooses them by work already invested. Live workers it admitted last pass
 keep their places, so the admitted set only grows as fast as the allowance does; a
 restarted controller keeps the cohort of a decision that has not expired. Places the
@@ -624,6 +736,16 @@ watchdog entry point, so capacity waits do not spend the compiler's execution
 deadline. It leaves the
 official Lean installation untouched, preserving toolchain snapshot cache hits.
 Metadata probes stay fast and ordinary waits stay silent for `lake build --iofail`.
+Waits are bounded, because a held compiler has not yet reached the watchdog's timeout.
+Once a guest's host pressure signal, or its admission broker, has been unavailable for
+5 minutes, its compilers start on local checks instead. After 50 minutes, any compiler starts
+on those checks, whatever the shared margins, CPU use or admission queue say. The local
+checks still need one measured worst file of free RAM in the guest, and on the host while its
+signal is fresh, and allow one such start per guest every 30 seconds. A compiler held for
+5 minutes writes a line to Lake's own stderr every 5 minutes, plus a `::warning::` when it
+starts on the local checks, so a stalled build shows in its log. These lines bypass the
+compiler's captured output, so `--iofail` results do not change; they are written only to a
+pipe or terminal, and dropped when the pipe is full.
 Already-running guests finish with their existing setup before replacement.
 
 CI guests use the host's CPU and memory pressure rather than their own utilization
@@ -778,16 +900,97 @@ parent ceiling. A 1 GiB swap cap is included within the worker
 reservation, deducted from its resident RAM limit; swapped bytes also count in
 the estimated working set. This bounds zram use outside resident accounting.
 
-New work pauses when host available memory falls below the OS reserve or worker
-working memory reaches 90% of its hard RAM limit. After a memory pause, working
-memory must fall below 85% and host available memory must exceed the reserve by
-max(2 GiB, 5% of host RAM) before resuming, preventing repeated start/pause cycles. Missing
-memory evidence fails closed. Existing paid sessions finish. When safe memory
-returns, the configured allowance comes back in six steps 30 seconds apart, so the
-surveys of newly admitted rounds cannot push headroom back below the reserve at once;
-after other pauses it is restored immediately. External admission leases and manual pauses
-retain their existing semantics. JSON status includes the decision under
-`worker_admission`.
+Host available memory below the worker reserve (the OS reserve, or the compiler gate's
+two-file headroom plus 1 GiB while CI is busy: 12.5 and 20.0 GiB on a 125 GiB host) reduces
+the worker allowance in proportion to the shortfall instead of pausing every worker. Each
+worker counts at its footprint: the workers slice's pinned memory per round under way, at
+least 2 GiB (also the figure while fewer than four rounds run) and at most 6 GiB. The
+allowance drops by the number of footprints the shortfall needs, rounded up, at once when a
+shortfall begins or deepens, and again every 30 seconds while it lasts, so a lasting
+shortfall still reaches 0; a shortfall broken by a pass at or above the reserve does not
+count as lasting. At or above the reserve it grows, 30 seconds after its last
+change, by the number of whole footprints of headroom above the reserve, at most a sixth of
+the configured maximum at a time, and never past that maximum; within one footprint of the
+reserve it holds. Until headroom has stayed at or above the reserve for 30 seconds, a new dip
+cuts only for the part deeper than the one already cut. So memory moving across the reserve moves the allowance
+by a few workers instead of between 0 and the maximum: hosts held the full count 5 to 21% of
+the time while above the reserve 38 to 82% of it under the earlier pause, which also needed
+max(2 GiB, 5% of host RAM) above the reserve to resume (20 Dec 2026). Worker working memory at
+90% of its hard RAM limit still pauses every worker, until it falls below 85%; the allowance
+then grows back the same way, and a restarted controller keeps that pause until the 85% level.
+A host memory reading that fails pauses every worker. Existing paid sessions
+finish. After other pauses the allowance is restored immediately, to the memory limit if one
+is in force. External admission leases
+and manual pauses retain their existing semantics. JSON status includes the decision under
+`worker_admission` (state `reduced` while memory limits the allowance), and its reason gives
+the available memory, the reserve, the footprint and the allowance, for example `host memory
+headroom below reserve: 17.6 GiB available against a 20.0 GiB reserve at 2.0 GiB per worker;
+58 of 60 workers allowed`. The decision also records the memory limit (`memory_limited`,
+`memory_target`, the time of its last change and the shortfall it was cut for), which a lease,
+schedule, disk or drain pause keeps while it lasts and a restarted controller resumes. While a
+stale CI runner list holds admission below the memory allowance during a shortfall, cuts are
+from the held count.
+
+Memory pressure acts on the same allowance, with the available-memory reserve above as its
+floor. Each pass the controller reads two "full" PSI lines (the share of time every non-idle task
+in scope stalled on memory): Fleet's own slice's (`memory.pressure` of `tauceti-fleet.slice`
+under the user manager, which holds the CI and the workers; found from systemd's
+`ControlGroup`, else from the user manager the controller runs under) and the host's
+(`/proc/pressure/memory`, other users' processes included). The slice's reading acts, so
+another user's stall does not cut the workers: on chungus5 on 23 Dec 2026 another user's
+parallel Lake build kept the host at 10 to 12% while the workers slice was at 0.02%, and the
+host reading had cut 35 workers to 4. The host's reading acts instead when it is high (10% or
+more, below) and would act more strongly than the slice's (a confirmed cut before a hold, then
+the higher 60-second average), and either available memory is under one and a half times the
+reserve or the slice's own pressure is outside its low band (3% or more, below): our own CI can
+stall the host more than the slice's "full" line shows, and a host near its reserve is short for
+everyone. Once the host's reading acts, available memory must clear one and three quarters of
+the reserve before the slice's reading takes over again, so memory at the edge does not
+alternate cuts with growth; a restarted controller keeps which reading acted last. Without a reading of the slice the host's reading acts alone. The rules
+below apply to whichever reading acts. When its 60-second average is at or above 10% and
+the 10-second average is too, the allowance is cut at once by avg60 / 40 of itself, rounded up
+(a quarter at 10%, at most half from 20%), and again every 30 seconds while both stay there;
+no pressure cut comes within 30 seconds of the last one, and a restarted controller resumes
+that pacing. A pressure cut delays growth, not the shortfall's own cuts. While a stale CI runner
+list holds admission, the cut is taken from the held count. When avg60 is still at or above 10%
+but avg10 has dropped below it, the earlier cuts are working, and the hold below applies. Between 3 and 10% the allowance holds: available memory can still cut it but not grow
+it, except that an allowance below a sixth of the maximum may grow back to that sixth, so a
+host whose CI alone keeps pressure in that band does not sit at 0 workers. A host can instead
+let the allowance creep up in the band with `worker_psi_hold_growth` in `host.json` (workers per
+30 seconds, default 0 to hold). It creeps only while both averages are below 10%, and only by
+whole footprints of headroom above the reserve. tauchonki ran all 60 workers at avg60 0.4 to 9%
+for hours on 20 Dec 2026 with no OOM, but under a strict hold it sat at 10 of 60 while avg60
+was 5 to 7%. With both averages
+below 3% available memory alone decides, as above. A full allowance is left alone below 10%.
+Without either reading (no PSI support, unreadable or malformed files) the rule above applies
+unchanged. The reason names the reading that acted first and the other after it, for example
+`fleet memory pressure high: 40.0 GiB available against a 20.0 GiB reserve at 2.0 GiB per
+worker, fleet memory pressure 20.0% (PSI full avg60, host 4.0%); 30 of 60 workers allowed`, or
+`host memory pressure high: ... host memory pressure 20.0% (PSI full avg60, fleet 5.0%); ...`
+(`fleet slice unreadable` when it had no reading). The decision records the acting reading as
+`memory_psi`, where it came from as `memory_psi_source` (`fleet` or `host`), and both readings
+as `fleet_memory_psi` and `host_memory_psi`. The
+levels come from 20 Dec 2026: avg60 sat at 3 to 9% on tauchonki and chungus4 in normal
+running and at 15 to 34% on chungus5 with all 35 workers admitted on more than 20 GiB
+available; at 22 to 27% on chungus4 the shortfall cut alone took 2 minutes to go from 28 to
+19 of 50 workers. Admission gates new sessions, not running ones, so pressure falls as those
+finish; the 10-second confirmation stops repeated cuts once it does.
+
+However a memory-limited allowance grows (headroom recovering, the one-step catch-up under
+pressure, the hold-band creep), it grows by at most 4 workers in any 3 minutes, so a reopening
+admits a few new rounds at a time instead of a cohort. Cuts are not paced by it. The reason
+says `host memory headroom recovering, pacing new rounds` while the ramp holds growth back, the
+decision records the recent growth as `ramp_grown`, and a restarted controller keeps it.
+While a stale CI runner list holds admission, the allowance does not grow past the held count,
+so the list's return does not release growth that accrued behind it.
+`worker_ramp_workers` (a whole number, 0 for the earlier pace of a sixth of the maximum every 30
+seconds) and `worker_ramp_seconds` (more than 0, at most 86400) in `host.json` override it. On 21 Dec 2026 chungus5 went from
+6 to 35 allowed in 3.5 minutes and its workers' memory rose by 24 GiB over the next 20 minutes
+before pressure cut it to 0, and tauchonki started 62 rounds in 11 minutes; those cohorts swapped
+and prepared their caches together, and their roadmap rounds took 80 to 100 minutes against
+about 50. At 4 every 3 minutes chungus5 takes about 18 minutes to go from 6 to 34 and tauchonki
+about 36 from 10 to 60. Pauses that are not about memory (disable, drain, lease, schedule, disk)
+still restore the allowance at once when they end.
 
 Ad hoc scheduling, capacity experiments and their reports belong to external
 operator scripts. The dated script under `experiments/` records the October 2026
@@ -1287,6 +1490,24 @@ keys: API billing admits only `claude` groups, and an `auto` group excludes
 `author_model` and `author_effort`. `doctor` checks the agent CLI of every group,
 and `status` shows the subscription usage of every group's agent.
 
+A group whose phases include `progress` can also carry the worker's progress
+report settings, which Fleet writes under the same names on that group's
+workers:
+
+```json
+{"count": 1, "agent": "codex", "roles": ["progress"],
+ "progress_strategy": "threshold", "progress_max_open": 3, "progress_skip": ["Sandbox"]}
+```
+
+`progress_strategy` takes `threshold`, `progress_max_open` a positive integer,
+and `progress_skip` a list of roadmap directory names; the worker's reference
+describes each. They need a TauCetiWorker release that reads these keys (an
+older one refuses the whole `workers.toml`) and, for `threshold`, a
+`progress_ref` whose `plan` has the strategy. `progress_repo` and `progress_ref`
+are profile keys and apply to every worker on the host. The longest wait
+between two `threshold` plans is the worker's `TAUCETI_PROGRESS_POLL`, set
+with `workers --env`.
+
 The same list can be read and replaced on a running host, without a drain:
 
 ```sh
@@ -1295,16 +1516,19 @@ tauceti-fleet slots big-server --group 4:auto --group 4:claude:review --group 1:
 tauceti-fleet slots big-server --clear    # every slot alike again
 ```
 
-Each `--group` is `COUNT:AGENT[:ROLE,ROLE...]`; an empty agent, as in
-`2::review`, keeps the profile's. The groups given replace the saved list.
+Each `--group` is `COUNT:AGENT[:ROLE,ROLE...][:KEY=VALUE...]`; an empty agent,
+as in `2::review`, keeps the profile's. A further setting follows as
+`KEY=VALUE`, a list joined by commas:
+`1:codex:progress:progress_strategy=threshold:progress_skip=Sandbox,Drafts`.
+The groups given replace the saved list.
 Repeating `add` applies the profile's `slots` the same way when the profile has
 the key, and leaves the host's groups alone when it does not.
 
 Worker ids stay positional (`fleet-<machine>-<n>`). An edit keeps every worker
 in a group that still describes it and rewrites only the definitions that
 change group: going from the profile above to the command above rewrites two of
-the nine. The worker manager restarts a worker whose `agent` or `only` changed
-once its round in flight finishes. Fleet admits a
+the nine. The worker manager restarts a worker whose `agent`, `only` or
+progress setting changed once its round in flight finishes. Fleet admits a
 worker whose agent or phases were rewritten, including by `--clear`, only once
 its live status shows the new ones, so one that has not started yet waits for
 its first pass after it does.
@@ -1775,6 +1999,28 @@ publication, and are labelled separately from build-only time. Failed refreshes 
 the original facts visibly cached/stale. Existing follow processes need a restart
 to load a new client release.
 
+`status` opens with a project-wide throughput line, for example `Merged last 24 h:
+1,070 PRs, 380,885 Lean LOC (as of 08:03 AEDT)`, and `--json` has the same figures,
+with per-batch rows, under `_ci.merged_24h`. It covers every PR the queue merged into
+TauCeti main, not only Fleet-authored ones. The window is the 24 hours up to the public
+queue snapshot's observation time. PRs are the distinct members of the batches that
+landed in the window with a landing receipt, less members the queue removed or
+withdrew; this matches the `PRs landed` 24h ledger count. `lean_lines_inserted` is
+the lines inserted in `*.lean` files by each landed batch's `base..tip`, from
+Forgejo's compare diff (`git diff -M --histogram`, so renamed files count only their
+edits; deletions are not subtracted), summed over the batches. A line replaced later
+in the window counts each time it lands, so the sum can slightly exceed one diff
+across the whole window. The window's landings must form one unbroken chain of base
+and tip commits from the landing before it, and diffs are checked against their hunk
+headers and declared length; otherwise the refresh fails rather than undercounting.
+Commits pushed to main outside the queue are not counted, and the line says so when
+main's tip is not the last landing. Each landed batch is measured once and cached in
+`status-cache/merged-24h.json`, including batches measured by a refresh that failed
+or hit its 30-second limit. Later refreshes read only the public queue snapshot and a
+few batch shards, at most every five minutes (every minute after a failure), one
+process at a time. A failed refresh keeps the last figures marked cached with the
+reason, and `STALE` once they are over an hour old.
+
 The queue table labels the oldest sealed non-head batch `next head`, with later
 sealed batches `sealed, waiting`. A sealed batch has fixed membership even when
 its preparation has finished; only unsealed batches receive incoming PRs.
@@ -1849,11 +2095,23 @@ Set an environment variable for every worker with `tauceti-fleet workers HOST --
 and remove one with `--unset-env NAME`; both repeat. The host stores them as `worker_env` and
 writes them into each generated worker definition's `env` table, so they survive the controller
 regenerating `workers.toml` on start. Hand edits to that table do not. Workers pick up the change
-between rounds. Names the worker or Fleet sets (`TAUCETI_FLEET_*`, the worker slice, state and
+between rounds. The worker refuses to load a definition whose `env` table is over 16 KiB (each name
+and value plus two), so Fleet refuses a `--env`, `progress_repo` or `progress_ref` change that would
+take `worker_env` and the variables Fleet adds to it past that. Names the worker or Fleet sets (`TAUCETI_FLEET_*`, the worker slice, state and
 runtime directories, OOM score, grant ledger `TAUCETI_BUDGET_DIR`, GitHub state service,
 `GH_TOKEN`, `GH_CONFIG_DIR`, `PATH`), the stores Fleet reads (`TAUCETI_ACTIVITY_DIR`,
 `TAUCETI_GITHUB_SHARED_DIR`, `XDG_STATE_HOME`) and the login locations `CLAUDE_CONFIG_DIR`,
 `CODEX_HOME` and `HOME` are refused; a worker keeps the login it was first seeded from.
+
+The worker manager's `PATH` is Fleet's `bin` directory, then `~/.local/bin` when the
+controller's `PATH` lacks it, then the controller's `PATH` in its own order. So an agent CLI
+installed in `~/.local/bin` (the native Claude Code installer, `uv tool`) wins over an older
+system package of the same name. The controller's `PATH` is the one `add` or `enable` ran
+with on the host; for a remote host that is its non-interactive SSH login. A controller start,
+such as `update`, rewrites the worker manager unit, but a running manager keeps its old `PATH`
+until it restarts (`tauceti workers --config ~/.config/tauceti-fleet/workers.toml manager-stop
+--leave-workers`, then `systemctl --user start tauceti-fleet-workers.service`), and each worker
+takes it at its own next restart.
 
 Set the swap the workers slice may use with `tauceti-fleet workers HOST --swap-gib N` (default 1).
 The host stores it as `workers_swap_gib`, rewrites only that line of its workers slice unit and
