@@ -9,7 +9,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from . import claude_credentials, slot_groups
+from . import capabilities, claude_credentials, slot_groups
 from .store import data_dir, state_dir, worker_data_home
 
 SESSION, WEEK = 5 * 3600.0, 7 * 86400.0
@@ -43,7 +43,8 @@ def claude_login(config):
 USAGE_LOGIN = "TAUCETI_CLAUDE_USAGE_CREDENTIALS"
 # Settings in the manager's environment that move the workers' readings, and the file under
 # Fleet's state that keeps each as the manager inherited it: status runs without that environment.
-LAUNCH_RECORDS = {"TAUCETI_LEGACY_DATA_ROOT": "worker-data-root", USAGE_LOGIN: "worker-claude-usage-credentials"}
+LAUNCH_RECORDS = {"TAUCETI_LEGACY_DATA_ROOT": "worker-data-root", "XDG_DATA_HOME": "worker-xdg-data-home",
+                  USAGE_LOGIN: "worker-claude-usage-credentials"}
 
 
 def launch_record(name):
@@ -66,14 +67,33 @@ def record_launch_environment(environment=None, names=tuple(LAUNCH_RECORDS)):
             launch_record(name).unlink(missing_ok=True)
 
 
+def selected_roots(config):
+    """The data root Worker selects for this host's workers (capabilities.worker_data_root), which is
+    their per-user root while that holds state and Fleet's holds none.
+
+    The host's worker_env is laid over the manager's environment, which the launcher recorded. A
+    manager that has settled the root hands it to its workers, so an XDG_DATA_HOME in worker_env
+    moves only workers that settle it themselves; the root under the manager's is listed as well.
+    """
+    manager = {name: recorded_value(launch_record(name)) or "" for name in ("TAUCETI_LEGACY_DATA_ROOT", "XDG_DATA_HOME")}
+    worker = {**manager, **(config.get("worker_env") or {})}
+    roots = []
+    for environment in (worker, {**worker, "XDG_DATA_HOME": manager["XDG_DATA_HOME"]}):
+        try:
+            roots.append(capabilities.worker_data_root(environment))
+        except OSError:
+            continue  # it cannot be located or inspected; the other roots are still read
+    return roots
+
+
 def worker_roots(config):
     # Workers keep state under the shared data root; earlier worker revisions kept it inside the
     # runtime that created it, so such a runtime can still hold the newest reading.
     roots = [worker_data_home() / "root"]
     roots += (data_dir() / "worker-runtimes").glob("*/lib/python*/site-packages/tauceti_worker")
-    for root in ((config.get("worker_env") or {}).get("TAUCETI_LEGACY_DATA_ROOT"), recorded_source(launched_data_root())):
-        if root and Path(root).is_absolute() and Path(root) not in roots:
-            roots.append(Path(root))
+    for root in (*selected_roots(config), recorded_source(launched_data_root())):
+        if root and root.is_absolute() and root not in roots:
+            roots.append(root)
     return roots
 
 

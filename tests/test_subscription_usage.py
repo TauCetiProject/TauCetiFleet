@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
-from tauceti_fleet import claude_credentials, cli, host, hostos, remote, slot_groups, store, subscription_usage
+from tauceti_fleet import capabilities, claude_credentials, cli, host, hostos, remote, slot_groups, store, subscription_usage
 
 hostos.MACOS = False
 
@@ -41,6 +41,11 @@ class SubscriptionUsage(unittest.TestCase):
         })
         environ.start()
         self.addCleanup(environ.stop)
+        # Worker's per-user data root is under XDG_DATA_HOME, or else the passwd home, whatever HOME says.
+        os.environ.pop("XDG_DATA_HOME", None)
+        passwd_home = patch.object(capabilities, "login_home", return_value=self.root / "login")
+        passwd_home.start()
+        self.addCleanup(passwd_home.stop)
         self.login = self.root / "home/.claude/.tauceti-quota/usage"
 
     def runtime(self, revision):
@@ -193,6 +198,98 @@ class SubscriptionUsage(unittest.TestCase):
         self.codex(self.root / "kept/state/fleet-2/cache/quota-codex.json", 5, (40, 5 * hour, hour))
         self.assertEqual(subscription_usage.readings(configured, NOW)["codex"]["fetched_at"], NOW - 5)
         self.assertEqual(subscription_usage.readings(configured, NOW)["claude"]["fetched_at"], NOW - 60)
+
+    def launch(self, **environment):
+        """Start the worker manager with these settings in its environment; status then runs without them."""
+        token = self.root / "token"
+        token.write_text("synthetic-token")
+        store.update_host(github_token_file=str(token))
+        with (
+            patch.dict(os.environ, environment),
+            patch.object(host, "executable", return_value="/fake/tauceti"),
+            patch.object(host.os, "execv"),
+        ):
+            host.run_workers()
+
+    def codex_left(self, **worker_env):
+        """Codex's five-hour percentage left as the status action reports it with this worker_env, or None."""
+        store.update_host(agent="codex", worker_env=worker_env)
+        with patch.object(subscription_usage.time, "time", return_value=NOW):
+            usage = host.rpc(dict(action="status"))["subscription_usage"]["codex"]
+        return usage and usage["windows"]["session"]["left"]
+
+    def test_readings_under_the_per_user_data_root_reach_status_without_an_explicit_root(self):
+        hour = 3600
+        user = self.root / "x/tauceti"
+        xdg = dict(XDG_DATA_HOME=str(user.parent))
+        self.assertIsNone(self.codex_left(**xdg))
+        self.codex(user / "state/slot1/cache/quota-codex.json", 30, (42, 5 * hour, hour))
+        self.assertEqual(capabilities.worker_data_root(xdg), user)
+        self.assertEqual(self.codex_left(**xdg), 58.0)
+        self.assertEqual(self.codex_left(TAUCETI_LEGACY_DATA_ROOT=str(user)), 58.0)
+        self.assertIsNone(self.codex_left())
+        # So do Claude's: beside a login that a worker with its home there recorded, and under that root's state.
+        config = dict(claude_billing="subscription", worker_env=xdg)
+        custom = self.root / "custom-login"
+        marker = user / "state/slot1/home/.claude/.tauceti-creds-source"
+        marker.parent.mkdir(parents=True)
+        marker.write_text(str(custom))
+        self.cache(custom / ".tauceti-quota/usage/quota-claude-0123456789abcdef.json",
+                   flat(dict(utilization=20, resets_at=iso(NOW + hour)), None), 60)
+        self.assertEqual(subscription_usage.readings(config, NOW)["claude"]["windows"]["session"]["left"], 80.0)
+        self.cache(user / "state/.quota-usage/0011223344556677/quota-claude-0123456789abcdef.json",
+                   flat(dict(utilization=35, resets_at=iso(NOW + hour)), None), 30)
+        self.assertEqual(subscription_usage.readings(config, NOW)["claude"]["windows"]["session"]["left"], 65.0)
+        # An earlier runtime's readings are still found beside it.
+        self.codex(self.runtime("a" * 40) / "state/fleet-1/cache/quota-codex.json", 10, (3, 5 * hour, hour))
+        self.assertEqual(self.codex_left(**xdg), 97.0)
+        # Once Fleet's root holds state, Worker selects that one.
+        self.codex(store.worker_data_home() / "root/state/fleet-1/cache/quota-codex.json", 60, (10, 5 * hour, hour))
+        self.assertNotIn(user, subscription_usage.worker_roots(store.host_config()))
+
+    def test_the_per_user_data_root_follows_the_manager_environment_too(self):
+        hour = 3600
+        inherited, own, default = self.root / "inherited", self.root / "own", self.root / "login/.local/share"
+        for home, age, used in ((inherited, 30, 20), (own, 60, 30), (default, 90, 40)):
+            self.codex(home / "tauceti/state/fleet-1/cache/quota-codex.json", age, (used, 5 * hour, hour))
+        # With no setting anywhere, the per-user root is at the passwd home.
+        self.launch()
+        self.assertEqual(self.codex_left(), 60.0)
+        self.assertEqual(self.codex_left(XDG_DATA_HOME=str(own)), 70.0)
+        # Status runs in another process, which does not share the launcher's environment.
+        self.launch(XDG_DATA_HOME=str(inherited))
+        self.assertNotIn("XDG_DATA_HOME", os.environ)
+        self.assertEqual(self.codex_left(), 80.0)
+        # The manager hands the root it settled to its workers, so theirs in worker_env does not hide it.
+        self.assertEqual(self.codex_left(XDG_DATA_HOME=str(own)), 80.0)
+        roots = subscription_usage.worker_roots(store.host_config())
+        self.assertEqual([root for root in roots if root.name == "tauceti"], [own / "tauceti", inherited / "tauceti"])
+        # An explicit root, in either environment, is taken before any per-user one.
+        explicit = self.root / "explicit"
+        self.assertIsNone(self.codex_left(TAUCETI_LEGACY_DATA_ROOT=str(explicit)))
+        self.launch(XDG_DATA_HOME=str(inherited), TAUCETI_LEGACY_DATA_ROOT=str(explicit))
+        self.assertIsNone(self.codex_left(XDG_DATA_HOME=str(own)))
+
+    def test_the_xdg_data_home_of_a_kept_manager_is_read_from_its_environment(self):
+        hour = 3600
+        home = self.root / "xdg data"
+        self.codex(home / "tauceti/state/fleet-1/cache/quota-codex.json", 60, (20, 5 * hour, hour))
+        self.assertIsNone(self.codex_left())
+        proc, units = self.root / "proc", self.root / "units"
+        (proc / "4242").mkdir(parents=True)
+        (proc / "4242/environ").write_bytes(b"GH_TOKEN=synthetic\0XDG_DATA_HOME=" + os.fsencode(home) + b"\0LANG=C\0")
+        units.mkdir()
+        manager = subprocess.CompletedProcess([], 0, "4242\n", "")
+        with patch.object(host, "units", return_value=units), patch.object(host, "run", return_value=manager), patch.object(host, "PROC", proc):
+            host.start_workers()
+        self.assertEqual(self.codex_left(), 80.0)
+
+    def test_a_per_user_data_root_that_cannot_be_located_leaves_the_other_readings(self):
+        hour = 3600
+        self.codex(self.runtime("a" * 40) / "state/fleet-1/cache/quota-codex.json", 30, (25, 5 * hour, hour))
+        self.assertEqual(self.codex_left(XDG_DATA_HOME="~missing_fleet_account_91/data"), 75.0)
+        with patch.object(capabilities, "inspect", side_effect=PermissionError):
+            self.assertEqual(self.codex_left(XDG_DATA_HOME=str(self.root / "closed")), 75.0)
 
     def test_windows_follow_the_worker_reading_of_each_response_shape(self):
         hour = 3600
