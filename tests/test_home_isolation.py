@@ -9,7 +9,9 @@ from unittest.mock import patch
 
 import fleet_test_home
 
-from tauceti_fleet import activity, host, monitoring, report, store
+from tauceti_fleet import activity, host, hostos, monitoring, report, store
+
+hostos.MACOS = False
 
 TESTS = Path(__file__).resolve().parent
 

@@ -13,7 +13,9 @@ from unittest.mock import patch
 import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
 from tauceti_fleet import ci_overview as overview
-from tauceti_fleet import cli, github, host, remote, store
+from tauceti_fleet import cli, github, host, hostos, remote, store
+
+hostos.MACOS = False
 
 
 class Overview(unittest.TestCase):

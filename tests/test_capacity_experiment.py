@@ -10,7 +10,9 @@ import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep b
 
 from experiments import worker_capacity_20261018 as ramp
 
-from tauceti_fleet import host, store
+from tauceti_fleet import host, hostos, store
+
+hostos.MACOS = False
 
 
 class CapacityExperimentTests(unittest.TestCase):

@@ -12,7 +12,9 @@ from unittest.mock import patch
 
 import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
-from tauceti_fleet import cli, host, remote, store, update
+from tauceti_fleet import cli, host, hostos, remote, store, update
+
+hostos.MACOS = False
 
 # Workers wait rather than start work on a decision expiring further ahead than this
 # (tauceti_worker/fleet_capacity.py, admission_reason).

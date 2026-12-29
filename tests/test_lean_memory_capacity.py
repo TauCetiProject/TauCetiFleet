@@ -5,7 +5,9 @@ from unittest.mock import patch
 
 import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
-from tauceti_fleet import lean_pressure
+from tauceti_fleet import hostos, lean_pressure
+
+hostos.MACOS = False
 
 GIB=1024**3
 
