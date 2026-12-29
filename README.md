@@ -1795,7 +1795,7 @@ tauceti-fleet attention server1 --ack all
 tauceti-fleet attention --json
 ```
 
-The list is built from two sources
+The list is built from three sources
 ([`attention.py`](tauceti_fleet/attention.py)):
 
 - Halted workers: each worker reporting `halted`, with the forge and the reason
@@ -1803,6 +1803,8 @@ The list is built from two sources
   an unqualified reason from an older worker release is GitHub's), what to put
   right on that forge, and the `clear-halt` command. A Forgejo token is replaced
   in the file the worker's `TAUCETI_FORGEJO_TOKEN_FILE` names on the host.
+- Claude credentials: a profile's setup-token or usage login inside its notice
+  period, lapsed or missing, with the sign-in that replaces it.
 - The worker's incident records: a `rebase`, `fix` or `fix-ci` round that ended
   with nothing on the forge (`declined`, with the agent's final message, the pull
   requests it named and the transcript path), and a stage that has used its
@@ -1810,8 +1812,8 @@ The list is built from two sources
   TauCetiWorker's `docs/incidents.md`. A worker release without incident
   records ignores the setting, and this source stays empty.
 
-Halted workers need no setting and leave the list by themselves once the halt
-is cleared; `--ack` applies to incident records only.
+The first two need no setting and leave the list by themselves, once the halt
+is cleared or the credential replaced; `--ack` applies to incident records only.
 
 A record names its pull request's forge, GitHub or a Forgejo instance. A Forgejo
 item, whose origin is the one the worker writes (HTTPS, or HTTP on a loopback
@@ -1902,7 +1904,8 @@ Needs you: 4 items (1 budget-spent, 2 declined, 1 halted)
   tauceti-fleet attention server1
 ```
 
-A host with `incidents` unset shows the block only while a worker is halted.
+A host with `incidents` unset shows the block only while a worker is halted or
+a credential is due.
 
 An incident directory Fleet cannot list is an error in `attention` and a
 `Needs you: unavailable` line in `status`, never an empty list.

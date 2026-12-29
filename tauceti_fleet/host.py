@@ -1974,7 +1974,7 @@ def set_worker_policy(payload):
         config = {**config, **changes}
         loadable_workers(config)
         _preferences_within_maintenance(config)
-        definition_env(config)
+        worker_fields(config)
         if forgejo_checked and config.get("forgejo_workers", 0) > config["max_workers"]:
             raise FleetError("Forgejo worker count exceeds the worker maximum; lower --forgejo-workers with --max")
         if tending_checked:
@@ -1987,7 +1987,6 @@ def set_worker_policy(payload):
     # The maximum is written first, already checked against the policy changes that follow it.
     result = set_worker_maximum(maximum, validate=validate) if maximum is not None else {}
     if changes:
-        worker_fields(dict(host_config(), **changes))
         config = update_host(validate=validate, **changes)
         worker_config(config)
         result.update(changes, detail="Worker policy changes between rounds; active work continues")
