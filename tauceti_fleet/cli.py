@@ -779,6 +779,8 @@ def main(argv=None, *, _status_results=None, _standalone=False):
                     decision = status.get("worker_admission", {})
                     if decision and decision.get("policy") == "opportunistic":
                         print(f"CPU idle: {status['cpu_idle_fraction']:.1%}; workers yield CPU to CI")
+                    elif decision and decision.get("policy") == "memory-count":
+                        print(f"CPU idle: {status['cpu_idle_fraction']:.1%}")
                     elif decision:
                         print(
                             f"CPU idle: {status['cpu_idle_fraction']:.1%}; required for an increase: {decision['cpu_idle_required']:.0%}"
@@ -793,6 +795,12 @@ def main(argv=None, *, _status_results=None, _standalone=False):
                                 )
                             else:
                                 print("Next increase: eligible now, awaiting a fresh controller check")
+                    shared = status.get("shared_host")
+                    if shared:
+                        print(f"Shared machine: {shared['peers']} other installs with {shared['peer_workers']} workers; "
+                              f"this pool may take {shared['share']:.0%} of spare RAM"
+                              + ("; CI is building in another install" if shared["ci_busy"] else "")
+                              + ("; " + shared["error"] if shared["error"] else ""))
                     if status.get("worker_schedule"):
                         from . import schedule
 

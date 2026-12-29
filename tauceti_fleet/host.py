@@ -28,9 +28,11 @@ from . import (
     drive_io,
     focus,
     github,
+    hostos,
     goal,
     lean_pressure,
     native_runner,
+    shared_host,
     slot_groups,
     targets,
     vm,
@@ -39,7 +41,7 @@ from . import (
 from .capabilities import (GIB, clean_file_bytes, doctor, fleet_memory_psi, host_memory_psi, memory_pressure, resources,
                            task_observation, worker_data_root, worker_memory)
 from .process import executable, run
-from .report import snapshot
+from .report import budget_environment, budget_path, snapshot
 from .store import (
     FleetError,
     atomic,
@@ -94,6 +96,7 @@ def controller_environment():
     return environment
 
 
+@hostos.linux
 def install_service(*, restart=True):
     args = " ".join(unit_argument(a) for a in [Path.home() / ".local/bin/tauceti-fleet", "host-daemon"])
     environment = controller_environment()
@@ -114,6 +117,7 @@ def install_service(*, restart=True):
         run(["systemctl", "--user", "restart", target.name])
 
 
+@hostos.linux
 def install_pressure_service():
     """Provision the publisher on both first install and live controller handover."""
     environment = dict(PATH=os.environ.get("PATH", "/usr/bin:/bin"))
@@ -131,6 +135,11 @@ def install_pressure_service():
     run(["systemctl", "--user", "daemon-reload"])
     run(["systemctl", "--user", "enable", "--now", "tauceti-fleet-pressure.service"])
     run(["systemctl", "--user", "try-restart", "tauceti-fleet-pressure.service"])
+
+
+def require_ci(remedy=""):
+    if "ci" not in hostos.roles():
+        raise FleetError("This host's operating system takes no CI runners" + remedy)
 
 
 # Host settings that only CI guests read. While CI is disabled and no guest or
@@ -157,7 +166,8 @@ def data_dir_in_use(config):
     if config.get("data_dir"):
         return Path(config["data_dir"]).expanduser()
     try:
-        unit = (units() / "tauceti-fleet.service").read_text()
+        # Not units(), which creates the directory: a Mac host has no systemd units to read.
+        unit = (Path.home() / ".config/systemd/user/tauceti-fleet.service").read_text()
     except OSError:
         unit = ""
     for line in unit.splitlines():
@@ -273,6 +283,8 @@ def configure(payload):
         if not isinstance(secret, str) or not secret.strip() or len(secret) > 65536:
             raise FleetError("Invalid credential value")
         claude_credentials.validate(key, secret)
+    if dict(current, **updates)["ci_allowed"]:
+        require_ci("; repeat add with --no-ci")
     times = payload.get("credential_times")
     # The usage login first: the stored token takes its subscription fields from it.
     for key in reversed(claude_credentials.KINDS):
@@ -374,8 +386,8 @@ def worker_cache_headroom(caps, *, ci_busy=False):
     return reserve
 
 
-def worker_memory_limits(config, caps, pinned=0, *, ci_busy=False):
-    """Use presently spare RAM; retain a fixed host/swap emergency bound.
+def worker_memory_limits(config, caps, pinned=0, *, ci_busy=False, share=1):
+    """Use this install's share of presently spare RAM; retain a fixed host/swap emergency bound.
 
     Workers and CI share the parent slice's hard ceiling, without a fixed RAM
     split. The soft bound tracks actual headroom. As CI or other host
@@ -386,17 +398,17 @@ def worker_memory_limits(config, caps, pinned=0, *, ci_busy=False):
     maximum = capacity.shared_memory_bytes(caps)
     # MemAvailable already includes reclaimable worker cache. Add only pinned
     # memory, and don't force pointless reclaim below that plus a small cushion.
-    high = min(int(maximum * 0.95), max(pinned + GIB, pinned + caps["memory_available"] - reserve))
+    high = min(int(maximum * 0.95), max(pinned + GIB, pinned + int((caps["memory_available"] - reserve) * share)))
     return high, maximum
 
 
-def refresh_worker_memory(config, caps, memory, *, ci_busy=False):
+def refresh_worker_memory(config, caps, memory, *, ci_busy=False, share=1):
     """Adjust the running slice without restarting work or blocking on reclaim."""
     if not caps["memory_total"]:
         memory["allocation_error"] = "Host memory measurement unavailable; retaining the last worker limit"
         return
     cg = Path(memory["cgroup"])
-    high, _ = worker_memory_limits(config, caps, memory["pinned"], ci_busy=ci_busy)
+    high, _ = worker_memory_limits(config, caps, memory["pinned"], ci_busy=ci_busy, share=share)
     maximum = memory["maximum"]
     high = min(high, int(maximum * 0.95))
     # Ignore sub-256 MiB movement. Opening nonblocking prevents synchronous
@@ -409,6 +421,58 @@ def refresh_worker_memory(config, caps, memory, *, ci_busy=False):
         finally:
             os.close(fd)
     memory["high"] = int((cg / "memory.high").read_text())
+
+
+def host_share(config, claims, slots, *, stale=False):
+    """This install's part of a machine that other accounts' installs also use; None without shared_host_dir.
+
+    `claims` is the shared_host.Heartbeat that renews this install's claim between cycles.
+    """
+    directory = config.get("shared_host_dir")
+    if not directory:
+        claims.clear()
+        return None
+    from . import schedule
+
+    # A paused or draining pool still holds memory, so it keeps its part while any worker lives.
+    admitting = config["workers_enabled"] and not schedule.state(config).get("reason")
+    workers = max(config["max_workers"] if admitting else 0,
+                  sum(bool(w.get("alive")) for w in worker_statuses()))
+    return claims.step(directory, config["machine_id"], workers=workers,
+                       ci_busy=observed_ci_busy(slots, config, stale=stale))
+
+
+def observed_ci_busy(slots, config, *, stale=False):
+    """Whether a CI job runs in this install, from this machine's records and announcements alone.
+
+    While the runner list is stale every live guest counts as busy, as it does for this install's own reserve.
+    """
+    busy = []
+    for index in vm.slots_in_use():
+        try:
+            value = slots.setdefault(index, CISlot(index)).observe(config)
+            busy.append(bool(value.get("busy")) or (stale and bool(value)))
+        except (FleetError, OSError, ValueError, KeyError):
+            # An unreadable record may still belong to a running job.
+            busy.append(True)
+    return any(busy)
+
+
+def announced_ci_busy():
+    """Read-only twin of observed_ci_busy for the heartbeat thread: records and native start hooks.
+
+    A VM guest announces its start on a socket the controller loop owns, so that start
+    waits for the next cycle.
+    """
+    for index in vm.slots_in_use():
+        value = read(vm.slot_file({"ci_slot": index}, "vm.json"), {})
+        if value.get("busy"):
+            return True
+        if native_runner.is_native(value) and any(
+            str(json.loads(line).get("run_id", "")).isdigit() for line in native_runner.hook_lines(value["directory"])[0]
+        ):
+            return True
+    return False
 
 
 REPAIR_SLICE = vm.REPAIR_SLICE
@@ -442,6 +506,7 @@ def ceiling_available(cg):
     return available
 
 
+@hostos.linux
 def refresh_repair_memory():
     """Give TauCetiWorker's repair slice what the VMs leave under the shared ceiling.
 
@@ -479,6 +544,7 @@ def refresh_repair_memory():
     return dict(high=int((cg / "memory.high").read_text()), pinned=pinned, available=available)
 
 
+@hostos.linux
 def install_ceiling(caps):
     """Write the shared hard ceiling; True when a unit file changed.
 
@@ -521,6 +587,7 @@ def set_tasks_max(name, value):
     return True
 
 
+@hostos.linux
 def write_slices(config, caps):
     reserve = max(4 * GIB, int(caps["memory_total"] * 0.1))
     shared = capacity.shared_memory_bytes(caps)
@@ -1125,6 +1192,7 @@ def worker_path():
     return path if local in path.split(os.pathsep) else local + os.pathsep + path
 
 
+@hostos.linux
 def start_workers():
     root = RUNNING_RELEASE
     argv = " ".join(unit_argument(a) for a in [*command(), "run-workers"])
@@ -1164,6 +1232,13 @@ def start_workers():
         if name in names:
             found.setdefault(name, value)
     subscription_usage.record_launch_environment(found, names)
+
+
+@hostos.linux
+def stop_workers():
+    # A manager-service stop no longer contains all workers. Slice stop
+    # includes scopes, manager survivors, and direct-launch fallback work.
+    run(["systemctl", "--user", "stop", "tauceti-fleet-workers.slice"], timeout=45)
 
 
 def manager_ping():
@@ -1214,7 +1289,7 @@ def run_workers():
     os.environ["GH_CONFIG_DIR"] = str(gh_config)
     # Keep the pre-existing per-user budget location even though fleet workers
     # have separate checkout/state/runtime directories.
-    os.environ.setdefault("TAUCETI_BUDGET_DIR", str(Path.home() / ".local/state/tauceti/budget"))
+    os.environ.setdefault("TAUCETI_BUDGET_DIR", str(budget_path()))
     from . import subscription_usage
 
     subscription_usage.record_launch_environment()
@@ -1230,6 +1305,12 @@ def token_digest(token):
     return hashlib.sha256(token.encode()).hexdigest()
 
 
+@hostos.linux
+def manager_active():
+    return not run(["systemctl", "--user", "is-active", "--quiet", "tauceti-fleet-workers.service"], check=False, timeout=2).returncode
+
+
+@hostos.linux
 def manager_process():
     """The running manager's argv and environment (None when unreadable), or None when its service
     process cannot be identified."""
@@ -1633,6 +1714,7 @@ def drain():
     return dict(state="draining", detail="Active work finishes; no new worker rounds or CI guests are admitted")
 
 
+@hostos.linux
 def cpu_sample():
     numbers = [int(v) for v in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
     return sum(numbers), numbers[3] + numbers[4]
@@ -2292,6 +2374,7 @@ def worker_footprint(memory, statuses, *, now):
     return min(WORKER_FOOTPRINT_MAX, max(WORKER_FOOTPRINT, pinned // rounds))
 
 
+@hostos.linux
 class Scaler:
     """The worker allowance: the configured maximum, reduced in proportion to a memory shortfall.
 
@@ -2430,8 +2513,9 @@ class Scaler:
         self.psi_cut_at = now
         return max(0, base - max(1, -int(-round(base * share, 6) // 1)))
 
-    def step(self, *, now, enabled, ci_busy, available, reserve, idle, maximum, pause_reason=None, memory_pause=False,
-             footprint=WORKER_FOOTPRINT, psi=None, fleet_psi=None, held=None, hold_growth=0, ramp=None):
+    def step(self, *, now, enabled, ci_busy, available, reserve, idle, maximum, workers=(), pause_reason=None,
+             memory_pause=False, footprint=WORKER_FOOTPRINT, psi=None, fleet_psi=None, held=None, hold_growth=0,
+             ramp=None):
         """`psi` is the host's PSI reading (host_memory_psi), `fleet_psi` Fleet's own slice's
         (fleet_memory_psi); admission_psi picks the one that acts.
         `ramp` is (workers, seconds): growth of at most that many workers in any that many seconds
@@ -2996,33 +3080,7 @@ class CISlot:
                     value = {}
                     self.close()
                     self.next_vm = time.time() + 5
-        if value and self.client is None:
-            try:
-                self.client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                self.client.connect(str(Path(value["directory"]) / "events.sock"))
-                self.client.setblocking(False)
-            except OSError:
-                self.close()
-        if self.client:
-            try:
-                chunk = self.client.recv(16384)
-                if not chunk:
-                    self.close()
-                else:
-                    self.buffer = (self.buffer + chunk)[-65536:]
-            except BlockingIOError:
-                pass
-            except OSError:
-                self.close()
-            while b"\n" in self.buffer:
-                line, self.buffer = self.buffer.split(b"\n", 1)
-                try:
-                    notice = json.loads(line)
-                    if notice.get("kind") == "ci_started" and not value.get("run_id") and str(notice.get("run_id", "")).isdigit():
-                        value.update(busy=True, run_id=int(notice["run_id"]), job_started_at=time.time())
-                        atomic(path, value)
-                except (ValueError, AttributeError):
-                    pass
+        self.receive(value, path)
         if refresh:
             own = next((r for r in inventory if r["id"] == value.get("runner_id")), {})
             if value and own.get("status") == "online" and not value.get("online_observed_at"):
@@ -3081,6 +3139,45 @@ class CISlot:
             finally:
                 value = ci_priority.persist(config, before, value)
         return value
+
+    def observe(self, config):
+        """The slot's record with job starts already announced on this machine, without asking GitHub."""
+        config = dict(config, ci_slot=self.index)
+        path = vm.slot_file(config, "vm.json")
+        value = read(path, {})
+        if value:
+            value = native_runner.reconcile_events(config, value)
+            self.receive(value, path)
+        return value
+
+    def receive(self, value, path):
+        if value and self.client is None:
+            try:
+                self.client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                self.client.connect(str(Path(value["directory"]) / "events.sock"))
+                self.client.setblocking(False)
+            except OSError:
+                self.close()
+        if self.client:
+            try:
+                chunk = self.client.recv(16384)
+                if not chunk:
+                    self.close()
+                else:
+                    self.buffer = (self.buffer + chunk)[-65536:]
+            except BlockingIOError:
+                pass
+            except OSError:
+                self.close()
+            while b"\n" in self.buffer:
+                line, self.buffer = self.buffer.split(b"\n", 1)
+                try:
+                    notice = json.loads(line)
+                    if notice.get("kind") == "ci_started" and not value.get("run_id") and str(notice.get("run_id", "")).isdigit():
+                        value.update(busy=True, run_id=int(notice["run_id"]), job_started_at=time.time())
+                        atomic(path, value)
+                except (ValueError, AttributeError):
+                    pass
 
 
 def admission_lock():
@@ -3223,6 +3320,7 @@ def daemon():
         # The working-set pause resumes at 85%, across a restart too.
         memory_paused = isinstance(last_status, dict) and "worker working set near hard memory limit" in (
             last_status.get("memory_pressure") or [])
+        claims = shared_host.Heartbeat(announced_ci_busy)
         export = StatusExport()
         drives = drive_io.DriveIO()
         last_tree = 0
@@ -3251,6 +3349,7 @@ def daemon():
             config = host_config()
             try:
                 capacity.controller_config(config)
+                shared = host_share(config, claims, slots, stale=grace.stale)
                 caps = resources()
                 if time.time() - last_results >= 60:
                     collect_ci_results(config)
@@ -3348,7 +3447,8 @@ def daemon():
                     if manifest != written:
                         manifest = written
                         start_workers()
-                reserve = worker_headroom(caps, ci_busy=busy)
+                host_busy = busy or bool(shared and shared["ci_busy"])
+                reserve = worker_headroom(caps, ci_busy=host_busy)
                 maximum = config["max_workers"]
                 lease = read(state_dir() / "worker-admission-lease.json")
                 lease_expired = lease is not None and time.time() >= lease.get("expires_at", 0)
@@ -3368,7 +3468,8 @@ def daemon():
                     memory["tasks"] = task_observation(memory.get("tasks") or {}, previous_tasks, time.time())
                     previous_tasks = memory["tasks"]
                     try:
-                        refresh_worker_memory(config, caps, memory, ci_busy=busy)
+                        refresh_worker_memory(config, caps, memory, ci_busy=host_busy,
+                                              share=shared["share"] if shared else 1)
                     except (OSError, ValueError) as exc:
                         # Retain the last applied limit and admissions on a transient
                         # tuning error; status keeps the operation and failure visible.
@@ -3400,6 +3501,7 @@ def daemon():
                     reserve=reserve,
                     idle=idle,
                     maximum=maximum,
+                    workers=ids,
                     pause_reason=pause_reason,
                     memory_pause=bool(hard),
                     footprint=worker_footprint(memory, statuses, now=time.time()),
@@ -3487,6 +3589,7 @@ def daemon():
                         ci_pr_yielding_to_nightly=bool(nightly),
                         ci_errors=slot_errors,
                         ci_inventory_grace=grace.status(config),
+                        **({"shared_host": shared} if shared else {}),
                     ),
                 )
                 error = None
@@ -3515,6 +3618,7 @@ def daemon():
                     break
                 time.sleep(0.5)
         heartbeat.stop()
+        claims.stop()
         if not handover:
             with admission_lock():
                 atomic(
@@ -3532,7 +3636,7 @@ def status_report(config):
     from . import subscription_usage
 
     pressure = read(state_dir() / "lean-host-pressure.json", {})
-    pressure = dict(pressure, healthy=0 <= time.time() - pressure.get("at", 0) <= 10)
+    pressure = dict(pressure, healthy=0 <= time.time() - pressure.get("at", 0) <= 10) if "ci" in hostos.roles() else None
     return dict(
         machine_id=config["machine_id"],
         profile=config["profile"],
@@ -3622,7 +3726,7 @@ def budget(payload):
             except (InvalidOperation, ValueError):
                 raise FleetError("Grants and rates must be finite and nonnegative; balances finite") from None
             args.append("--" + name.replace("_", "-") + "=" + str(amount))  # "=" keeps negatives one argument
-    return json.loads(run(args, timeout=30).stdout)
+    return json.loads(run(args, timeout=30, env=budget_environment()).stdout)
 
 
 def rpc(payload):
@@ -3632,6 +3736,8 @@ def rpc(payload):
     if expected is not None and expected != host_config()["machine_id"]:
         raise FleetError("Host identity differs from inventory; verify the SSH target before re-enrolling")
     action = payload.get("action")
+    if action in ("ci-autoscale", "native-runner", "enroll", "reserve-staging") or (action == "doctor" and payload.get("smoke")):
+        require_ci()
     if action == "ci-autoscale":
         from .ci_autoscale import host_action
 
@@ -3667,9 +3773,7 @@ def rpc(payload):
             w.get("alive") and w.get("state") not in IDLE_STATES for w in worker_statuses()
         ):
             raise FleetError("Active work is still draining; wait before updating")
-        # A manager-service stop no longer contains all workers. Slice stop
-        # includes scopes, manager survivors, and direct-launch fallback work.
-        run(["systemctl", "--user", "stop", "tauceti-fleet-workers.slice"], timeout=45)
+        stop_workers()
         return dict(quiescent=True)
     if action == "doctor":
         result = doctor()

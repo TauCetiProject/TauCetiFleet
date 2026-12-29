@@ -12,7 +12,9 @@ from unittest.mock import patch
 
 import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
-from tauceti_fleet import claude_credentials, cli, host, remote, slot_groups, store, subscription_usage
+from tauceti_fleet import claude_credentials, cli, host, hostos, remote, slot_groups, store, subscription_usage
+
+hostos.MACOS = False
 
 NOW = 1_800_000_000.0
 SUBSCRIPTION = dict(claude_billing="subscription", agent="auto")

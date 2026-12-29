@@ -8,8 +8,10 @@ from unittest.mock import Mock, patch
 
 import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
-from tauceti_fleet import host, store, vm
+from tauceti_fleet import host, hostos, store, vm
 from tauceti_fleet.store import FleetError
+
+hostos.MACOS = False
 
 GIB = 1024**3
 BROKER_DOWN = FleetError("CI broker returned HTTP 503")

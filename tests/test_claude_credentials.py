@@ -15,7 +15,9 @@ from unittest.mock import patch
 
 import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
-from tauceti_fleet import capabilities, claude_credentials, cli, host, remote, store
+from tauceti_fleet import capabilities, claude_credentials, cli, host, hostos, remote, store
+
+hostos.MACOS = False
 
 DAY = 86400
 TOKEN = "sk-ant-oat01-setup-token"

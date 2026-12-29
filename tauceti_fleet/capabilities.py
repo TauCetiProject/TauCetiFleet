@@ -11,7 +11,7 @@ import stat
 import sys
 from pathlib import Path
 
-from . import claude_credentials
+from . import claude_credentials, hostos
 from .process import executable, run
 from .store import FleetError, data_dir, host_config, read, state_dir
 
@@ -81,6 +81,7 @@ def task_observation(tasks, previous, now):
             "last_rejection_at": now if delta else old.get("last_rejection_at"), "at": now}
 
 
+@hostos.linux
 def worker_memory():
     result = run(
         [
@@ -248,6 +249,7 @@ def fleet_memory_psi(path=None):
     return read_memory_psi(path)
 
 
+@hostos.linux
 def resources():
     memory = {}
     try:
@@ -456,22 +458,8 @@ def worker_build_cache(worker_env):
                 "with tauceti-fleet workers local --env NAME=PATH")
 
 
-def doctor(config=None, *, probe=True):
-    config = config or host_config()
-    checks = []
-
-    def add(name, status, evidence, remedy="", admin="", roles=("workers", "ci")):
-        checks.append(
-            dict(
-                name=name,
-                status=status,
-                evidence=evidence,
-                remedy=remedy,
-                administrator_request=admin,
-                roles=list(roles),
-            )
-        )
-
+@hostos.linux
+def platform_check(add):
     linux = platform.system() == "Linux" and platform.machine() in ("x86_64", "amd64")
     add(
         "platform",
@@ -479,12 +467,10 @@ def doctor(config=None, *, probe=True):
         f"{platform.system()} {platform.machine()}",
         "Version 1 requires Linux x86-64 with systemd and cgroup v2",
     )
-    add(
-        "python",
-        "ok" if sys.version_info >= (3, 11) else "blocked",
-        platform.python_version(),
-        "Install Python 3.11 or newer",
-    )
+
+
+@hostos.linux
+def service_checks(add, probe):
     try:
         result = run(["systemctl", "--user", "show", "-p", "ControlGroup", "--value"], check=False)
         if result.returncode or not result.stdout.strip():
@@ -522,6 +508,35 @@ def doctor(config=None, *, probe=True):
                 "Retry doctor in a systemd user session",
                 "Delegate cpu, memory and pids controllers to this user's systemd manager",
             )
+
+
+def doctor(config=None, *, probe=True):
+    config = config or host_config()
+    checks = []
+
+    def add(name, status, evidence, remedy="", admin="", roles=("workers", "ci")):
+        roles = [r for r in roles if r in hostos.roles()]
+        if not roles:
+            return
+        checks.append(
+            dict(
+                name=name,
+                status=status,
+                evidence=evidence,
+                remedy=remedy,
+                administrator_request=admin,
+                roles=roles,
+            )
+        )
+
+    platform_check(add)
+    add(
+        "python",
+        "ok" if sys.version_info >= (3, 11) else "blocked",
+        platform.python_version(),
+        "Install Python 3.11 or newer",
+    )
+    service_checks(add, probe)
     caps = resources()
     add(
         "capacity",
@@ -706,6 +721,18 @@ def doctor(config=None, *, probe=True):
             "Worker supports live roadmap focus" if supported else "Installed worker ignores the configured roadmap focus",
             "Install a Worker release with roadmap_focus protocol support using a live update", roles=("workers",),
         )
+    if config.get("shared_host_dir"):
+        from . import shared_host
+
+        unusable = shared_host.problem(config["shared_host_dir"])
+        add(
+            "shared-host", "warning" if unusable else "ok",
+            unusable or f"{len(shared_host.peers(config['shared_host_dir'], config['machine_id']))} other installs "
+            f"publish in {config['shared_host_dir']}",
+            "Until this is repaired the install sizes its workers as if it had the machine to itself",
+            "Create the directory, writable by every fleet account, with the sticky bit set",
+            roles=("workers",),
+        )
     from .host import forgejo_credential_path, require_forgejo_credential
 
     try:
@@ -859,7 +886,7 @@ def doctor(config=None, *, probe=True):
             if any(c["status"] == "blocked" for c in relevant)
             else ("ready-with-limitations" if any(c["status"] == "warning" for c in relevant) else "ready")
         )
-    if not config["ci_allowed"]:
+    if not config["ci_allowed"] or "ci" not in hostos.roles():
         readiness["ci"] = "disabled-by-configuration"
     return dict(
         version=1,

@@ -10,7 +10,9 @@ from unittest.mock import patch
 
 import fleet_test_home  # noqa: F401  # isolates HOME, XDG and systemctl; keep before project imports
 
-from tauceti_fleet import ci, host, report, store, vm
+from tauceti_fleet import ci, host, hostos, report, store, vm
+
+hostos.MACOS = False
 
 
 def step(name, outcome="success", number=1, start="00:00:01", end="00:00:02"):

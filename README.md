@@ -31,7 +31,8 @@ tauceti-fleet status
 ```
 
 `add local` installs on the current account. Hosts require Python 3.11+, Linux
-x86-64, systemd user services, and usable CPU/memory cgroup controls. The operator
+x86-64, systemd user services, and usable CPU/memory cgroup controls; a Mac can
+take the workers role alone, see [macOS hosts](#macos-hosts). The operator
 needs `gh` to reuse a selected stored GitHub credential. `prepare` installs the
 latest Worker main revision using user-local uv, and fetches pinned QEMU/cloud-init
 tools through an existing Nix installation when necessary. Without Nix, provide
@@ -113,6 +114,47 @@ retain guests and block pool growth, with an error in status.
 The controller reads the existing capacity cache at most once per 30 seconds;
 foreground status performs no new requests. Broker-enrolled hosts retain their
 existing pool behavior.
+
+## macOS hosts
+
+A Mac takes the workers role and nothing else. `add`, `doctor`, `prepare`,
+`enable --workers`, `workers`, `focus`, `status`, `drain` and `update` work
+against it as they do against a Linux host:
+
+```sh
+tauceti-fleet add kim@mac-studio --no-ci
+tauceti-fleet prepare mac-studio
+tauceti-fleet enable mac-studio --workers
+```
+
+- **Services.** launchd agents stand in for the systemd units:
+  `org.tauceti.fleet` (the controller) and `org.tauceti.fleet.observe` (status
+  observations every five minutes) in `~/Library/LaunchAgents`, and
+  `org.tauceti.fleet.workers` (the worker manager), which the controller loads
+  from `~/.config/tauceti-fleet/launchd` so that it never starts without the
+  controller. Their output goes to `~/.local/state/tauceti-fleet/logs`.
+- **Login session.** LaunchAgents run only while the account is logged in at
+  the Mac's desktop. `doctor` blocks without that session and notes when
+  automatic login is off, since the services then wait for a login after a restart.
+- **No CI.** `add` needs `--no-ci`; `enroll`, `enable --ci`, `native-runner`,
+  `reserve-staging` and `doctor --smoke` are refused, and `doctor` lists no CI checks.
+- **No CPU or memory limits.** macOS has no slices, so admission counts each
+  worker as 4 GiB of memory. The controller admits at most as many workers as
+  total memory less the OS reserve holds, and admits an idle worker only while
+  free memory less the reserve holds another; a worker with a live round in
+  progress (a heartbeat from the last 30 seconds) costs nothing. As on Linux, no
+  new round starts while available memory is below the reserve. `status` shows
+  the count and its reason and has no worker memory section.
+- **Sandbox.** Rounds run on the host, the worker's default `host` sandbox.
+- **Moving Fleet's directories.** launchd keeps the worker manager's loaded
+  definition, which names the `TAUCETI_FLEET_*` directories, until it is
+  unloaded, and Fleet keeps it loaded so that rounds survive `drain` and
+  `update`. While it is loaded, `add` and the controller refuse other
+  directories: drain the host, wait for its rounds to end, run `launchctl
+  bootout gui/$(id -u)/org.tauceti.fleet.workers` on it, then repeat `add`.
+- **PATH.** The agents inherit the PATH of the SSH session that installed them.
+  That non-interactive PATH (zsh reads `~/.zshenv`) must provide Python 3.11+,
+  `uv`, and the worker tools `doctor` lists.
 
 ## Profiles
 
@@ -1001,6 +1043,68 @@ worker ceiling remains under the ordinary controller and budget checks. Queue
 overload, an OOM kill, disabled workers, or lost observations can explicitly
 pause new work. Stopping the experiment itself preserves the current ceiling.
 
+## Several installs on one machine
+
+Several Unix accounts can each run their own install on one machine: units,
+slices, state and the host identity all belong to the account. Each controller
+still measures the whole machine. Where an administrator limits each account's
+user slice, every install already sizes itself inside its own limit. Without
+administrator access, the installs can divide the machine among themselves by
+naming one directory in each account's `host.json`:
+
+```json
+{"shared_host_dir": "/srv/tauceti-fleet-shared"}
+```
+
+The running controller picks the setting up at its next five-second cycle, with
+no restart; removing it returns the install to sizing itself alone. The directory
+must already exist and be writable by every fleet account. Fleet never creates
+it or changes its permissions. Set the sticky bit so that no account can replace
+another's file, use the directory for nothing else, and keep it on local storage:
+it is read and written inside the controller loop.
+
+Each cycle the controller writes `<machine_id>.json` there, mode 0644:
+
+```json
+{"version": 1, "expires_at": 1762750000.0, "workers": 8, "ci_busy": false}
+```
+
+`workers` is the install's worker ceiling while workers are enabled and inside
+any weekly schedule, or the number of its workers still alive if that is larger. `ci_busy` reports a CI job
+running in that install, or, while its runner list is unavailable, any live CI
+guest, which that install already counts as busy for its own reserve. A claim expires after 15 seconds, so an install whose
+controller has stopped drops out. Each cycle starts by publishing the claim from
+the install's own job records and the job starts its guests have announced,
+before any request to GitHub, and a background thread renews it every five
+seconds, so a cycle that waits on GitHub or fails keeps a running CI job's claim
+alive. Each renewal also marks CI busy when a job record or a native runner's
+start hook shows a job that began during the wait; a VM guest's start, and the
+end of any job, show at the next cycle. The other installs' claims change two
+decisions:
+
+- The worker soft memory limit grows by the install's share of spare RAM, its
+  `workers` over the sum of everyone's, where an install alone grows by all of
+  it. The share is of the RAM spare at that moment and is recomputed each cycle,
+  so RAM that an idle install leaves unused goes to the others over successive
+  cycles.
+- A CI job in any install raises the worker reserves in all of them as an
+  install's own CI does: admission pauses at the compiler gate's headroom, and
+  the soft limit keeps one worst-case Lean file free.
+
+Everything else stays per install. Each account's `tauceti-fleet.slice` keeps
+its own hard limit of host RAM minus the OS reserve, so across accounts the
+reserve rests on the soft limits and on every install pausing at the same
+measurement. Each install admits its own `max_workers`; choose ceilings that fit
+the machine together. CI compiler permits, the ten-second spacing of guest
+starts and guest sizes are per install, and CPU weights rank CI above workers
+only inside one account. Lean starts on workers need no claim: each waits on
+machine-wide CPU use and available RAM. Claims are taken on trust: an account
+that publishes a false one can hold the other installs' workers back.
+
+`status` shows the number of other installs, their workers and this install's
+share; `doctor` adds a `shared-host` check. An unusable directory appears in
+both, and until it is repaired the install sizes itself alone.
+
 ## GitHub CI setup
 
 The controller reconciles each guest with the existing GitHub runner inventory.
@@ -1403,6 +1507,11 @@ imports `tests/fleet_test_home.py` before any project code: it gives the run a t
 HOME and XDG directories and a recording `systemctl`, and fails the run if a real
 user unit names its temporary directory. Credentials and runtime state are never part of release
 archives. `release.json` pins the required TauCetiWorker commit.
+
+Test modules that drive the systemd, cgroup and /proc side set
+`hostos.MACOS = False` after their imports, so that on a Mac they cannot take
+the launchd side and reach the developer's own `launchctl`; `tests/test_macos.py`
+patches it to true and replaces every `run`.
 
 See [local validation](docs/validation.md) for measured rootless tests and the
 remaining activation checks.
