@@ -270,6 +270,13 @@ class SubscriptionUsage(unittest.TestCase):
         self.launch(XDG_DATA_HOME=str(inherited), TAUCETI_LEGACY_DATA_ROOT=str(explicit))
         self.assertIsNone(self.codex_left(XDG_DATA_HOME=str(own)))
 
+    def test_a_mac_reads_the_per_user_data_root_worker_uses_there(self):
+        root = self.root / "login/Library/Application Support/tauceti/data"
+        self.codex(root / "state/slot1/cache/quota-codex.json", 30, (42, 5 * 3600, 3600))
+        with patch.object(hostos, "MACOS", True):
+            value = subscription_usage.readings(dict(agent="codex"), NOW)["codex"]
+        self.assertEqual(value["windows"]["session"]["left"], 58.0)
+
     def test_the_xdg_data_home_of_a_kept_manager_is_read_from_its_environment(self):
         hour = 3600
         home = self.root / "xdg data"

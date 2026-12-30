@@ -397,8 +397,12 @@ def worker_data_root(worker_env):
         return expanded(worker_env["TAUCETI_LEGACY_DATA_ROOT"])
     fixed = data_dir() / "worker-data/root"
     shared = worker_env["XDG_DATA_HOME"] if "XDG_DATA_HOME" in worker_env else os.environ.get("XDG_DATA_HOME")
-    user = (expanded(shared) if shared and expanded(shared).is_absolute()
-            else login_home() / ".local/share") / "tauceti"
+    if shared and expanded(shared).is_absolute():
+        user = expanded(shared) / "tauceti"
+    elif hostos.MACOS:
+        user = login_home() / "Library/Application Support/tauceti/data"
+    else:
+        user = login_home() / ".local/share/tauceti"
     established = inspect(user / "state")
     return user if established and stat.S_ISDIR(established.st_mode) and not inspect(fixed / "state") else fixed
 
