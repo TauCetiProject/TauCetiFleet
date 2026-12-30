@@ -50,6 +50,9 @@ MAX_JOBS = 4096
 
 def guest_shape(config, caps=None):
     """Expose shared host capacity, not a fixed fraction reserved per guest."""
+    if config.get("_ci_shape"):
+        # A start-time shape chosen for this guest (vm.pr_guest_fit).
+        return dict(config["_ci_shape"])
     if config.get("ci_kinds") == ["queue-control"]:
         return dict(vcpus=4, memory_gib=8)
     if config.get("ci_kinds") in (["control"], ["pr-status"]):
