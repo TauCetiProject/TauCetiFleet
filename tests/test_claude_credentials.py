@@ -212,6 +212,20 @@ class ClaudeCredentials(unittest.TestCase):
             # Worker ignores a relative XDG_DATA_HOME, and finds the default at the passwd home, not $HOME.
             with patch.dict(os.environ, XDG_DATA_HOME="xdg", HOME=str(self.root)):
                 self.assertEqual(capabilities.worker_data_root({}), login / ".local/share/tauceti")
+            # On a Mac the default is the login home's Application Support; an absolute XDG_DATA_HOME still replaces it.
+            with patch.object(hostos, "MACOS", True):
+                mac = login / "Library/Application Support/tauceti/data"
+                self.assertEqual(capabilities.worker_data_root(dict(XDG_DATA_HOME="")), fleet)
+                (mac / "state").mkdir(parents=True)
+                self.assertEqual(capabilities.worker_data_root(dict(XDG_DATA_HOME="")), mac)
+                self.assertEqual(host.worker_store_paths(dict(worker_env=dict(XDG_DATA_HOME="")))[0], mac)
+                self.assertEqual(capabilities.worker_data_root(dict(XDG_DATA_HOME=str(worker))), worker / "tauceti")
+            # A state that is a symbolic link loop counts as none, in either root.
+            (fleet / "state").symlink_to("state")
+            self.assertEqual(capabilities.worker_data_root({}), user)
+            (user / "state").rmdir()
+            (user / "state").symlink_to("state")
+            self.assertEqual(capabilities.worker_data_root({}), fleet)
 
     def retired_slot_keeps_its_pin(self, root, **worker_env):
         """Two slots run with the token, keeping their isolated homes under the worker data root `root`, the

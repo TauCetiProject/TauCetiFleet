@@ -2752,19 +2752,7 @@ def worker_store_paths(config):
             return default
         return login / value[2:] if value.startswith("~/") else Path(value)
 
-    # The worker takes an explicit root first and looks no further (paths.py: legacy_data_root).
-    root = placed("TAUCETI_LEGACY_DATA_ROOT", None)
-    if root is None:
-        xdg = Path(env.get("XDG_DATA_HOME") or "").expanduser()
-        if xdg.is_absolute():
-            user = xdg / "tauceti"
-        elif sys.platform == "darwin":
-            user = login / "Library/Application Support/tauceti/data"
-        else:
-            user = login / ".local/share/tauceti"
-        fleet = data_dir() / "worker-data/root"
-        # A worker that already has state under its user data root keeps it there until Fleet's root has some.
-        root = user if (user / "state").is_dir() and not (fleet / "state").exists() else fleet
+    root = worker_data_root(env)
     shared = placed("TAUCETI_GITHUB_SHARED_DIR",
                     Path(env.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "tauceti/github-shared")
     # Worker's migration moves each part of a root (state, checkouts, logs, ...) on its own, leaving a

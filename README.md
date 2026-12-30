@@ -1383,7 +1383,8 @@ the workers' data root: `worker-data/root` in Fleet's data directory, a
 `TAUCETI_LEGACY_DATA_ROOT` set with `workers --env` or in the worker manager's
 own environment, and, while it holds worker state and `worker-data/root` holds
 none, Worker's per-user root (`$XDG_DATA_HOME/tauceti`, with `XDG_DATA_HOME` from
-either place, else `~/.local/share/tauceti`). It also looks in the runtimes of
+either place, else `~/.local/share/tauceti`, or on a Mac
+`~/Library/Application Support/tauceti/data`). It also looks in the runtimes of
 earlier Worker revisions. When Codex reported its
 limit reached, the line says so before the percentages, and the JSON reading has
 `limit_reached`. Claude readings are looked for beside `~/.claude` and beside
