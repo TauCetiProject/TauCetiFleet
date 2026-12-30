@@ -383,7 +383,9 @@ class ClaudeCredentials(unittest.TestCase):
         self.add()
         held = store.config_dir() / "secrets/claude-usage/.credentials.json"
         replies = []
-        with held.with_name(".credentials.json.refresh.lock").open("a") as lock:
+        # Status also looks for usage readings under Worker's per-user data root, at the passwd home.
+        with held.with_name(".credentials.json.refresh.lock").open("a") as lock, \
+                patch.object(capabilities, "login_home", return_value=self.root / "login"):
             fcntl.flock(lock, fcntl.LOCK_EX)
             reading = threading.Thread(target=lambda: replies.append(host.rpc(dict(action="status"))))
             reading.start()

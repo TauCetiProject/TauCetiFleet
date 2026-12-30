@@ -83,6 +83,16 @@ def validate(raw):
     return groups
 
 
+def group_agent(config, group):
+    """The agent a group's workers are written with: its own, else the profile's, which defaults to claude."""
+    return group.get("agent") or config.get("agent") or "claude"
+
+
+def agents(config):
+    """The agent of each group's workers, or of every worker when the profile has no groups."""
+    return [group_agent(config, group) for group in config.get("slots") or [{}]]
+
+
 def parse(text):
     """One --group value: COUNT:AGENT[:ROLE,ROLE...][:KEY=VALUE...]; an empty AGENT keeps the profile's.
 
@@ -252,8 +262,7 @@ def layout(config, old, worker_fields):
     `old` holds the existing definitions in position order. One outside every
     group keeps its agent and phases, and its other keys follow the profile.
     """
-    default = config.get("agent") or "claude"
-    wanted = [dict({key: group[key] for key in KEYS if key in group}, agent=group.get("agent") or default)
+    wanted = [dict({key: group[key] for key in KEYS if key in group}, agent=group_agent(config, group))
               for group in config["slots"]]
     prior = [dict({key: worker[name] for key, (name, *_) in KEYS.items() if worker.get(name)}, agent=worker.get("agent"))
              for worker in old]
