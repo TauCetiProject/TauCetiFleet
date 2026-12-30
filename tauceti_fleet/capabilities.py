@@ -403,8 +403,18 @@ def worker_data_root(worker_env):
         user = login_home() / "Library/Application Support/tauceti/data"
     else:
         user = login_home() / ".local/share/tauceti"
-    established = inspect(user / "state")
-    return user if established and stat.S_ISDIR(established.st_mode) and not inspect(fixed / "state") else fixed
+
+    def held(root):
+        """inspect() of the root's state; a symbolic link loop is None, since Worker's is_dir() and exists() answer False."""
+        try:
+            return inspect(root / "state")
+        except OSError as error:
+            if error.errno != errno.ELOOP:
+                raise
+            return None
+
+    established = held(user)
+    return user if established and stat.S_ISDIR(established.st_mode) and not held(fixed) else fixed
 
 
 def worker_build_cache(worker_env):

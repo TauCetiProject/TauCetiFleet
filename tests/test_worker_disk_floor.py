@@ -187,6 +187,20 @@ class ControllerPass(unittest.TestCase):
             self.assertIn("cannot tell where the workers keep their data", done["admission"]["reason"])
             self.assertIsNone(done["status"]["error"])
 
+    def test_a_symbolic_link_loop_in_an_unused_per_user_root_pauses_no_workers(self):
+        # Worker's is_dir() answers False for the loop, so its workers use Fleet's root and need no pause.
+        fleet = store.data_dir() / "worker-data/root"
+        (fleet / "state").mkdir(parents=True)
+        user = Path(self.enterContext(passes.tempfile.TemporaryDirectory())) / "tauceti"
+        user.mkdir()
+        (user / "state").symlink_to("state")
+        store.update_host(worker_env=dict(XDG_DATA_HOME=str(user.parent)))
+        with patch.object(host.shutil, "disk_usage", lambda path: Usage(0, 0, 500 * GIB)):
+            [done] = self.run_passes([passes.RUNNERS])
+        self.assertEqual(done["admission"]["workers"], ["w1", "w2"])
+        self.assertIsNone(done["status"]["error"])
+        self.assertEqual(host.worker_store_paths(store.host_config())[0], fleet)
+
 
 if __name__ == "__main__":
     unittest.main()

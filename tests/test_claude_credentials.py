@@ -220,6 +220,12 @@ class ClaudeCredentials(unittest.TestCase):
                 self.assertEqual(capabilities.worker_data_root(dict(XDG_DATA_HOME="")), mac)
                 self.assertEqual(host.worker_store_paths(dict(worker_env=dict(XDG_DATA_HOME="")))[0], mac)
                 self.assertEqual(capabilities.worker_data_root(dict(XDG_DATA_HOME=str(worker))), worker / "tauceti")
+            # A state that is a symbolic link loop counts as none, in either root.
+            (fleet / "state").symlink_to("state")
+            self.assertEqual(capabilities.worker_data_root({}), user)
+            (user / "state").rmdir()
+            (user / "state").symlink_to("state")
+            self.assertEqual(capabilities.worker_data_root({}), fleet)
 
     def retired_slot_keeps_its_pin(self, root, **worker_env):
         """Two slots run with the token, keeping their isolated homes under the worker data root `root`, the
